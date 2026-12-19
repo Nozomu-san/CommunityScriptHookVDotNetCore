@@ -54,19 +54,19 @@
 
 ### CoreCLRHostLoader (Trình tải máy chủ CoreCLR của Script Hook V)
 - Ngôn ngữ mục tiêu: `C++ 23`
-- Vị trí: Máy chủ
+- Vị trí: `Máy chủ`
 - Mô tả:
 1. Hoàn toàn dựa trên runtime, nghĩa là hỗ trợ đầy đủ Visual Basic, F# và C# (dựa trên những gì có sẵn trên máy tính của bạn). Đối với các modder sử dụng F#, cần phải có `FSharp.Core` để chạy. Cũng có thể sử dụng với các phiên bản preview.
 2. Có sẵn khả năng thay thế bộ não trung tâm trong tương lai mà không cần viết lại (trong trường hợp thay thế Central Brain).
 
 ### CommunityScriptHookVDotNetCore (Bộ não trung tâm Script Hook V .NET Core)
 - Ngôn ngữ mục tiêu: `C# 15`
-- Vị trí: Bộ não trung tâm
+- Vị trí: `Bộ não trung tâm`
 - Mô tả: Chịu trách nhiệm quản lý vòng đời của các bản mod, tần suất tick (tickrate), v.v.
 
 ### Alloc8orStandardNatives (Các tệp thực thi Native chuẩn của Alloc8or)
 - Ngôn ngữ mục tiêu: `C# 15` & `Embedded C# 15 trên PowerShell`
-- Vị trí: Nội dung mở rộng
+- Vị trí: `Nội dung mở rộng`
 - Mô tả:
 1. Dựa trên trang web chứa các tệp thực thi native của Alloc8or. Giờ bạn có thể phát triển các tệp thực thi native của mình dựa trên website ở [Legacy](https://alloc8or.re/gta5/nativedb) hoặc [Enhanced](https://alloc8or.re/gta5/nativedb/enhanced), do đó không còn chuyện tự khai báo thủ công hay sử dụng trực tiếp nữa.
 2. Bạn không cần phải liệt kê tất cả các mã chỉ để cập nhật danh mục native; chạy tệp PowerShell đã build và mọi thứ sẽ hoàn tất. Nó hoàn toàn đồng bộ với trang web.
@@ -75,7 +75,7 @@
 
 ### ScriptHookInput (Thuộc tính Input ở Script Hook V)
 - Ngôn ngữ mục tiêu: `F# 7 (F# 11 khi Build)`
-- Vị trí: Nội dung mở rộng
+- Vị trí: `Nội dung mở rộng`
 - Mô tả:
 1. Dựa trên trang web của FiveM, bao gồm 2 loại đầu vào: đầu vào game (game input) và đầu vào thiết bị (device input).
 2. Đầu vào trong game như `INPUT_TALK`, `INPUT_CONTEXT`, v.v. là một phần của game, bạn chỉ cần vào cài đặt để thay đổi.
@@ -83,7 +83,7 @@
 
 ### Script4Reload (Công cụ tải lại của Script4)
 - Ngôn ngữ mục tiêu: `F# 7 (F# 11 khi Build)`
-- Vị trí: Nội dung mở rộng
+- Vị trí: `Nội dung mở rộng`
 - Mô tả:
 1. Vẫn giữ nguyên khả năng tải lại (reload) quen thuộc từ [Community Script Hook V .NET](https://github.com/scripthookvdotnet/scripthookvdotnet) và [Script Hook V .NET Enhanced](https://github.com/Chiheb-Bacha/ScriptHookVDotNetEnhanced). Tuy nhiên, có 2 chế độ: 1 là Thủ công (Manual) như trước đây, 2 là Đồng bộ hóa (Synchronized) — trong đó bạn không thể sử dụng phím tải lại thủ công mà quá trình này được thực hiện hoàn toàn tự động.
 2. Không còn hiện tượng treo game (game freeze), do việc tải lại giờ đây đã được chuyển sang kiểu bất đồng bộ (asynchronous).
@@ -91,53 +91,53 @@
 
 ### LocalNativeMemories (Bộ nhớ Pool & Trình giải quyết Native cấp thấp)
 - Ngôn ngữ mục tiêu: `C# 15`
-- Vị trí: Nội dung mở rộng
+- Vị trí: `Nội dung mở rộng`
 - Mô tả: Trả lời cho những gì có trong game, chẳng hạn như số lượng object, entity, vehicle và ped, đồng thời là phương án dự phòng nếu native call không tồn tại.
 
 ### CEventGenerator (Trình xuất sự kiện mã máy)
 - Ngôn ngữ mục tiêu: `C++ 23`
-- Vị trí: Nội dung mở rộng
+- Vị trí: `Nội dung mở rộng`
 - Mô tả: Cơ chế đồng bộ hóa tickrate hoặc độ trễ (latency) dạng polling được thay thế hoàn toàn bằng cơ chế dựa trên sự kiện (event-based), vận hành thông qua mã máy, giúp loại bỏ chuyện gây nghẽn hiệu năng.
 
 ### LowLevelEvents (Trình giải quyết sự kiện cấp thấp)
 - Ngôn ngữ mục tiêu: `C# 15`
-- Vị trí: Nội dung mở rộng
+- Vị trí: `Nội dung mở rộng`
 - Mô tả: Trích xuất và chuyển đổi các CEvent cấp thấp từ mã máy sang các chuẩn trung gian mà các dự án .NET Core sử dụng, đồng thời xác định rõ sự kiện đó thuộc về đâu.
 
 ### StandardGameOperations (Bảng mã chuẩn)
 - Ngôn ngữ mục tiêu: `C# 15`
-- Vị trí: Nội dung mở rộng
+- Vị trí: `Nội dung mở rộng`
 - Mô tả: API lớn nhất để lập trình các bản mod.
 
 ### LocalUserDebug (Trình log trong game)
 - Ngôn ngữ mục tiêu: `C# 15`
-- Vị trí: Nội dung mở rộng
+- Vị trí: `Nội dung mở rộng`
 - Mô tả: Vẫn là log nội dung, nhưng ở trong game, thay vì phải đọc liên tục file bên ngoài liên tục.
 
 ### ResourceLifetimeResolver (Công cụ dọn dẹp tài nguyên và khởi tạo)
 - Ngôn ngữ mục tiêu: `C# 15`
-- Vị trí: Nội dung mở rộng
+- Vị trí: `Nội dung mở rộng`
 - Mô tả: Đây là công cụ dọn dẹp tài nguyên. Ví dụ: khi bạn tạo mới hoặc sửa đổi các cấu hình, công cụ này sẽ giúp hoàn nguyên mọi thứ về trạng thái ban đầu khi thực hiện tải lại (reload).
 
 ### GenericFileOperations (Trình khởi tạo cấu hình tổng quát)
 - Ngôn ngữ mục tiêu: `C++ 23`
-- Vị trí: Thành phần tùy chọn
+- Vị trí: `Thành phần tùy chọn`
 - Mô tả: Hiện tại được thiết kế để xử lý nhật ký (log) và các định dạng tóm tắt log.
 
 ### AssemblyGuard (Plugin bảo mật Assembly)
 - Ngôn ngữ mục tiêu: `C# 15`
-- Vị trí: Thành phần tùy chọn
+- Vị trí: `Thành phần tùy chọn`
 - Mô tả: Plugin bảo mật cấp độ Assembly được thiết kế để đảm bảo tính thân thiện với các cơ chế bảo mật, chẳng hạn như phần mềm diệt virus, v.v.
 
 ### DeveloperConsole (Giao diện dòng lệnh dành cho nhà phát triển)
 - Ngôn ngữ mục tiêu: `C# 15`
-- Vị trí: Thành phần tùy chọn
+- Vị trí: `Nội dung mở rộng`
 - Mô tả: Cung cấp giao diện dòng lệnh (terminal) để thực thi các lệnh.
 
 ## Yêu cầu
 
 ### Dành cho Người dùng cuối
-- [Script Hook V](https://www.dev-c.com/gtav/scripthookv/)
+- [Script Hook V](https://www.dev-c.com/gtav/scripthookv/).
 - [C++ Redistributable (2022 hoặc mới hơn)](https://github.com/abbodi1406/vcredist/blob/master/source_links/README.md).
 - Bạn chỉ cần lựa chọn 1 trong 2 giải pháp sau để các thành phần bắt buộc hoạt động:
 1. Giải pháp thành phần nhỏ:
