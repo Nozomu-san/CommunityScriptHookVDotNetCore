@@ -18,12 +18,24 @@
     <ClCompile Include="Source\HostFiles.cpp">
       <Filter>Source</Filter>
     </ClCompile>
+    <ClCompile Include="Source\HostSession.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\IniEngine.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\ScriptHookV.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Source\CoreCLRHostLoader.hpp">
       <Filter>Source</Filter>
     </ClInclude>
     <ClInclude Include="Source\ScriptHookV.hpp">
+      <Filter>Source</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\IniEngine.hpp">
       <Filter>Source</Filter>
     </ClInclude>
   </ItemGroup>

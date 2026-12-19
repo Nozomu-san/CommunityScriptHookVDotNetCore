@@ -14,7 +14,6 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
     private enum InitialActivationState
     {
         None,
-        CapturingImages,
         ResolvingImage,
         PreparingPackages,
         StartingPackages,
@@ -23,10 +22,10 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
     }
 
     private readonly int _runtimeThreadId = Environment.CurrentManagedThreadId;
-    private readonly string _scriptsDirectory;
     private readonly IScriptServices _services;
     private readonly RuntimeLog _log;
     private readonly RuntimeDiagnosticHub _diagnostics;
+    private readonly RuntimeResourceLedger _resources;
     private readonly List<ScriptPackage> _packages = [];
     private readonly ConcurrentDictionary<string, Assembly> _admittedPatternExecutables =
         new(StringComparer.OrdinalIgnoreCase);
@@ -47,7 +46,6 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
     private ulong _lastHostFrameIndex;
     private InitialActivationState _initialActivationState;
     private CancellationTokenSource? _initialActivationLifetime;
-    private Task<CaptureAttempt>? _initialCaptureTask;
     private Task<StagedReloadImage>? _initialResolveTask;
     private StagedReloadImage? _initialStaged;
     private Queue<StagedPackageImage>? _initialPrepareQueue;
@@ -70,23 +68,22 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
     internal bool InitialActivationCompleted => _initialActivationCompleted;
 
     public PackageManager(
-        string scriptsDirectory,
         IScriptServices services,
         RuntimeLog log,
-        RuntimeDiagnosticHub diagnostics)
+        RuntimeDiagnosticHub diagnostics,
+        RuntimeResourceLedger resources)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(scriptsDirectory);
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(log);
         ArgumentNullException.ThrowIfNull(diagnostics);
 
-        _scriptsDirectory = scriptsDirectory;
         _services = services;
         _log = log;
         _diagnostics = diagnostics;
+        _resources = resources;
     }
 
-    public void BeginInitialActivation()
+    public void BeginInitialActivation(CapturedReloadImage captured)
     {
         EnsureRuntimeThread();
         ThrowIfStopping();
@@ -97,9 +94,11 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
         }
 
         _initialActivationStarted = true;
-        _initialActivationState = InitialActivationState.CapturingImages;
+        _initialActivationState = InitialActivationState.ResolvingImage;
         _initialActivationLifetime = new();
-        StartInitialCapture();
+        string[] unavailable = [.. _unavailableRuntimeAssemblies];
+        _initialResolveTask = Task.Run(() => ResolveCapturedImage(captured, unavailable),
+            _initialActivationLifetime.Token);
         _log.Information(
             "Initial scripts4 activation entered the frame-driven pipeline.");
     }
@@ -120,10 +119,6 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
         {
             switch (_initialActivationState)
             {
-                case InitialActivationState.CapturingImages:
-                    AdvanceInitialCapture();
-                    break;
-
                 case InitialActivationState.ResolvingImage:
                     AdvanceInitialResolve();
                     break;
@@ -149,56 +144,6 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
         {
             FailInitialActivation(exception.ToString());
         }
-    }
-
-    private void StartInitialCapture()
-    {
-        CancellationToken cancellationToken =
-            _initialActivationLifetime?.Token
-            ?? throw new InvalidOperationException(
-                "The initial scripts4 activation lifetime is unavailable.");
-        _initialCaptureTask = Task.Run(
-            () =>
-            {
-                PackageDiscovery.EnsureFlatAssemblyLayout(_scriptsDirectory);
-                string[] names = EnumerateDiskPackageNames();
-                return PackageImageCapture.CaptureAsync(
-                    _scriptsDirectory,
-                    names,
-                    _log,
-                    cancellationToken);
-            },
-            cancellationToken);
-    }
-
-    private void AdvanceInitialCapture()
-    {
-        Task<CaptureAttempt>? capture = _initialCaptureTask;
-        if (capture is null)
-        {
-            StartInitialCapture();
-            return;
-        }
-        if (!capture.IsCompleted)
-        {
-            return;
-        }
-
-        CaptureAttempt attempt = capture.GetAwaiter().GetResult();
-        _initialCaptureTask = null;
-        if (attempt.Image is null)
-        {
-            StartInitialCapture();
-            return;
-        }
-
-        CapturedReloadImage captured = attempt.Image;
-        CancellationToken token =
-            _initialActivationLifetime?.Token ?? CancellationToken.None;
-        _initialResolveTask = Task.Run(
-            () => ResolveCapturedImage(captured),
-            token);
-        _initialActivationState = InitialActivationState.ResolvingImage;
     }
 
     private void AdvanceInitialResolve()
@@ -231,6 +176,7 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
                     executable.Keys,
                     reverse: false)
                 .Select(name => executable[name]));
+        _initialStartQueue = new();
         _initialActivationState = InitialActivationState.PreparingPackages;
         _log.Information(
             $"Initial scripts4 RAM image contains {_initialPrepareQueue.Count} executable package(s).");
@@ -262,9 +208,20 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
 
         long deadline = Stopwatch.GetTimestamp() +
             Math.Max(1L, Stopwatch.Frequency / 500L);
-        while (_initialPrepareQueue.Count != 0)
+        int pending = _initialPrepareQueue.Count;
+        while (pending-- > 0)
         {
             StagedPackageImage image = _initialPrepareQueue.Dequeue();
+            if (_extensionPendingProbe?.Invoke(image.Descriptor.ExtensionDependencies) == true)
+            {
+                _initialPrepareQueue.Enqueue(image);
+                continue;
+            }
+            if (ReferencesUnavailableExtension(image.Descriptor))
+            {
+                _log.Error($"Package '{image.Descriptor.Name}' requires an unavailable extension.");
+                continue;
+            }
             List<StagedPackageImage> dependencies = [];
             bool valid = true;
             foreach (string dependencyName in image.Descriptor.DependencyPackageNames)
@@ -295,6 +252,7 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
                     _services,
                     _log,
                     _diagnostics,
+                    _resources,
                     NextPackageGeneration(),
                     SharedExecutableAssemblies(image.Descriptor.DependencyPackageNames),
                     [.. _initialStaged!.Packages.Values.Where(value =>
@@ -304,21 +262,19 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
             if (package is not null)
             {
                 AddPreparedPackage(package);
+                _initialStartQueue!.Enqueue(package.Name);
             }
-            if (Stopwatch.GetTimestamp() >= deadline)
-            {
-                return;
-            }
+            if (Stopwatch.GetTimestamp() >= deadline) break;
         }
 
-        _initialPrepareQueue = null;
-        _initialStaged = null;
+        if (_initialPrepareQueue.Count == 0)
+        {
+            _initialPrepareQueue = null;
+            _initialStaged = null;
+            _initialActivationState = InitialActivationState.StartingPackages;
+        }
         PropagateClassFaults();
-        _initialStartQueue = new(OrderPackageNames(
-            _catalog,
-            _packages.Select(value => value.Name),
-            reverse: false));
-        _initialActivationState = InitialActivationState.StartingPackages;
+        AdvanceInitialStart();
     }
 
     private void AdvanceInitialStart()
@@ -382,7 +338,7 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
             _initialStartingPackages.Add(name, package);
         }
 
-        if (_initialStartQueue.Count == 0 && _initialStartingPackages.Count == 0)
+        if (_initialPrepareQueue is null && _initialStartQueue.Count == 0 && _initialStartingPackages.Count == 0)
         {
             CompleteInitialActivation();
         }
@@ -396,9 +352,9 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
         {
             return false;
         }
-        return descriptor.DependencyPackageNames.Any(
-            _initialStartingPackages.ContainsKey) ||
-            _extensionPendingProbe?.Invoke(descriptor.ReferencedAssemblyNames) == true;
+        return descriptor.DependencyPackageNames.Any(name =>
+            _initialStartingPackages.ContainsKey(name) || _initialStartQueue!.Contains(name)) ||
+            _extensionPendingProbe?.Invoke(descriptor.ExtensionDependencies) == true;
     }
 
     private void CompleteInitialActivation()
@@ -422,7 +378,6 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
         _initialStaged = null;
         _initialPrepareQueue = null;
         _initialStartQueue = null;
-        _initialCaptureTask = null;
 
         ScriptPackage[] affected = [.. OrderActivePackages(reverse: true)];
         BeginPackageRetirements(
@@ -444,13 +399,12 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
     internal void SetUnavailableRuntimeAssemblies(IEnumerable<string> assemblyNames)
     {
         EnsureRuntimeThread();
-        string[] unavailable = [.. assemblyNames
-            .Where(value => !string.IsNullOrWhiteSpace(value))
-            .Select(value => value.Trim())
-            .Distinct(StringComparer.OrdinalIgnoreCase)];
         _unavailableRuntimeAssemblies.Clear();
-        _unavailableRuntimeAssemblies.UnionWith(unavailable);
+        _unavailableRuntimeAssemblies.UnionWith(assemblyNames);
     }
+
+    private bool ReferencesUnavailableExtension(PackageDescriptor package) =>
+        package.ExtensionDependencies.Any(_unavailableRuntimeAssemblies.Contains);
 
     private string? ValidateLifecycleAdmission(ScriptPackage package)
     {
@@ -460,9 +414,7 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
         {
             return $"Package '{package.Name}' is absent from the committed catalog.";
         }
-        if (_unavailableRuntimeAssemblies.Contains(package.Name) ||
-            descriptor.ReferencedAssemblyNames.Any(
-                _unavailableRuntimeAssemblies.Contains))
+        if (ReferencesUnavailableExtension(descriptor))
         {
             return $"Package '{package.Name}' references an unavailable runtime assembly.";
         }
@@ -485,10 +437,10 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
         {
             foreach (ScriptClassDependency dependency in package.ClassDependencies)
             {
-                if (_quarantinedClassTypes.Contains(dependency.RequiredType))
-                {
+                if (_quarantinedClassTypes.Contains(dependency.RequiredType) ||
+                    (!package.ScriptTypeIdentities.Contains(dependency.RequiredType, StringComparer.Ordinal) &&
+                     !_packages.Any(candidate => candidate.IsClassActive(dependency.RequiredType))))
                     package.QuarantineClass(dependency.ConsumerType);
-                }
             }
         }
         catch (Exception exception) when (
@@ -520,9 +472,9 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
             _unavailableRuntimeAssemblies.Add(name);
         }
 
+        if (_lifecycleDispatchPaused) return;
         HashSet<string> seeds = [with(_catalog
-                .Where(package => package.ReferencedAssemblyNames.Any(reference =>
-                    _unavailableRuntimeAssemblies.Contains(reference)))
+                .Where(ReferencesUnavailableExtension)
                 .Select(package => package.Name),
             StringComparer.OrdinalIgnoreCase)];
         HashSet<string> closure = ExpandDependentClosure(seeds, _catalog);
@@ -546,8 +498,8 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
         foreach (ScriptPackage package in affected)
         {
             _log.Error(
-                $"Script package '{package.Name}' is permanently unavailable for " +
-                "this GTA session because a required root runtime-extension " +
+                $"Script package '{package.Name}' is unavailable " +
+                "because a required root runtime-extension " +
                 "reference became unavailable.",
                 source: package.Name,
                 impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
@@ -579,7 +531,7 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
         {
             LifecycleTransitionOperation completed = _activeOperation;
             _activeOperation = null;
-            if (completed.IsScript4ReloadSelfUnload)
+            if (completed.RequesterRetired)
             {
                 _operations.Remove(completed);
                 completed.Dispose();
@@ -596,12 +548,30 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
             return;
         }
 
-        for (int index = _packages.Count - 1; index >= 0; --index)
-        {
-            ScriptPackage package = _packages[index];
-            package.Tick(context, PropagateClassFaults);
-            PropagateClassFaults();
-        }
+        foreach (var package in _packages.ToArray())
+            package.Tick(context, PropagateExecutionFaults);
+    }
+
+    internal void HostFrame(RuntimeExtensionFrameContext context)
+    {
+        EnsureRuntimeThread();
+        if (_lifecycleDispatchPaused || _shutdown) return;
+        foreach (var package in _packages.ToArray())
+            package.HostFrame(context, PropagateExecutionFaults);
+    }
+
+    private void PropagateExecutionFaults()
+    {
+        PropagateClassFaults();
+        var missing = _packages.Where(item => item.ActiveScriptCount == 0)
+            .Select(item => item.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (missing.Count == 0) return;
+        var affected = _catalog.Where(item => item.DependencyPackageNames.Any(missing.Contains))
+            .Select(item => item.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (affected.Count == 0) return;
+        BeginPackageRetirements(OrderActivePackages(reverse: true)
+            .Where(package => affected.Contains(package.Name)),
+            ScriptStopReason.DependencyUnavailable, "required executable lost its last active class");
     }
 
     private void PropagateClassFaults()
@@ -681,7 +651,6 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
         _lifecycleDispatchPaused = true;
         _initialActivationLifetime?.Cancel();
         _initialStartingPackages.Clear();
-        _initialCaptureTask = null;
         _initialResolveTask = null;
         _initialStaged = null;
         _initialPrepareQueue = null;
@@ -794,6 +763,13 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
             }
 
             _retiringPackages.RemoveAt(index);
+            if (progress is PackageLifecycleProgress.Failed)
+            {
+                _log.Error(
+                    $"Script package '{retiring.Package.Name}' retired with " +
+                    "failed resource cleanup; no replacement may be admitted " +
+                    "by the affected transition.");
+            }
             AddUnloadProbe(
                 retiring.Package,
                 retiring.Package.UnloadStopped(),
@@ -808,6 +784,7 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
     {
         for (;;)
         {
+            _resources.AdvanceFrame();
             ObserveRetiringPackages(_lastHostFrameIndex);
             if (_retiringPackages.Count == 0)
             {
@@ -851,6 +828,7 @@ internal sealed class ScriptPackage
     private readonly RuntimeLog _log;
     private readonly IScriptServices _services;
     private readonly RuntimeDiagnosticHub _diagnostics;
+    private readonly RuntimeResourceLedger _resources;
     private AssemblyLoadContext? _loadContext;
     private Assembly? _entryAssembly;
     private Type[] _scriptTypes;
@@ -867,12 +845,14 @@ internal sealed class ScriptPackage
     private ScriptStopReason _stopReason;
     private ulong _startEpoch;
     private bool _stopInProgress;
+    private bool _stopFaulted;
 
     private ScriptPackage(
         PackageDescriptor descriptor,
         RuntimeLog log,
         IScriptServices services,
         RuntimeDiagnosticHub diagnostics,
+        RuntimeResourceLedger resources,
         AssemblyLoadContext loadContext,
         Assembly entryAssembly,
         Type[] scriptTypes,
@@ -882,9 +862,16 @@ internal sealed class ScriptPackage
         _log = log;
         _services = services;
         _diagnostics = diagnostics;
+        _resources = resources;
         _loadContext = loadContext;
         _entryAssembly = entryAssembly;
         _scriptTypes = scriptTypes;
+        ScriptTypeIdentities = [.. scriptTypes.Select(ScriptClassDependency.Identity)];
+        ClassDependencies = [.. scriptTypes.SelectMany(type =>
+            type.GetCustomAttributes<ScriptLifecycleDependencyAttribute>(inherit: false)
+                .Select(edge => new ScriptClassDependency(
+                    ScriptClassDependency.Identity(type),
+                    ScriptClassDependency.Identity(edge.RequiredType))))];
         GenerationId = generationId;
     }
 
@@ -897,8 +884,7 @@ internal sealed class ScriptPackage
     public int ActiveScriptCount =>
         _scripts.Count(script => script.IsActive);
 
-    internal IReadOnlyList<string> ScriptTypeIdentities =>
-        [.. _scriptTypes.Select(ScriptClassDependency.Identity)];
+    internal IReadOnlyList<string> ScriptTypeIdentities { get; }
 
     internal IReadOnlyList<string> DeclaredLibraryNames =>
         [.. _scriptTypes.SelectMany(type =>
@@ -910,12 +896,10 @@ internal sealed class ScriptPackage
     internal IReadOnlyList<ScriptLibraryBindingRecord> ActiveLibraryBindings =>
         [.. _activeLibraryBindings.Values];
 
-    internal IReadOnlyList<ScriptClassDependency> ClassDependencies =>
-        [.. _scriptTypes.SelectMany(type =>
-            type.GetCustomAttributes<ScriptLifecycleDependencyAttribute>(inherit: false)
-                .Select(attribute => new ScriptClassDependency(
-                    ScriptClassDependency.Identity(type),
-                    ScriptClassDependency.Identity(attribute.RequiredType))))];
+    internal IReadOnlyList<ScriptClassDependency> ClassDependencies { get; }
+
+    internal bool IsClassActive(string identity) =>
+        _scripts.Any(script => script.IsActive && script.TypeIdentity == identity);
 
     internal void QuarantineClass(string identity)
     {
@@ -967,6 +951,7 @@ internal sealed class ScriptPackage
         IScriptServices services,
         RuntimeLog log,
         RuntimeDiagnosticHub diagnostics,
+        RuntimeResourceLedger resources,
         ulong generationId,
         IReadOnlyDictionary<string, Assembly> sharedExecutables,
         IReadOnlyList<StagedPackageImage> optionalLibraries,
@@ -989,6 +974,7 @@ internal sealed class ScriptPackage
                 services,
                 log,
                 diagnostics,
+                resources,
                 context,
                 assembly,
                 generationId);
@@ -1012,6 +998,7 @@ internal sealed class ScriptPackage
         IScriptServices services,
         RuntimeLog log,
         RuntimeDiagnosticHub diagnostics,
+        RuntimeResourceLedger resources,
         AssemblyLoadContext context,
         Assembly assembly,
         ulong generationId)
@@ -1027,25 +1014,23 @@ internal sealed class ScriptPackage
                 typeof(Script4).IsAssignableFrom(type))
             .OrderBy(type => type.FullName!, StringComparer.Ordinal)];
 
-        foreach (Type type in scriptTypes)
+        var identities = scriptTypes.ToDictionary(ScriptClassDependency.Identity, StringComparer.Ordinal);
+        Dictionary<string, IReadOnlyList<string>> edges = [with(StringComparer.Ordinal)];
+        foreach (var (name, type) in identities)
         {
-            foreach (ScriptLifecycleDependencyAttribute edge in
-                     type.GetCustomAttributes<ScriptLifecycleDependencyAttribute>(
-                         inherit: false))
+            List<string> required = [];
+            foreach (var edge in type.GetCustomAttributes<ScriptLifecycleDependencyAttribute>(inherit: false))
             {
-                Type required = edge.RequiredType;
-                if (required is null || required.IsAbstract ||
-                    required.ContainsGenericParameters ||
-                    !typeof(Script4).IsAssignableFrom(required) ||
-                    required == type)
-                {
-                    throw new BadImageFormatException(
-                        $"Script4 class '{type.FullName}' declares an invalid " +
-                        "lifecycle dependency. Required types must be distinct " +
-                        "concrete Script4 executable classes.");
-                }
+                var provider = edge.RequiredType;
+                if (provider is null || provider.IsAbstract || provider.ContainsGenericParameters ||
+                    !typeof(Script4).IsAssignableFrom(provider))
+                    throw new BadImageFormatException($"Invalid class dependency in '{name}'.");
+                if (provider.Assembly == assembly) required.Add(ScriptClassDependency.Identity(provider));
             }
+            edges.Add(name, required);
         }
+        var order = DependencyOrder.Resolve(edges, static _ => false, log, descriptor.Name, StringComparer.Ordinal);
+        scriptTypes = [.. order.Keys.Select(name => identities[name])];
 
         if (scriptTypes.Length == 0)
         {
@@ -1070,6 +1055,7 @@ internal sealed class ScriptPackage
             log,
             services,
             diagnostics,
+            resources,
             context,
             assembly,
             scriptTypes,
@@ -1223,6 +1209,18 @@ internal sealed class ScriptPackage
             }
             try
             {
+                foreach (var edge in type.GetCustomAttributes<ScriptLifecycleDependencyAttribute>(inherit: false))
+                {
+                    if (edge.RequiredType.Assembly == type.Assembly &&
+                        !IsClassActive(ScriptClassDependency.Identity(edge.RequiredType)))
+                        throw new InvalidOperationException($"Required class '{edge.RequiredType}' is inactive.");
+                }
+                foreach (var pattern in type.GetCustomAttributes<ScriptLibraryPatternAttribute>(inherit: true))
+                {
+                    if (pattern.Required && (_loadContext as StagedScriptPackageLoadContext)?
+                        .TryLoadOptionalLibrary(pattern.AssemblyName) is null)
+                        throw new FileNotFoundException($"Required library '{pattern.AssemblyName}' is absent.");
+                }
                 if (Activator.CreateInstance(type, nonPublic: true) is not
                     Script4 script)
                 {
@@ -1243,6 +1241,10 @@ internal sealed class ScriptPackage
                     Name,
                     _services,
                     _diagnostics.CreateReader(),
+                    _resources.CreateScope(
+                        $"scripts4:{Name}",
+                        $"{Name}/{type.FullName}",
+                        _startEpoch),
                     _log,
                     _startEpoch,
                     ApplyLibraryPatternsAsync);
@@ -1291,6 +1293,7 @@ internal sealed class ScriptPackage
         }
 
         _stopInProgress = true;
+        _stopFaulted = false;
         _stopReason = reason;
         _pendingStartTypes = null;
         if (_startingScript is not null)
@@ -1323,6 +1326,7 @@ internal sealed class ScriptPackage
                 pending = true;
                 continue;
             }
+            _stopFaulted |= progress is PackageLifecycleProgress.Failed;
             _scripts.RemoveAt(index);
         }
 
@@ -1332,7 +1336,9 @@ internal sealed class ScriptPackage
         }
 
         _stopInProgress = false;
-        return PackageLifecycleProgress.Succeeded;
+        return _stopFaulted
+            ? PackageLifecycleProgress.Failed
+            : PackageLifecycleProgress.Succeeded;
     }
 
     public void Tick(ScriptTickContext context, Action onFault)
@@ -1350,6 +1356,19 @@ internal sealed class ScriptPackage
             }
         }
         ObserveCompletedScriptRetirements();
+    }
+
+    internal void HostFrame(RuntimeExtensionFrameContext context, Action onFault)
+    {
+        foreach (ScriptInstance script in _scripts.ToArray())
+        {
+            script.HostFrame(context);
+            if (script.Faulted && _reportedFaults.Add(script.TypeIdentity))
+            {
+                _constructionFaults.Add(script.TypeIdentity);
+                onFault();
+            }
+        }
     }
 
     private void ObserveCompletedScriptRetirements()
@@ -1483,6 +1502,7 @@ internal sealed class ScriptInstance(
     string packageName,
     IScriptServices services,
     IRuntimeDiagnosticReader diagnostics,
+    RuntimeResourceLedger.ResourceScope resources,
     RuntimeLog log,
     ulong lifecycleEpoch,
     Func<Script4, CancellationToken, Task> applyLibraryPatterns)
@@ -1503,6 +1523,7 @@ internal sealed class ScriptInstance(
     private bool _slowTickWarningActive;
     private bool _awaitingReady;
     private bool _readyNoticeLogged;
+    private bool _stopFaulted;
     private long _readyStartedAt;
 
     public bool IsActive => _started && !_stopped && !_faulted;
@@ -1527,6 +1548,7 @@ internal sealed class ScriptInstance(
         _startup = ManagedLifecycleOperation.StartAfterPreparation(
             async (token, startExecutionClock) =>
             {
+                using IDisposable resourceOwner = ScriptResourceContext.Enter(resources.Context);
                 await applyLibraryPatterns(script, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 startExecutionClock();
@@ -1538,7 +1560,8 @@ internal sealed class ScriptInstance(
                     _lifetime.Token,
                     token)
                 {
-                    Diagnostics = diagnostics
+                    Diagnostics = diagnostics,
+                    Resources = resources.Context
                 }).ConfigureAwait(false);
             },
             StartupDeadline,
@@ -1660,6 +1683,7 @@ internal sealed class ScriptInstance(
             ManagedLifecycleAuthority authority = _lifecycleAuthority
                 ?? throw new InvalidOperationException("Script readiness authority is unavailable.");
             using IDisposable scope = ManagedLifecycleAuthorityContext.Enter(authority);
+            using IDisposable resourceOwner = ScriptResourceContext.Enter(resources.Context);
             if (script is not IScript4ReadinessProbe probe || probe.IsReady)
             {
                 _awaitingReady = false;
@@ -1710,6 +1734,7 @@ internal sealed class ScriptInstance(
                     $"Script executable '{script.GetType().FullName}' has no active lifecycle authority.");
             using IDisposable authorityScope =
                 ManagedLifecycleAuthorityContext.Enter(authority);
+            using IDisposable resourceOwner = ScriptResourceContext.Enter(resources.Context);
             using IDisposable metricsScope =
                 ScriptExecutionMetricsContext.Enter(metrics);
 
@@ -1750,6 +1775,26 @@ internal sealed class ScriptInstance(
         }
     }
 
+    internal void HostFrame(RuntimeExtensionFrameContext context)
+    {
+        if (!IsActive || _lifecycleAuthority is not { AllowsNativeCalls: true } authority)
+            return;
+        try
+        {
+            using IDisposable scope = ManagedLifecycleAuthorityContext.Enter(authority);
+            using IDisposable resourceOwner = ScriptResourceContext.Enter(resources.Context);
+            script.HostFrame(context);
+        }
+        catch (Exception exception)
+        {
+            _faulted = true;
+            log.Error($"Host-frame callback faulted: {exception}",
+                source: packageName, origin: script.GetType().FullName,
+                impact: RuntimeDiagnosticImpact.LifecycleUnavailable);
+            BeginStop(ScriptStopReason.PackageFault);
+        }
+    }
+
     public void BeginStop(ScriptStopReason reason)
     {
         if (_stopped)
@@ -1779,14 +1824,38 @@ internal sealed class ScriptInstance(
 
         _stopped = true;
         _stopReason = reason;
+        if (reason is ScriptStopReason.SourceRemoved &&
+            _lifecycleAuthority is { AllowsNativeCalls: true } authority)
+        {
+            try
+            {
+                using IDisposable scope =
+                    ManagedLifecycleAuthorityContext.Enter(authority);
+                using IDisposable ownerScope = ScriptResourceContext.Enter(resources.Context);
+                script.SourceRemoved();
+            }
+            catch (Exception exception)
+            {
+                _stopFaulted = true;
+                log.Error(
+                    $"Script executable '{script.GetType().FullName}' failed " +
+                    $"its source-removal callback: {exception}",
+                    source: packageName,
+                    origin: script.GetType().FullName,
+                    impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
+                    summary: "Source-removal cleanup failed before lifecycle retirement.");
+            }
+        }
         _lifecycleAuthority?.ForceRevoke();
         _lifecycleAuthority = null;
+        resources.RetireNativeResources();
         _lifetime.Cancel();
         _shutdown = ManagedRetirementOperation.Start(
-            () => script.StopAsync(new(
-                packageName,
-                reason,
-                lifecycleEpoch)),
+            async () =>
+            {
+                using IDisposable ownerScope = ScriptResourceContext.Enter(resources.Context);
+                await script.StopAsync(new(packageName, reason, lifecycleEpoch)).ConfigureAwait(false);
+            },
             predecessor);
     }
 
@@ -1799,43 +1868,51 @@ internal sealed class ScriptInstance(
         }
         if (_stopCompleted)
         {
-            return PackageLifecycleProgress.Succeeded;
+            return _stopFaulted
+                ? PackageLifecycleProgress.Failed
+                : PackageLifecycleProgress.Succeeded;
         }
 
         ManagedRetirementOperation? operation = _shutdown;
-        if (operation is null)
+        if (operation is not null)
         {
-            _started = false;
-            _stopCompleted = true;
-            _lifetime.Dispose();
-            return PackageLifecycleProgress.Succeeded;
+            ManagedRetirementOperationSnapshot snapshot = operation.Poll();
+            if (snapshot.Status is ManagedRetirementOperationStatus.Pending)
+            {
+                return PackageLifecycleProgress.Pending;
+            }
+            _shutdown = null;
+            if (snapshot.Status is not ManagedRetirementOperationStatus.Succeeded)
+            {
+                _stopFaulted = true;
+                log.Error(
+                    $"Script executable '{script.GetType().FullName}' cleanup faulted " +
+                    $"after retirement; reason={_stopReason}: {snapshot.Exception}");
+            }
         }
 
-        ManagedRetirementOperationSnapshot snapshot = operation.Poll();
-        if (snapshot.Status is ManagedRetirementOperationStatus.Pending)
+        resources.Retire();
+        if (!resources.IsCompleted)
         {
             return PackageLifecycleProgress.Pending;
         }
-
-        _shutdown = null;
+        _stopFaulted |= resources.IsFailed;
+        if (_stopFaulted)
+        {
+            resources.MarkFailed();
+        }
         _started = false;
         _stopCompleted = true;
         _lifetime.Dispose();
-
-        if (snapshot.Status is ManagedRetirementOperationStatus.Succeeded)
+        if (!_stopFaulted)
         {
             log.Information(
                 $"Script executable '{script.GetType().FullName}' completed cleanup " +
                 $"from lifecycle epoch {lifecycleEpoch}; reason={_stopReason}.");
         }
-        else
-        {
-            log.Error(
-                $"Script executable '{script.GetType().FullName}' cleanup faulted " +
-                $"after retirement; reason={_stopReason}: {snapshot.Exception}");
-        }
-
-        return PackageLifecycleProgress.Succeeded;
+        return _stopFaulted
+            ? PackageLifecycleProgress.Failed
+            : PackageLifecycleProgress.Succeeded;
     }
 }
 
@@ -1844,18 +1921,8 @@ internal abstract class SharedScriptPackageLoadContext(
 {
     private static readonly Assembly SharedRuntimeAssembly =
         typeof(Script4).Assembly;
-    private static readonly AssemblyLoadContext SharedLoadContext =
-        GetLoadContext(SharedRuntimeAssembly)
-        ?? throw new InvalidOperationException(
-            "The Script4 contract assembly has no AssemblyLoadContext.");
     private static readonly string SharedAssemblyName =
         SharedRuntimeAssembly.GetName().Name!;
-    private static readonly HashSet<string> PlatformSharedAssemblyNames =
-    [
-        with(StringComparer.OrdinalIgnoreCase),
-        "FSharp.Core"
-    ];
-
     protected static Assembly? FindSharedAssembly(AssemblyName requested)
     {
         if (string.IsNullOrWhiteSpace(requested.Name))
@@ -1875,11 +1942,6 @@ internal abstract class SharedScriptPackageLoadContext(
                 out Assembly? extensionAssembly))
         {
             return extensionAssembly;
-        }
-
-        if (!PlatformSharedAssemblyNames.Contains(requested.Name))
-        {
-            return null;
         }
 
         return RuntimeDependencyResolver.TryResolve(requested);
@@ -1908,12 +1970,14 @@ internal sealed class StagedScriptPackageLoadContext :
     private readonly Dictionary<string, PackageAssemblyImage> _images =
         [with(StringComparer.OrdinalIgnoreCase)];
     private readonly PackageAssemblyImage _entry;
-    private readonly string _entryPath;
     private readonly IReadOnlyDictionary<string, Assembly> _sharedExecutables;
     private readonly IReadOnlyDictionary<string, Assembly> _patternExecutables;
     private readonly HashSet<string> _optionalLibraryNames =
         [with(StringComparer.OrdinalIgnoreCase)];
     private readonly string _entryAssemblyName;
+    private readonly string[] _providers;
+    private readonly Dictionary<string, IReadOnlyList<string>> _libraryDependencies =
+        [with(StringComparer.OrdinalIgnoreCase)];
 
     public StagedScriptPackageLoadContext(
         StagedPackageImage package,
@@ -1926,8 +1990,17 @@ internal sealed class StagedScriptPackageLoadContext :
         string entryPath = package.Descriptor.EntryAssembly
             ?? throw new InvalidOperationException(
                 "A staged executable package has no entry assembly.");
-        _entryPath = entryPath;
         _entryAssemblyName = package.Descriptor.Name;
+        var libraries = dependencies.Where(item => item.Descriptor.Kind == ScriptPackageKind.Library)
+            .ToDictionary(item => item.Descriptor.Name, StringComparer.OrdinalIgnoreCase);
+        HashSet<string> local = [with(StringComparer.OrdinalIgnoreCase)];
+        Queue<string> pending = new(package.Descriptor.ReferencedAssemblyNames);
+        while (pending.TryDequeue(out string? name))
+        {
+            if (!local.Add(name) || !libraries.TryGetValue(name, out var library)) continue;
+            foreach (string input in library.Descriptor.ReferencedAssemblyNames) pending.Enqueue(input);
+        }
+        _providers = [.. package.Descriptor.DependencyPackageNames.Where(local.Contains)];
         _sharedExecutables = sharedExecutables;
         _patternExecutables = patternExecutables;
 
@@ -1954,6 +2027,7 @@ internal sealed class StagedScriptPackageLoadContext :
                 continue;
             }
             _optionalLibraryNames.Add(candidate.Descriptor.Name);
+            _libraryDependencies[candidate.Descriptor.Name] = candidate.Descriptor.DependencyPackageNames;
             AddImages(candidate, allowExisting: true, ref entry, entryPath);
         }
 
@@ -1962,7 +2036,22 @@ internal sealed class StagedScriptPackageLoadContext :
                 "The staged entry assembly image is missing.");
     }
 
-    public Assembly LoadEntryAssembly() => LoadImage(this, _entry);
+    public Assembly LoadEntryAssembly()
+    {
+        Preload(_providers);
+        return LoadImage(this, _entry);
+    }
+
+    private void Preload(IEnumerable<string> providers)
+    {
+        foreach (string name in providers)
+        {
+            if (_sharedExecutables.ContainsKey(name) || _patternExecutables.ContainsKey(name)) continue;
+            if (!_images.ContainsKey(name))
+                throw new FileNotFoundException($"Missing required package '{name}'.");
+            _ = LoadFromAssemblyName(new AssemblyName(name));
+        }
+    }
 
     public Assembly? TryLoadOptionalLibrary(string simpleName)
     {
@@ -1983,10 +2072,9 @@ internal sealed class StagedScriptPackageLoadContext :
             return null;
         }
 
-        return Assemblies.FirstOrDefault(value =>
-                value.GetName().Name?.Equals(simpleName,
-                    StringComparison.OrdinalIgnoreCase) == true)
-            ?? LoadImage(this, image);
+        if (_libraryDependencies.TryGetValue(simpleName, out var dependencies))
+            Preload(dependencies);
+        return LoadFromAssemblyName(new AssemblyName(simpleName));
     }
 
     public bool IsCurrentLibrary(string simpleName, Assembly assembly)
@@ -2000,42 +2088,13 @@ internal sealed class StagedScriptPackageLoadContext :
 
     protected override Assembly? Load(AssemblyName assemblyName)
     {
-        Assembly? shared = FindSharedAssembly(assemblyName);
-        if (shared is not null)
+        if (assemblyName.Name is { } name)
         {
-            return shared;
+            if (_sharedExecutables.TryGetValue(name, out var executable)) return executable;
+            if (_images.TryGetValue(name, out var image)) return LoadImage(this, image);
         }
-        if (assemblyName.Name is not null &&
-            _sharedExecutables.TryGetValue(assemblyName.Name, out Assembly? executable))
-        {
-            return executable;
-        }
-
-        return !string.IsNullOrWhiteSpace(assemblyName.Name) &&
-            _images.TryGetValue(
-                assemblyName.Name,
-                out PackageAssemblyImage? image) &&
-            image is not null
-                ? LoadImage(this, image)
-                : null;
-    }
-
-    protected override nint LoadUnmanagedDll(string unmanagedDllName)
-    {
-        try
-        {
-            AssemblyDependencyResolver resolver = new(_entryPath);
-            string? path = resolver.ResolveUnmanagedDllToPath(unmanagedDllName);
-            return path is null ? 0 : LoadUnmanagedDllFromPath(path);
-        }
-        catch (IOException)
-        {
-            return 0;
-        }
-        catch (InvalidOperationException)
-        {
-            return 0;
-        }
+        return FindSharedAssembly(assemblyName) ?? RuntimePlatformAssemblyPolicy.TryResolve(assemblyName)
+            ?? throw new FileNotFoundException($"No admitted assembly for '{assemblyName}'.");
     }
 
     private void AddImages(

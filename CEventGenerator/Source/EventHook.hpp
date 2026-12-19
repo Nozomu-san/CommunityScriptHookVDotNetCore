@@ -6,14 +6,20 @@
 
 namespace CEventGenerator
 {
+    [[nodiscard]] Status CheckEventCompatibility() noexcept;
+    [[nodiscard]] Status GetCompatibilityStatus() noexcept;
     [[nodiscard]] Status InitializeEventHooks() noexcept;
+    void RequestEventHookShutdown() noexcept;
+    void ReleaseCompatibilitySnapshot() noexcept;
     void ShutdownEventHooks() noexcept;
-    void AdvanceDynamicProbe() noexcept;
+    void ResetEventDiagnosticsCapture() noexcept;
+    [[nodiscard]] std::uint32_t AdvanceEventDiagnostics() noexcept;
     [[nodiscard]] Status GetStatus() noexcept;
     [[nodiscard]] GameEdition GetGameEdition() noexcept;
     [[nodiscard]] std::uint32_t GetGameBuild() noexcept;
     [[nodiscard]] LocatorFailure GetLocatorFailure() noexcept;
     [[nodiscard]] std::uint32_t GetPedMatchCount() noexcept;
+    [[nodiscard]] std::uint32_t GetFocusedLocatorEvidence(std::uint32_t role, std::uint32_t field) noexcept;
     [[nodiscard]] std::uint32_t GetGlobalMatchCount() noexcept;
     [[nodiscard]] std::uint32_t GetDamageMatchCount() noexcept;
     [[nodiscard]] std::uint32_t GetCEventCountAnchorCount() noexcept;

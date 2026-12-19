@@ -1,4 +1,5 @@
 #include "EventLocator.hpp"
+#include "Configuration.hpp"
 #include "MinHook/src/hde/hde64.h"
 
 #include <Windows.h>
@@ -6,18 +7,29 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <limits>
+#include <iterator>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <utility>
 
 namespace
 {
     using PatternByte = std::int16_t;
+
+    struct ScanCancelled {};
+    void CheckScanAuthority()
+    {
+        if (!CEventGenerator::Configuration::HostAvailable()) throw ScanCancelled{};
+    }
 
     constexpr std::array<PatternByte, 19> PedEventPattern{
         0x83, 0xBF, -1, -1, 0x00, 0x00, -1, 0x75, -1,
@@ -52,6 +64,29 @@ namespace
     constexpr std::array<PatternByte, 20> EnhancedEventTypePattern{
         0x80, 0xBF, -1, -1, -1, -1, -1, 0x75, -1, 0x48,
         0x8B, 0x07, 0x48, 0x89, 0xF9, 0x48, 0x89, 0xDA, 0xFF, 0x50
+    };
+
+    constexpr std::array<PatternByte, 14> ShvdnSwitch2NmVtablePattern{
+        0x48, 0x8D, 0x05, -1, -1, -1, -1,
+        0x48, 0x89, 0x01, 0x8B, 0x44, 0x24, 0x50
+    };
+
+    constexpr std::array<PatternByte, 16> ShvdnEventTypeGetterPattern{
+        0x4C, 0x8B, 0x03, 0x48, 0x8B, 0xD5, 0x48, 0x8B, 0xCB,
+        0x41, 0xFF, 0x50, -1, 0x83, 0xFE, 0x04
+    };
+
+    constexpr std::array<PatternByte, 12> EnhancedTypeLikeCallPattern{
+        0x48, 0x8B, 0x07, 0x48, 0x89, 0xF9,
+        0xFF, 0x50, -1, 0x41, 0x89, 0xC6
+    };
+
+    constexpr std::array<PatternByte, 10> EnhancedRttiCEventClassPattern{
+        0x2E, 0x3F, 0x41, 0x56, 0x43, 0x45, 0x76, 0x65, 0x6E, 0x74
+    };
+
+    constexpr std::array<PatternByte, 10> EnhancedRttiCEventStructPattern{
+        0x2E, 0x3F, 0x41, 0x55, 0x43, 0x45, 0x76, 0x65, 0x6E, 0x74
     };
 
     struct ImageView final
@@ -115,20 +150,23 @@ namespace
         }
 
         const auto* base = reinterpret_cast<const std::byte*>(module);
-        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-        {
+        IMAGE_DOS_HEADER dos{};
+        IMAGE_NT_HEADERS64 nt{};
+        SIZE_T read{};
+        if (!ReadProcessMemory(GetCurrentProcess(), base, &dos, sizeof(dos), &read) ||
+            read != sizeof(dos) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+            dos.e_lfanew < static_cast<LONG>(sizeof(dos)) || dos.e_lfanew > 0x100000 ||
+            !ReadProcessMemory(GetCurrentProcess(), base + dos.e_lfanew, &nt, sizeof(nt), &read) ||
+            read != sizeof(nt) || nt.Signature != IMAGE_NT_SIGNATURE ||
+            nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+            nt.FileHeader.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER64) ||
+            nt.FileHeader.NumberOfSections == 0 || nt.FileHeader.NumberOfSections > 96 ||
+            nt.OptionalHeader.SizeOfHeaders > nt.OptionalHeader.SizeOfImage ||
+            static_cast<std::size_t>(dos.e_lfanew) + sizeof(nt) +
+                nt.FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER) >
+                nt.OptionalHeader.SizeOfHeaders)
             return {};
-        }
-
-        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
-            base + dos->e_lfanew);
-        if (nt->Signature != IMAGE_NT_SIGNATURE)
-        {
-            return {};
-        }
-
-        return {base, nt->OptionalHeader.SizeOfImage};
+        return {base, nt.OptionalHeader.SizeOfImage};
     }
 
     [[nodiscard]] std::vector<const std::byte*> FindAll(
@@ -137,114 +175,300 @@ namespace
         std::size_t maximum)
     {
         std::vector<const std::byte*> matches;
-        if (image.Base == nullptr || pattern.empty() || image.Size < pattern.size())
+        if (image.Base == nullptr || pattern.empty() || maximum == 0 || image.Size < pattern.size())
         {
             return matches;
         }
 
         matches.reserve(maximum);
-        const std::size_t last = image.Size - pattern.size();
-        for (std::size_t offset = 0; offset <= last; ++offset)
+        constexpr std::size_t Chunk = 64 * 1024;
+        if (pattern.size() > Chunk) return matches;
+        std::vector<std::byte> buffer(Chunk + pattern.size() - 1);
+        const auto last = image.Size - pattern.size();
+        for (std::size_t offset = 0; offset <= last;)
         {
-            bool matched = true;
-            for (std::size_t index = 0; index < pattern.size(); ++index)
+            CheckScanAuthority();
+            const auto starts = std::min(Chunk, last - offset + 1);
+            const auto length = starts + pattern.size() - 1;
+            SIZE_T read{};
+            if (ReadProcessMemory(GetCurrentProcess(), image.Base + offset,
+                    buffer.data(), length, &read) && read == length)
             {
-                const PatternByte expected = pattern[index];
-                if (expected >= 0 &&
-                    std::to_integer<std::uint8_t>(image.Base[offset + index]) !=
-                        static_cast<std::uint8_t>(expected))
+                for (std::size_t index = 0; index < starts; ++index)
                 {
-                    matched = false;
-                    break;
+                    const auto bytes = std::span(buffer).subspan(index, pattern.size());
+                    if (std::ranges::equal(pattern, bytes,
+                            [](PatternByte expected, std::byte actual) noexcept
+                            {
+                                return expected < 0 ||
+                                    std::to_integer<std::uint8_t>(actual) == expected;
+                            }))
+                    {
+                        matches.push_back(image.Base + offset + index);
+                        if (matches.size() == maximum) return matches;
+                    }
                 }
             }
-
-            if (!matched)
-            {
-                continue;
-            }
-
-            matches.push_back(image.Base + offset);
-            if (matches.size() >= maximum)
-            {
-                break;
-            }
+            offset += starts;
         }
         return matches;
     }
 
-    [[nodiscard]] std::vector<const std::byte*> FindAllExecutable(
-        ImageView image,
-        std::span<const PatternByte> pattern,
-        std::size_t maximum)
+    [[nodiscard]] ImageView FindReadOnlyDataSection(ImageView image) noexcept
     {
-        std::vector<const std::byte*> matches;
-        if (image.Base == nullptr || pattern.empty() || maximum == 0 ||
-            image.Size < pattern.size())
+        if (image.Base == nullptr)
         {
-            return matches;
+            return {};
         }
-        matches.reserve(maximum);
-        const std::uintptr_t base =
-            reinterpret_cast<std::uintptr_t>(image.Base);
-        const std::uintptr_t limit = base + image.Size;
-        if (limit < base)
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(
+            image.Base);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+            image.Base + dos->e_lfanew);
+        const auto* sections = IMAGE_FIRST_SECTION(nt);
+        for (std::uint16_t index = 0;
+             index < nt->FileHeader.NumberOfSections; ++index)
         {
-            return matches;
+            const auto& section = sections[index];
+            if (std::memcmp(section.Name, ".rdata", 6) != 0 ||
+                section.VirtualAddress >= image.Size)
+            {
+                continue;
+            }
+            const std::size_t size = std::min<std::size_t>(
+                section.Misc.VirtualSize,
+                image.Size - section.VirtualAddress);
+            return {image.Base + section.VirtualAddress, size};
         }
-        for (std::uintptr_t address = base; address < limit;)
+        return {};
+    }
+
+    [[nodiscard]] bool ReadImageBytes(ImageView image,
+        std::uintptr_t address, void* output, std::size_t size,
+        bool executable) noexcept
+    {
+        const auto base = reinterpret_cast<std::uintptr_t>(image.Base);
+        if (base == 0 || address < base || address - base >= image.Size ||
+            size == 0 || size > image.Size - (address - base))
+            return false;
+        for (auto cursor = address; cursor - address < size;)
         {
             MEMORY_BASIC_INFORMATION info{};
-            if (VirtualQuery(reinterpret_cast<const void*>(address),
-                    &info, sizeof(info)) != sizeof(info))
-            {
-                break;
-            }
-            const std::uintptr_t regionBase =
-                reinterpret_cast<std::uintptr_t>(info.BaseAddress);
-            const std::uintptr_t regionLimit = regionBase + info.RegionSize;
-            if (regionLimit <= address || regionLimit < regionBase)
-            {
-                break;
-            }
-            const std::uintptr_t end = std::min(regionLimit, limit);
+            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &info,
+                    sizeof(info)) != sizeof(info) || info.State != MEM_COMMIT ||
+                info.AllocationBase != image.Base ||
+                (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
+                return false;
             const DWORD protection = info.Protect & 0xFFu;
-            const bool executable = info.State == MEM_COMMIT &&
-                (info.Protect & PAGE_GUARD) == 0u &&
-                (protection == PAGE_EXECUTE ||
-                 protection == PAGE_EXECUTE_READ ||
+            if (executable && protection != PAGE_EXECUTE &&
+                protection != PAGE_EXECUTE_READ &&
+                protection != PAGE_EXECUTE_READWRITE &&
+                protection != PAGE_EXECUTE_WRITECOPY)
+                return false;
+            const auto region = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
+            if (cursor < region || cursor - region >= info.RegionSize)
+                return false;
+            const auto available = info.RegionSize - (cursor - region);
+            const auto advance = std::min<std::size_t>(available,
+                size - (cursor - address));
+            cursor += advance;
+        }
+        SIZE_T read{};
+        return ReadProcessMemory(GetCurrentProcess(),
+            reinterpret_cast<const void*>(address), output, size, &read) != FALSE &&
+            read == size;
+    }
+
+    [[nodiscard]] std::vector<ImageView> ExecutablePageRanges(ImageView image)
+    {
+        std::vector<ImageView> ranges;
+        const auto base = reinterpret_cast<std::uintptr_t>(image.Base);
+        if (base == 0 || image.Size == 0 || base + image.Size < base)
+            return ranges;
+        const auto limit = base + image.Size;
+        for (auto address = base; address < limit;)
+        {
+            MEMORY_BASIC_INFORMATION info{};
+            if (VirtualQuery(reinterpret_cast<const void*>(address), &info,
+                    sizeof(info)) != sizeof(info))
+                break;
+            const auto region = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
+            const auto regionEnd = region + info.RegionSize;
+            if (regionEnd <= address || regionEnd < region)
+                break;
+            const auto end = std::min(regionEnd, limit);
+            const DWORD protection = info.Protect & 0xFFu;
+            const bool readableCode = info.State == MEM_COMMIT &&
+                info.AllocationBase == image.Base &&
+                (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0 &&
+                (protection == PAGE_EXECUTE_READ ||
                  protection == PAGE_EXECUTE_READWRITE ||
                  protection == PAGE_EXECUTE_WRITECOPY);
-            if (executable && end - address >= pattern.size())
+            if (readableCode)
             {
-                for (std::uintptr_t current = address;
-                     current <= end - pattern.size(); ++current)
-                {
-                    bool matched = true;
-                    for (std::size_t index = 0; index < pattern.size(); ++index)
-                    {
-                        const PatternByte expected = pattern[index];
-                        if (expected >= 0 &&
-                            std::to_integer<std::uint8_t>(
-                                *reinterpret_cast<const std::byte*>(current + index)) !=
-                                static_cast<std::uint8_t>(expected))
-                        {
-                            matched = false;
-                            break;
-                        }
-                    }
-                    if (matched)
-                    {
-                        matches.push_back(
-                            reinterpret_cast<const std::byte*>(current));
-                        if (matches.size() == maximum)
-                        {
-                            return matches;
-                        }
-                    }
-                }
+                if (!ranges.empty() && ranges.back().Base + ranges.back().Size ==
+                        reinterpret_cast<const std::byte*>(address))
+                    ranges.back().Size += end - address;
+                else
+                    ranges.push_back({reinterpret_cast<const std::byte*>(address),
+                        end - address});
             }
             address = end;
+        }
+        return ranges;
+    }
+
+    [[nodiscard]] std::vector<ImageView> ExecutableScanRanges(ImageView image)
+    {
+        std::vector<ImageView> ranges;
+        if (image.Base == nullptr) return ranges;
+        IMAGE_DOS_HEADER dos{};
+        IMAGE_NT_HEADERS64 nt{};
+        const auto base = reinterpret_cast<std::uintptr_t>(image.Base);
+        if (!ReadImageBytes(image, base, &dos, sizeof(dos), false) ||
+            dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 ||
+            static_cast<std::size_t>(dos.e_lfanew) >= image.Size ||
+            !ReadImageBytes(image, base + dos.e_lfanew, &nt, sizeof(nt), false) ||
+            nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.NumberOfSections > 96 ||
+            nt.FileHeader.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER64))
+            return ranges;
+        std::array<IMAGE_SECTION_HEADER, 96> sections{};
+        const auto count = static_cast<std::size_t>(nt.FileHeader.NumberOfSections);
+        if (count == 0 || !ReadImageBytes(image, base + dos.e_lfanew + sizeof(nt),
+                sections.data(), count * sizeof(IMAGE_SECTION_HEADER), false))
+            return ranges;
+        const auto pages = ExecutablePageRanges(image);
+        for (const auto& section : std::span(sections).first(count))
+        {
+            if (!(section.Characteristics & IMAGE_SCN_MEM_EXECUTE) ||
+                section.VirtualAddress >= image.Size) continue;
+            const auto size = std::min<std::size_t>(section.Misc.VirtualSize != 0
+                ? section.Misc.VirtualSize : section.SizeOfRawData,
+                image.Size - section.VirtualAddress);
+            const auto start = base + section.VirtualAddress;
+            const auto end = start + size;
+            for (const auto& page : pages)
+            {
+                const auto pageStart = reinterpret_cast<std::uintptr_t>(page.Base);
+                const auto first = std::max(start, pageStart);
+                const auto last = std::min(end, pageStart + page.Size);
+                if (first < last)
+                    ranges.push_back({reinterpret_cast<const std::byte*>(first), last - first});
+            }
+        }
+        std::ranges::sort(ranges, {}, &ImageView::Base);
+        std::vector<ImageView> merged;
+        for (const auto& range : ranges)
+        {
+            if (!merged.empty() && range.Base < merged.back().Base + merged.back().Size)
+            {
+                auto& previous = merged.back();
+                previous.Size = static_cast<std::size_t>(std::max(previous.Base + previous.Size,
+                    range.Base + range.Size) - previous.Base);
+            }
+            else merged.push_back(range);
+        }
+        return merged;
+    }
+
+    [[nodiscard]] std::uint64_t HashSectionSample(ImageView section) noexcept
+    {
+        if (section.Base == nullptr || section.Size == 0) return 0;
+        constexpr std::uint64_t OffsetBasis = 14695981039346656037ull;
+        constexpr std::uint64_t Prime = 1099511628211ull;
+        std::uint64_t hash = OffsetBasis;
+        std::array<std::uint8_t, 4096> buffer{};
+        const auto count = std::min(section.Size, buffer.size());
+        const auto hashWindow = [&](const std::byte* address) noexcept
+        {
+            SIZE_T read{};
+            if (ReadProcessMemory(GetCurrentProcess(), address, buffer.data(),
+                    count, &read) == FALSE || read != count)
+                return false;
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                hash ^= buffer[i];
+                hash *= Prime;
+            }
+            return true;
+        };
+        if (!hashWindow(section.Base) || (section.Size > count &&
+            !hashWindow(section.Base + section.Size - count)))
+            return 0;
+        return hash;
+    }
+
+    void RecordEnhancedPeFingerprint(ImageView image,
+        CEventGenerator::EventLocatorDiagnostics& diagnostics)
+    {
+        if (image.Base == nullptr) return;
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image.Base);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+            image.Base + dos->e_lfanew);
+        diagnostics.EnhancedPeTimeDateStamp = nt->FileHeader.TimeDateStamp;
+        diagnostics.EnhancedPeCheckSum = nt->OptionalHeader.CheckSum;
+        diagnostics.EnhancedPeSizeOfImage = nt->OptionalHeader.SizeOfImage;
+        diagnostics.EnhancedPeSectionCount = nt->FileHeader.NumberOfSections;
+        const auto* sections = IMAGE_FIRST_SECTION(nt);
+        for (std::uint16_t index = 0;
+             index < nt->FileHeader.NumberOfSections; ++index)
+        {
+            const auto& section = sections[index];
+            if (section.VirtualAddress >= image.Size) continue;
+            const std::size_t requested = section.Misc.VirtualSize != 0
+                ? section.Misc.VirtualSize : section.SizeOfRawData;
+            const std::size_t size = std::min<std::size_t>(
+                requested, image.Size - section.VirtualAddress);
+            if (size == 0) continue;
+            const ImageView view{image.Base + section.VirtualAddress, size};
+            if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 &&
+                diagnostics.EnhancedExecutableSectionCount <
+                    diagnostics.EnhancedExecutableSections.size())
+            {
+                auto& item = diagnostics.EnhancedExecutableSections[
+                    diagnostics.EnhancedExecutableSectionCount++];
+                item.Rva = section.VirtualAddress;
+                item.Size = static_cast<std::uint32_t>(size);
+                item.Characteristics = section.Characteristics;
+                std::memcpy(item.Name.data(), section.Name, 8);
+                item.SampleHash = HashSectionSample(view);
+            }
+            if (std::memcmp(section.Name, ".text", 5) == 0 &&
+                diagnostics.EnhancedTextSectionSize == 0)
+            {
+                diagnostics.EnhancedTextSectionRva = section.VirtualAddress;
+                diagnostics.EnhancedTextSectionSize = static_cast<std::uint32_t>(size);
+                diagnostics.EnhancedTextSampleHash = HashSectionSample(view);
+            }
+            else if (std::memcmp(section.Name, ".rdata", 6) == 0 &&
+                diagnostics.EnhancedRdataSectionSize == 0)
+            {
+                diagnostics.EnhancedRdataSectionRva = section.VirtualAddress;
+                diagnostics.EnhancedRdataSectionSize = static_cast<std::uint32_t>(size);
+                diagnostics.EnhancedRdataSampleHash = HashSectionSample(view);
+            }
+        }
+        const auto ranges = ExecutablePageRanges(image);
+        diagnostics.EnhancedExecutablePageRangeCount =
+            static_cast<std::uint32_t>(ranges.size());
+        for (const auto& range : ranges)
+            diagnostics.EnhancedExecutablePageBytes += range.Size;
+        const auto code = ExecutableScanRanges(image);
+        diagnostics.EnhancedCodeScanRangeCount = static_cast<std::uint32_t>(code.size());
+        for (const auto& range : code)
+            diagnostics.EnhancedCodeScanBytes += range.Size;
+    }
+
+    [[nodiscard]] std::vector<const std::byte*> FindAllExecutable(
+        ImageView image, std::span<const PatternByte> pattern, std::size_t maximum)
+    {
+        std::vector<const std::byte*> matches;
+        if (pattern.empty() || maximum == 0) return matches;
+        matches.reserve(maximum);
+        for (const auto& range : ExecutableScanRanges(image))
+        {
+            const auto found = FindAll(range, pattern, maximum - matches.size());
+            matches.insert(matches.end(), found.begin(), found.end());
+            if (matches.size() >= maximum) break;
         }
         return matches;
     }
@@ -431,8 +655,9 @@ namespace
                 return nullptr;
             }
             std::uintptr_t pointerValue = 0;
-            std::memcpy(&pointerValue,
-                image.Base + slotOffset, sizeof(pointerValue));
+            if (!ReadImageBytes(image, reinterpret_cast<std::uintptr_t>(
+                    image.Base + slotOffset), &pointerValue, sizeof(pointerValue), false))
+                return nullptr;
             const auto base = reinterpret_cast<std::uintptr_t>(image.Base);
             if (pointerValue < base || pointerValue - base >= image.Size)
             {
@@ -477,32 +702,19 @@ namespace
         ImageView image,
         const std::byte* instruction) noexcept
     {
-        const std::byte* target = ResolveEnhancedCodeReference(
-            image, instruction);
-        for (unsigned int depth = 0; depth < 3 && target != nullptr; ++depth)
-        {
-            if (!Contains(image, target, 1))
-            {
-                return nullptr;
-            }
-            const std::uint8_t opcode = ByteAt(target);
-            const bool forwarder = opcode == 0xE9u ||
-                (Contains(image, target, 6) && opcode == 0xFFu &&
-                 ByteAt(target + 1) == 0x25u);
-            if (!forwarder)
-            {
-                const RuntimeFunctionView function =
-                    ResolveRuntimeFunction(image, target);
-                if (!function ||
-                    target != image.Base + function.BeginRva)
-                {
-                    return nullptr;
-                }
-                return target;
-            }
-            target = ResolveEnhancedCodeReference(image, target);
-        }
-        return nullptr;
+        const auto* target = ResolveEnhancedCodeReference(image, instruction);
+        if (target == nullptr) return nullptr;
+        const auto trace = CEventGenerator::MethodTrace::Resolve(
+            reinterpret_cast<std::uintptr_t>(target),
+            [image](std::uintptr_t address, void* bytes, std::size_t size) noexcept
+            { return ReadImageBytes(image, address, bytes, size, true); },
+            [image](std::uintptr_t address, std::uintptr_t& pointer) noexcept
+            { return ReadImageBytes(image, address, &pointer, sizeof(pointer), false); });
+        if (trace.Reason != CEventGenerator::MethodTrace::Stop::Body)
+            return nullptr;
+        target = reinterpret_cast<const std::byte*>(trace.Body);
+        const auto function = ResolveRuntimeFunction(image, target);
+        return function && target == image.Base + function.BeginRva ? target : nullptr;
     }
 
     [[nodiscard]] EnhancedCallResolution FindEnhancedReceiverCallee(
@@ -510,14 +722,14 @@ namespace
         const std::byte* address,
         std::size_t position,
         std::uint8_t group,
-        bool allowPointerFallback) noexcept
+        bool allowPointerFallback, const std::byte* readableEnd) noexcept
     {
         const RuntimeFunctionView outer = ResolveRuntimeFunction(image, address);
         if (!outer)
         {
             return {};
         }
-        const std::byte* limit = image.Base + outer.EndRva;
+        const std::byte* limit = std::min(image.Base + outer.EndRva, readableEnd);
         const std::byte* branch = address + position;
         const std::byte* lastBranch = branch + 12;
         for (; branch < limit && branch < lastBranch; ++branch)
@@ -581,49 +793,53 @@ namespace
         {
             return result;
         }
-        for (std::size_t offset = 0; offset + 40 < image.Size; ++offset)
+        for (const auto& range : ExecutableScanRanges(image))
         {
-            const std::uint8_t first = ByteAt(image.Base + offset);
-            if (first != 0x81u && first != 0x83u &&
-                (first & 0xF0u) != 0x40u)
+            for (std::size_t offset = 0; offset + 40 < range.Size; ++offset)
             {
-                continue;
-            }
-            const auto decoded = DecodeEnhancedComparison(
-                image.Base + offset, image.Size - offset);
-            if (decoded.Length == 0 || decoded.WideImmediate != wideImmediate)
-            {
-                continue;
-            }
-            const EnhancedCallResolution resolution = FindEnhancedReceiverCallee(
-                image, image.Base + offset, decoded.Length,
-                decoded.GroupRegister, allowPointerFallback);
-            if (resolution.Callee == nullptr)
-            {
-                continue;
-            }
-            const RuntimeFunctionView function =
-                ResolveRuntimeFunction(image, image.Base + offset);
-            if (!function)
-            {
-                continue;
-            }
-            const std::byte* entry = image.Base + function.BeginRva;
-            const bool duplicate = std::any_of(result.begin(), result.end(),
-                [&](const EnhancedReceiverCandidate& candidate)
+                if ((offset & 0xffffu) == 0) CheckScanAuthority();
+                const std::uint8_t first = ByteAt(range.Base + offset);
+                if (first != 0x81u && first != 0x83u &&
+                    (first & 0xF0u) != 0x40u)
                 {
-                    return candidate.Entry == entry &&
-                        candidate.Callee == resolution.Callee;
-                });
-            if (!duplicate)
-            {
-                result.push_back({entry, resolution.Callee,
-                    image.Base + offset, resolution.Transfer, resolution.Callsite,
-                    decoded.GroupRegister, decoded.WideImmediate,
-                    resolution.Indirect});
-                if (result.size() > maximum)
+                    continue;
+                }
+                const auto decoded = DecodeEnhancedComparison(
+                    range.Base + offset, range.Size - offset);
+                if (decoded.Length == 0 || decoded.WideImmediate != wideImmediate)
                 {
-                    break;
+                    continue;
+                }
+                const EnhancedCallResolution resolution = FindEnhancedReceiverCallee(
+                    image, range.Base + offset, decoded.Length,
+                    decoded.GroupRegister, allowPointerFallback, range.Base + range.Size);
+                if (resolution.Callee == nullptr)
+                {
+                    continue;
+                }
+                const RuntimeFunctionView function =
+                    ResolveRuntimeFunction(image, range.Base + offset);
+                if (!function)
+                {
+                    continue;
+                }
+                const std::byte* entry = image.Base + function.BeginRva;
+                const bool duplicate = std::ranges::any_of(result,
+                    [&](const EnhancedReceiverCandidate& candidate)
+                    {
+                        return candidate.Entry == entry &&
+                            candidate.Callee == resolution.Callee;
+                    });
+                if (!duplicate)
+                {
+                    result.push_back({entry, resolution.Callee,
+                        range.Base + offset, resolution.Transfer, resolution.Callsite,
+                        decoded.GroupRegister, decoded.WideImmediate,
+                        resolution.Indirect});
+                    if (result.size() > maximum)
+                    {
+                        return result;
+                    }
                 }
             }
         }
@@ -1694,7 +1910,7 @@ namespace
         diagnostics.DispatchCalleeCandidateCount =
             static_cast<std::uint32_t>(groups.size());
         diagnostics.EnhancedMixedCalleeCount =
-            static_cast<std::uint32_t>(std::count_if(groups.begin(), groups.end(),
+            static_cast<std::uint32_t>(std::ranges::count_if(groups,
                 [](const CalleeGroup& group)
                 {
                     return group.PedCount > 0 && group.GlobalCount > 0;
@@ -1706,7 +1922,7 @@ namespace
         {
             order.push_back(index);
         }
-        std::sort(order.begin(), order.end(),
+        std::ranges::sort(order,
             [&](std::size_t leftIndex, std::size_t rightIndex)
             {
                 const auto& left = groups[leftIndex];
@@ -2107,7 +2323,7 @@ namespace
         const auto addOwner = [&](std::uint32_t rva, std::uint32_t kind)
         {
             if (rva == 0 || rva >= image.Size ||
-                std::any_of(owners.begin(), owners.end(),
+                std::ranges::any_of(owners,
                     [rva](const Owner& owner) { return owner.Rva == rva; }))
             {
                 return;
@@ -2616,8 +2832,7 @@ namespace
                     }
                     else
                     {
-                        const bool newRegion = std::none_of(
-                            regions.begin(), regions.end(),
+                        const bool newRegion = std::ranges::none_of(regions,
                             [&targetRegion](const RuntimeFunctionView& region)
                             {
                                 return region.BeginRva == targetRegion.BeginRva &&
@@ -2693,8 +2908,7 @@ namespace
                 continue;
             }
             ++result.BlockStarts;
-            const bool provisionalBlock = std::any_of(
-                provisionalRegions.begin(), provisionalRegions.end(),
+            const bool provisionalBlock = std::ranges::any_of(provisionalRegions,
                 [&region](const RuntimeFunctionView& candidate)
                 {
                     return candidate.BeginRva == region.BeginRva &&
@@ -4847,7 +5061,7 @@ namespace
         }
         diagnostics.EnhancedCallEvidenceCandidateCount =
             static_cast<std::uint32_t>(collected.size());
-        std::sort(collected.begin(), collected.end(),
+        std::ranges::sort(collected,
             [](const RankedEvidence& left, const RankedEvidence& right)
             {
                 if (left.Priority != right.Priority)
@@ -4880,57 +5094,74 @@ namespace
     {
         std::vector<std::uint32_t> countCallers;
         std::vector<std::uint32_t> typeCallers;
-        for (std::size_t offset = 0; offset + 5 <= image.Size; ++offset)
+        constexpr std::size_t chunk = 64 * 1024;
+        std::vector<std::byte> buffer(chunk + 4);
+        for (const auto& range : ExecutableScanRanges(image))
         {
-            const std::byte* callsite = image.Base + offset;
-            if (ByteAt(callsite) != 0xE8u)
+            for (std::size_t start = 0; start < range.Size;)
             {
-                continue;
-            }
-            const std::int64_t callee = static_cast<std::int64_t>(offset) +
-                5 + ReadInt32(callsite + 1);
-            const bool countTarget = callee == countFunctionRva;
-            const bool typeTarget = callee == typeFunctionRva;
-            if (!countTarget && !typeTarget)
-            {
-                continue;
-            }
-            const RuntimeFunctionView function =
-                ResolveRuntimeFunction(image, callsite);
-            if (!function)
-            {
-                continue;
-            }
-            auto& callers = countTarget ? countCallers : typeCallers;
-            if (std::find(callers.begin(), callers.end(),
-                function.BeginRva) == callers.end())
-            {
-                callers.push_back(function.BeginRva);
-            }
-            if (countTarget)
-            {
-                ++diagnostics.DirectCountCallerCount;
-            }
-            else
-            {
-                ++diagnostics.DirectEventTypeCallerCount;
-            }
-            ++diagnostics.DispatchCallsiteCandidateCount;
-            if (diagnostics.DispatchCallsiteDiagnosticCount <
-                diagnostics.DispatchCallsites.size())
-            {
-                auto& record = diagnostics.DispatchCallsites[
-                    diagnostics.DispatchCallsiteDiagnosticCount++];
-                record.WalkerRva = function.BeginRva;
-                record.CallsiteRva = static_cast<std::uint32_t>(offset);
-                record.CalleeRva = countTarget
-                    ? countFunctionRva : typeFunctionRva;
-                record.Relations = countTarget ? 1u : 2u;
+                const auto count = std::min(chunk, range.Size - start);
+                const auto length = std::min(count + 4, range.Size - start);
+                if (!ReadImageBytes(image, reinterpret_cast<std::uintptr_t>(range.Base + start), buffer.data(), length, true))
+                {
+                    start += count;
+                    continue;
+                }
+                for (std::size_t local = 0; local < count && local + 5 <= length; ++local)
+                {
+                    const auto* callsite = range.Base + start + local;
+                    const auto offset = static_cast<std::size_t>(callsite - image.Base);
+                    if (ByteAt(buffer.data() + local) != 0xE8u)
+                    {
+                        continue;
+                    }
+                    const std::int64_t callee = static_cast<std::int64_t>(offset) +
+                        5 + ReadInt32(buffer.data() + local + 1);
+                    const bool countTarget = countFunctionRva != 0 && callee == countFunctionRva;
+                    const bool typeTarget = typeFunctionRva != 0 && callee == typeFunctionRva;
+                    if (!countTarget && !typeTarget)
+                    {
+                        continue;
+                    }
+                    const RuntimeFunctionView function =
+                        ResolveRuntimeFunction(image, callsite);
+                    if (!function)
+                    {
+                        continue;
+                    }
+                    auto& callers = countTarget ? countCallers : typeCallers;
+                    if (std::ranges::find(callers,
+                        function.BeginRva) == callers.end())
+                    {
+                        callers.push_back(function.BeginRva);
+                    }
+                    if (countTarget)
+                    {
+                        ++diagnostics.DirectCountCallerCount;
+                    }
+                    else
+                    {
+                        ++diagnostics.DirectEventTypeCallerCount;
+                    }
+                    ++diagnostics.DispatchCallsiteCandidateCount;
+                    if (diagnostics.DispatchCallsiteDiagnosticCount <
+                        diagnostics.DispatchCallsites.size())
+                    {
+                        auto& record = diagnostics.DispatchCallsites[
+                            diagnostics.DispatchCallsiteDiagnosticCount++];
+                        record.WalkerRva = function.BeginRva;
+                        record.CallsiteRva = static_cast<std::uint32_t>(offset);
+                        record.CalleeRva = countTarget
+                            ? countFunctionRva : typeFunctionRva;
+                        record.Relations = countTarget ? 1u : 2u;
+                    }
+                }
+                start += count;
             }
         }
         for (const std::uint32_t entry : countCallers)
         {
-            if (std::find(typeCallers.begin(), typeCallers.end(), entry) ==
+            if (std::ranges::find(typeCallers, entry) ==
                 typeCallers.end())
             {
                 continue;
@@ -4948,25 +5179,40 @@ namespace
             diagnostics.RelatedEventWalkerCandidateCount;
     }
 
+    [[nodiscard]] void* ResolveLegacyEntry(ImageView image, const std::byte* match,
+        std::size_t back) noexcept
+    {
+        if (!match || match < image.Base || !Contains(image, match, 1)) return nullptr;
+        const auto frame = ResolveRuntimeFunction(image, match);
+        if (!frame) return nullptr;
+        const auto matchRva = static_cast<std::size_t>(match - image.Base);
+        if (frame.BeginRva >= matchRva || frame.EndRva <= matchRva) return nullptr;
+        const auto distance = matchRva - frame.BeginRva;
+        const auto* entry = image.Base + frame.BeginRva;
+        std::array<std::byte, 16> code{};
+        if (distance == back)
+            return ReadImageBytes(image, reinterpret_cast<std::uintptr_t>(entry), code.data(), code.size(), true)
+                ? const_cast<std::byte*>(entry) : nullptr;
+        return nullptr;
+    }
+
     [[nodiscard]] void* FindLegacyDamageProcess(ImageView image)
     {
-        const auto current = FindAll(image, DamageProcessPatternCurrent, 2);
-        const auto legacy = FindAll(image, DamageProcessPatternLegacy, 2);
+        const auto current = FindAllExecutable(image, DamageProcessPatternCurrent, 2);
+        const auto legacy = FindAllExecutable(image, DamageProcessPatternLegacy, 2);
         if (current.size() == 1 && legacy.empty())
         {
-            constexpr std::ptrdiff_t EntryOffset = -0x56;
-            return const_cast<std::byte*>(current[0] + EntryOffset);
+            return ResolveLegacyEntry(image, current[0], 0x56);
         }
         if (legacy.size() == 1 && current.empty())
         {
-            constexpr std::ptrdiff_t EntryOffset = -0x5D;
-            return const_cast<std::byte*>(legacy[0] + EntryOffset);
+            return ResolveLegacyEntry(image, legacy[0], 0x5D);
         }
         return nullptr;
     }
 
     [[nodiscard]] std::uint32_t GetGameBuild(
-        const std::array<wchar_t, MAX_PATH>& path) noexcept
+        const std::array<wchar_t, MAX_PATH>& path)
     {
         if (path[0] == L'\0')
         {
@@ -5012,9 +5258,9 @@ namespace
     {
         using namespace CEventGenerator;
 
-        const auto pedMatches = FindAll(image, PedEventPattern, 4);
-        const auto globalMatches = FindAll(image, GlobalEventPattern, 2);
-        const auto damageMatches = FindAll(image, DamageEventPattern, 2);
+        const auto pedMatches = FindAllExecutable(image, PedEventPattern, 4);
+        const auto globalMatches = FindAllExecutable(image, GlobalEventPattern, 2);
+        const auto damageMatches = FindAllExecutable(image, DamageEventPattern, 2);
         result.Diagnostics.PedMatchCount =
             static_cast<std::uint32_t>(pedMatches.size());
         result.Diagnostics.GlobalMatchCount =
@@ -5038,17 +5284,10 @@ namespace
             return result;
         }
 
-        constexpr std::ptrdiff_t EntryOffset = -0x36;
-        result.Targets.Functions[0] = const_cast<std::byte*>(
-            pedMatches[0] + EntryOffset);
-        result.Targets.Functions[1] = const_cast<std::byte*>(
-            pedMatches[1] + EntryOffset);
-        result.Targets.Functions[2] = const_cast<std::byte*>(
-            globalMatches[0] + EntryOffset);
-
-        constexpr std::ptrdiff_t DamageEntryOffset = -0x1F;
-        result.Targets.DamageFunction = const_cast<std::byte*>(
-            damageMatches[0] + DamageEntryOffset);
+        result.Targets.Functions[0] = ResolveLegacyEntry(image, pedMatches[0], 0x36);
+        result.Targets.Functions[1] = ResolveLegacyEntry(image, pedMatches[1], 0x36);
+        result.Targets.Functions[2] = ResolveLegacyEntry(image, globalMatches[0], 0x36);
+        result.Targets.DamageFunction = ResolveLegacyEntry(image, damageMatches[0], 0x1F);
         result.Targets.DamageProcessFunction = FindLegacyDamageProcess(image);
         const std::uint32_t legacySlotShift =
             result.Targets.GameBuild >= 2802 ? 6u : 0u;
@@ -5061,7 +5300,8 @@ namespace
         result.Diagnostics.EventTypeVFuncOffset =
             result.Targets.EventIdVFuncOffset;
 
-        if (result.Targets.Functions[0] == result.Targets.Functions[1] ||
+        if (std::ranges::contains(result.Targets.Functions, static_cast<void*>(nullptr)) ||
+            result.Targets.Functions[0] == result.Targets.Functions[1] ||
             result.Targets.Functions[0] == result.Targets.Functions[2] ||
             result.Targets.Functions[1] == result.Targets.Functions[2] ||
             result.Targets.DamageFunction == nullptr ||
@@ -5160,12 +5400,12 @@ namespace
         const std::byte* damageEntry = ResolveFiveMReceiverEntry(
             image, damage[0], DamageEntryBackOffset, DamageEventPattern.size());
         diagnostic.FiveMReceiverPathStatus = 2;
-        if (std::any_of(functions.begin(), functions.end(),
+        if (std::ranges::any_of(functions,
                 [](const std::byte* function) { return function == nullptr; }) ||
             damageEntry == nullptr ||
             functions[0] == functions[1] || functions[0] == functions[2] ||
             functions[1] == functions[2] ||
-            std::find(functions.begin(), functions.end(), damageEntry) !=
+            std::ranges::find(functions, damageEntry) !=
                 functions.end())
         {
             return false;
@@ -5206,17 +5446,2043 @@ namespace
         return true;
     }
 
+    template<std::size_t N, std::size_t F>
+    void AuditSplitSignature(ImageView image,
+        const std::array<PatternByte, N>& pattern,
+        const std::array<std::size_t, F>& lengths,
+        CEventGenerator::SplitSignatureDiagnostic& diagnostic)
+    {
+        constexpr std::size_t SearchLimit = 8192;
+        const std::span<const PatternByte> bytes(pattern);
+        const auto first = FindAllExecutable(image, bytes.first(lengths[0]), SearchLimit + 1);
+        diagnostic.FirstFragmentHits = static_cast<std::uint32_t>(first.size());
+        diagnostic.Truncated = first.size() > SearchLimit ? 1u : 0u;
+        const auto base = reinterpret_cast<std::uintptr_t>(image.Base);
+        const auto code = [image](std::uintptr_t at, void* data, std::size_t size) noexcept
+        { return ReadImageBytes(image, at, data, size, true); };
+        const auto pointer = [image](std::uintptr_t at, std::uintptr_t& value) noexcept
+        { return ReadImageBytes(image, at, &value, sizeof(value), false); };
+        const auto fragmentMatches = [&](std::uintptr_t at, std::size_t offset, std::size_t size) noexcept
+        {
+            std::array<std::uint8_t, 16> data{};
+            if (size == 0 || size > data.size() || offset > pattern.size() ||
+                size > pattern.size() - offset || !code(at, data.data(), size)) return false;
+            for (std::size_t i = 0; i < size; ++i)
+                if (pattern[offset + i] >= 0 && data[i] != static_cast<std::uint8_t>(pattern[offset + i]))
+                    return false;
+            return true;
+        };
+        for (std::size_t i = 0; i < first.size() && i < SearchLimit; ++i)
+        {
+            const auto start = reinterpret_cast<std::uintptr_t>(first[i]);
+            auto cursor = start;
+            std::size_t offset{};
+            std::uint32_t transfers{};
+            bool complete = true;
+            std::uint32_t stop = 0;
+            for (const auto length : lengths)
+            {
+                if (!fragmentMatches(cursor, offset, length))
+                {
+                    const auto trace = CEventGenerator::MethodTrace::Resolve(cursor, code, pointer);
+                    stop = std::to_underlying(trace.Reason);
+                    if (trace.Reason != CEventGenerator::MethodTrace::Stop::Body ||
+                        trace.Count <= 1 || !fragmentMatches(trace.Body, offset, length))
+                    {
+                        if (trace.Reason == CEventGenerator::MethodTrace::Stop::Body && trace.Body != 0)
+                            cursor = trace.Body;
+                        complete = false;
+                        break;
+                    }
+                    transfers += static_cast<std::uint32_t>(trace.Count - 1);
+                    cursor = trace.Body;
+                }
+                if (length > (std::numeric_limits<std::uintptr_t>::max)() - cursor)
+                { complete = false; break; }
+                cursor += length;
+                offset += length;
+            }
+            if (!complete || offset != pattern.size())
+            {
+                ++diagnostic.PartialCount;
+                auto& samples = diagnostic.PartialSamples;
+                auto position = std::ranges::find(samples, 0u, &CEventGenerator::PartialSignatureDiagnostic::Rva);
+                if (position == samples.end())
+                    position = std::ranges::min_element(samples, {}, &CEventGenerator::PartialSignatureDiagnostic::MatchedBytes);
+                if (position->Rva == 0 || offset > position->MatchedBytes)
+                {
+                    *position = {};
+                    position->Rva = static_cast<std::uint32_t>(start - base);
+                    const auto entry = ResolveRuntimeFunction(image, first[i]);
+                    position->EntryRva = entry ? entry.BeginRva : 0u;
+                    position->FailureRva = cursor >= base && cursor - base < image.Size
+                        ? static_cast<std::uint32_t>(cursor - base) : 0u;
+                    position->MatchedBytes = static_cast<std::uint32_t>(offset);
+                    position->TransferStop = stop;
+                    if (position->FailureRva != 0)
+                    {
+                        const auto length = std::min<std::size_t>(position->Bytes.size(),
+                            image.Size - position->FailureRva);
+                        if (code(cursor, position->Bytes.data(), length))
+                            position->ByteCount = static_cast<std::uint32_t>(length);
+                    }
+                }
+                continue;
+            }
+            ++diagnostic.CompleteMatches;
+            if (transfers != 0) ++diagnostic.SplitMatches;
+            const auto entry = ResolveRuntimeFunction(image, first[i]);
+            if (entry) ++diagnostic.RuntimeFunctionMatches;
+            const auto sample = diagnostic.SampleCount;
+            if (sample < diagnostic.SampleRvas.size())
+            {
+                diagnostic.SampleRvas[sample] = static_cast<std::uint32_t>(start - base);
+                diagnostic.SampleEntryRvas[sample] = entry ? entry.BeginRva : 0u;
+                diagnostic.SampleTransferCounts[sample] = transfers;
+                ++diagnostic.SampleCount;
+            }
+        }
+    }
+
+    void RecordEnhancedSplitSignatures(ImageView image,
+        CEventGenerator::EventLocatorDiagnostics& diagnostics)
+    {
+        auto& audit = diagnostics.EnhancedSplitSignatures;
+        AuditSplitSignature(image, PedEventPattern,
+            std::array<std::size_t, 5>{7,2,3,5,2}, audit[0]);
+        AuditSplitSignature(image, GlobalEventPattern,
+            std::array<std::size_t, 4>{10,2,3,1}, audit[1]);
+        AuditSplitSignature(image, DamageEventPattern,
+            std::array<std::size_t, 3>{3,3,3}, audit[2]);
+        AuditSplitSignature(image, EnhancedEventTypePattern,
+            std::array<std::size_t, 6>{7,2,3,3,3,2}, audit[3]);
+    }
+
+    constexpr std::array<std::uint32_t, 7> ReferenceGroup0{8, 26, 29, 124, 125, 126, 128};
+    constexpr std::array<std::uint32_t, 4> ReferenceGroup1{19, 48, 75, 133};
+    constexpr std::array<std::uint32_t, 1> ReferenceGroup2{17};
+    constexpr std::array<std::uint32_t, 11> ReferenceGroup3{84, 90, 91, 93, 95, 104, 108, 115, 116, 121, 123};
+    constexpr std::array<std::uint32_t, 2> ReferenceGroup4{79, 103};
+    constexpr std::array<std::uint32_t, 2> ReferenceGroup5{14, 73};
+    constexpr std::array<std::span<const std::uint32_t>, 6> ReferenceGroups{
+        ReferenceGroup0, ReferenceGroup1, ReferenceGroup2,
+        ReferenceGroup3, ReferenceGroup4, ReferenceGroup5};
+
+    struct ConstructorFamilyAccumulator final
+    {
+        std::uint32_t ArgumentsTerminal{};
+        std::uint32_t EntityTerminal{};
+        std::uint32_t Vtables{};
+        std::bitset<512> Types{};
+    };
+
+    [[nodiscard]] auto ConstructorFamilyKey(const CEventGenerator::ConstructorEvidence& candidate) noexcept
+    {
+        return (static_cast<std::uint64_t>(candidate.TerminalRvas[1]) << 32) |
+            candidate.TerminalRvas[2];
+    }
+
+    void SummarizeConstructorFamilies(
+        std::vector<CEventGenerator::ConstructorEvidence>& candidates,
+        CEventGenerator::EventLocatorDiagnostics& diagnostic)
+    {
+        using namespace CEventGenerator;
+        std::unordered_map<std::uint64_t, ConstructorFamilyAccumulator> families;
+        std::bitset<512> references{};
+        for (const auto group : ReferenceGroups)
+            for (const auto type : group) references.set(type);
+        for (const auto& candidate : candidates)
+        {
+            if (candidate.ArgumentsShape != 1u || !candidate.TerminalRvas[1] ||
+                !candidate.TerminalRvas[2] || !candidate.FunctionRva) continue;
+            auto& family = families[ConstructorFamilyKey(candidate)];
+            family.ArgumentsTerminal = candidate.TerminalRvas[1];
+            family.EntityTerminal = candidate.TerminalRvas[2];
+            ++family.Vtables;
+            family.Types.set(candidate.TypeValue);
+        }
+        diagnostic.ConstructorUniqueVtables = static_cast<std::uint32_t>(candidates.size());
+        diagnostic.ConstructorFamilyGroupCount = static_cast<std::uint32_t>(families.size());
+        std::unordered_map<std::uint64_t, std::uint32_t> bestOverlap;
+        for (std::size_t i = 0; i < ReferenceGroups.size(); ++i)
+        {
+            const auto reference = ReferenceGroups[i];
+            std::vector<ConstructorFamilyEvidence> ranked;
+            for (const auto& [key, family] : families)
+            {
+                ConstructorFamilyEvidence evidence{};
+                evidence.ReferenceGroup = static_cast<std::uint32_t>(i);
+                evidence.ReferenceTypeCount = static_cast<std::uint32_t>(reference.size());
+                evidence.ArgumentsTerminalRva = family.ArgumentsTerminal;
+                evidence.EntityTerminalRva = family.EntityTerminal;
+                evidence.CandidateVtables = family.Vtables;
+                evidence.DistinctTypes = static_cast<std::uint32_t>(family.Types.count());
+                for (const auto type : reference)
+                    if (family.Types.test(type)) evidence.MatchedTypeIds[evidence.MatchedTypes++] = type;
+                if (!evidence.MatchedTypes) continue;
+                evidence.OtherReferenceTypes = static_cast<std::uint32_t>((family.Types & references).count()) - evidence.MatchedTypes;
+                bestOverlap[key] = std::max(bestOverlap[key], evidence.MatchedTypes);
+                ranked.push_back(evidence);
+            }
+            std::ranges::sort(ranked, [](const auto& left, const auto& right)
+            {
+                if (left.MatchedTypes != right.MatchedTypes) return left.MatchedTypes > right.MatchedTypes;
+                if (left.OtherReferenceTypes != right.OtherReferenceTypes) return left.OtherReferenceTypes < right.OtherReferenceTypes;
+                if (left.ArgumentsTerminalRva != right.ArgumentsTerminalRva) return left.ArgumentsTerminalRva < right.ArgumentsTerminalRva;
+                return left.EntityTerminalRva < right.EntityTerminalRva;
+            });
+            for (const auto& evidence : std::span(ranked).first(std::min<std::size_t>(ranked.size(), 3)))
+                diagnostic.ConstructorFamilies[diagnostic.ConstructorFamilyShown++] = evidence;
+        }
+        const auto score = [&](const ConstructorEvidence& candidate)
+        {
+            const auto overlap = bestOverlap.find(ConstructorFamilyKey(candidate));
+            return (candidate.ArgumentsShape == 1u ? 32u : 0u) +
+                (candidate.FunctionRva != 0 ? 16u : 0u) +
+                (references.test(candidate.TypeValue) ? 128u : 0u) +
+                (overlap == bestOverlap.end() ? 0u : overlap->second * 4u);
+        };
+        std::ranges::sort(candidates, [&](const auto& left, const auto& right)
+        {
+            if (score(left) != score(right)) return score(left) > score(right);
+            return left.VtableRva < right.VtableRva;
+        });
+        const auto count = std::min(candidates.size(), diagnostic.ConstructorEvidenceSamples.size());
+        diagnostic.ConstructorEvidenceShown = static_cast<std::uint32_t>(count);
+        std::ranges::copy(std::span(candidates).first(count), diagnostic.ConstructorEvidenceSamples.begin());
+    }
+
+    [[nodiscard]] bool IsLinearDirectCallBoundary(ImageView image,
+        RuntimeFunctionView function, std::uint32_t callsite) noexcept
+    {
+        if (!function || callsite < function.BeginRva ||
+            callsite >= function.EndRva || function.EndRva - callsite < 5u)
+            return false;
+        const auto offset = callsite - function.BeginRva;
+        constexpr std::size_t MaximumBytes = 4096;
+        if (offset > MaximumBytes - 5) return false;
+        std::array<std::uint8_t, MaximumBytes> code{};
+        const auto size = static_cast<std::size_t>(offset) + 5;
+        if (!ReadImageBytes(image, reinterpret_cast<std::uintptr_t>(image.Base + function.BeginRva),
+                code.data(), size, true)) return false;
+        std::size_t cursor{};
+        for (std::size_t instructions = 0; cursor <= offset && instructions < 512; ++instructions)
+        {
+            std::array<std::uint8_t, 16> bytes{};
+            const auto available = std::min<std::size_t>(15, size - cursor);
+            std::memcpy(bytes.data(), code.data() + cursor, available);
+            hde64s instruction{};
+            const auto length = hde64_disasm(bytes.data(), &instruction);
+            if (length == 0 || length > available || (instruction.flags & F_ERROR)) return false;
+            if (cursor == offset)
+                return bytes[0] == 0xE8u && length == 5u;
+            cursor += length;
+        }
+        return false;
+    }
+
+    void RecordConstructorCallerEvidence(ImageView image,
+        CEventGenerator::EventLocatorDiagnostics& diagnostic,
+        std::span<const CEventGenerator::ConstructorEvidence> candidates,
+        std::unordered_set<std::uint32_t>& entries,
+        std::unordered_set<std::uint32_t>& callers)
+    {
+        using namespace CEventGenerator;
+        for (const auto& candidate : candidates)
+        {
+            if (!candidate.FunctionRva || candidate.ArgumentsShape != 1u ||
+                !candidate.TerminalRvas[1] || !candidate.TerminalRvas[2]) continue;
+            if (std::ranges::any_of(std::span(diagnostic.ConstructorFamilies).first(
+                    std::min<std::size_t>(diagnostic.ConstructorFamilyShown, diagnostic.ConstructorFamilies.size())),
+                    [&](const auto& family)
+                    {
+                        return family.MatchedTypes == family.ReferenceTypeCount &&
+                            family.OtherReferenceTypes == 0u &&
+                            family.ArgumentsTerminalRva == candidate.TerminalRvas[1] &&
+                            family.EntityTerminalRva == candidate.TerminalRvas[2];
+                    })) entries.insert(candidate.FunctionRva);
+        }
+        if (entries.empty()) return;
+        constexpr std::size_t Chunk = 64 * 1024;
+        std::vector<std::uint8_t> buffer(Chunk + 4);
+        const auto base = reinterpret_cast<std::uintptr_t>(image.Base);
+        for (const auto& range : ExecutableScanRanges(image))
+        {
+            for (std::size_t offset = 0; offset < range.Size;)
+            {
+                const auto count = std::min(Chunk, range.Size - offset);
+                const auto length = std::min(count + 4, range.Size - offset);
+                const auto start = reinterpret_cast<std::uintptr_t>(range.Base + offset);
+                if (ReadImageBytes(image, start, buffer.data(), length, true))
+                {
+                    for (std::size_t i = 0; i < count && i + 5 <= length; ++i)
+                    {
+                        if (buffer[i] != 0xE8u) continue;
+                        std::int32_t displacement{};
+                        std::memcpy(&displacement, buffer.data() + i + 1, sizeof(displacement));
+                        const auto target = MethodTrace::RelativeAddress(start + i, 5, displacement);
+                        if (!target || *target < base || *target - base >= image.Size) continue;
+                        const auto entry = static_cast<std::uint32_t>(*target - base);
+                        if (!entries.contains(entry)) continue;
+                        if (diagnostic.ConstructorCallerHits == 1024)
+                        {
+                            diagnostic.ConstructorCallerTruncated = true;
+                            return;
+                        }
+                        ++diagnostic.ConstructorCallerHits;
+                        const auto callsite = static_cast<std::uint32_t>(start + i - base);
+                        const auto frame = ResolveRuntimeFunction(image, image.Base + callsite);
+                        if (!frame) { ++diagnostic.ConstructorCallerOmitted; continue; }
+                        const auto boundary = IsLinearDirectCallBoundary(image, frame, callsite);
+                        if (boundary) ++diagnostic.ConstructorCallerBoundaries;
+                        const auto size = std::min<std::size_t>(frame.Size(), 4096u);
+                        std::vector<std::byte> code(size);
+                        IncomingCfgTrace cfg{};
+                        if (callsite - frame.BeginRva < size && ReadImageBytes(image,
+                                reinterpret_cast<std::uintptr_t>(image.Base + frame.BeginRva),
+                                code.data(), code.size(), true))
+                            cfg = TraceIncomingCallerGraph(code.data(), code.size(), callsite - frame.BeginRva);
+                        else ++diagnostic.ConstructorCallerReadFailures;
+                        if (cfg.Boundary)
+                        {
+                            ++diagnostic.ConstructorCallerCfgBoundaries;
+                            callers.insert(frame.BeginRva);
+                        }
+                        const ConstructorCallerEvidence evidence{entry, frame.BeginRva, callsite,
+                            frame.EndRva, boundary, cfg.Boundary != 0u, cfg.UnknownExits};
+                        auto& samples = diagnostic.ConstructorCallers;
+                        if (diagnostic.ConstructorCallerShown < samples.size())
+                            samples[diagnostic.ConstructorCallerShown++] = evidence;
+                        else
+                        {
+                            ++diagnostic.ConstructorCallerOmitted;
+                            if (evidence.CfgBoundary)
+                            {
+                                const auto weak = std::ranges::find(samples, false, &ConstructorCallerEvidence::CfgBoundary);
+                                if (weak != samples.end()) *weak = evidence;
+                            }
+                        }
+                    }
+                }
+                offset += count;
+            }
+        }
+    }
+
+    void RecordConstructorEvidence(ImageView image,
+        CEventGenerator::EventLocatorDiagnostics& diagnostic,
+        std::vector<CEventGenerator::ConstructorEvidence>& candidates)
+    {
+        using namespace CEventGenerator;
+        const auto rdata = FindReadOnlyDataSection(image);
+        if (!rdata.Base || rdata.Size < 0x100) return;
+        const auto base = reinterpret_cast<std::uintptr_t>(image.Base);
+        const auto dataBase = reinterpret_cast<std::uintptr_t>(rdata.Base);
+        const auto ranges = ExecutableScanRanges(image);
+        const auto code = [image, &ranges](std::uintptr_t at, void* out, std::size_t length) noexcept
+        {
+            if (!std::ranges::any_of(ranges, [at, length](const ImageView& range)
+            {
+                const auto start = reinterpret_cast<std::uintptr_t>(range.Base);
+                return at >= start && at - start < range.Size && length <= range.Size - (at - start);
+            })) return false;
+            return ReadImageBytes(image, at, out, length, true);
+        };
+        const auto pointer = [image](std::uintptr_t at, std::uintptr_t& value) noexcept
+        { return ReadImageBytes(image, at, &value, sizeof(value), false); };
+        constexpr std::array<std::uint32_t, 3> slots{0x48u, 0x60u, 0xF8u};
+        std::vector<ConstructorEvidence> sites;
+        std::unordered_map<std::uint32_t, std::size_t> byVtable;
+        constexpr std::size_t Chunk = 64 * 1024;
+        std::vector<std::uint8_t> buffer(Chunk + 15);
+        for (const auto& range : ranges)
+        {
+            for (std::size_t offset = 0; offset < range.Size;)
+            {
+                const auto count = std::min(Chunk, range.Size - offset);
+                const auto length = std::min(count + 15, range.Size - offset);
+                const auto start = reinterpret_cast<std::uintptr_t>(range.Base + offset);
+                if (code(start, buffer.data(), length))
+                {
+                    for (std::size_t i = 0; i < count && i + 10 <= length; ++i)
+                    {
+                        const auto b = std::span(buffer).subspan(i);
+                        if ((b[0] != 0x48 && b[0] != 0x4C) || b[1] != 0x8D ||
+                            (b[2] & 0xC7) != 0x05 || (b[7] & 0xFA) != 0x48 ||
+                            b[8] != 0x89 || (b[9] & 0xC0) != 0 ||
+                            (b[9] & 7u) == 4u || (b[9] & 7u) == 5u) continue;
+                        const auto source = ((b[2] >> 3) & 7u) + ((b[0] & 4u) ? 8u : 0u);
+                        const auto stored = ((b[9] >> 3) & 7u) + ((b[7] & 4u) ? 8u : 0u);
+                        if (source != stored) continue;
+                        std::int32_t displacement{};
+                        std::memcpy(&displacement, b.data() + 3, sizeof(displacement));
+                        const auto table = MethodTrace::RelativeAddress(start + i, 7, displacement);
+                        if (!table || *table < dataBase || *table - dataBase > rdata.Size - 0x100 ||
+                            *table % sizeof(std::uintptr_t) != 0) continue;
+                        if (diagnostic.ConstructorEvidenceProbeCount == 16384)
+                        {
+                            diagnostic.ConstructorEvidenceTruncated = true;
+                            SummarizeConstructorFamilies(candidates, diagnostic);
+                            candidates = std::move(sites);
+                            return;
+                        }
+                        ++diagnostic.ConstructorEvidenceProbeCount;
+                        std::uintptr_t first{};
+                        std::array<std::uint8_t, 1> firstCode{};
+                        if (!pointer(*table, first) || !code(first, firstCode.data(), firstCode.size())) continue;
+                        ConstructorEvidence evidence{};
+                        evidence.LeaRva = static_cast<std::uint32_t>(start + i - base);
+                        evidence.StoreRva = evidence.LeaRva + 7;
+                        evidence.ObjectBaseRegister = (b[9] & 7u) + ((b[7] & 1u) ? 8u : 0u);
+                        evidence.VtableRva = static_cast<std::uint32_t>(*table - base);
+                        bool readable = true;
+                        for (std::size_t slot = 0; slot < slots.size(); ++slot)
+                        {
+                            std::uintptr_t method{};
+                            if (!pointer(*table + slots[slot], method) || method < base || method - base >= image.Size)
+                            { readable = false; break; }
+                            const auto trace = MethodTrace::Resolve(method, code, pointer);
+                            evidence.MethodRvas[slot] = static_cast<std::uint32_t>(method - base);
+                            evidence.Stops[slot] = std::to_underlying(trace.Reason);
+                            if (trace.Reason == MethodTrace::Stop::Body && trace.Body >= base && trace.Body - base < image.Size)
+                                evidence.TerminalRvas[slot] = static_cast<std::uint32_t>(trace.Body - base);
+                            if (slot == 0)
+                            {
+                                const auto type = MethodTrace::TypeConstant(trace);
+                                if (!type || *type > 511u) { readable = false; break; }
+                                evidence.TypeValue = *type;
+                                evidence.TypeReturnTail = std::to_underlying(MethodTrace::AnalyzeConstantReturn(trace)->Tail);
+                            }
+                            if (slot == 1)
+                            {
+                                evidence.ArgumentsShape = MethodTrace::ArgumentsShape(trace);
+                                if (const auto value = MethodTrace::AnalyzeConstantReturn(trace))
+                                    evidence.ArgumentsReturnTail = std::to_underlying(value->Tail);
+                            }
+                        }
+                        if (!readable) continue;
+                        const auto frame = ResolveRuntimeFunction(image, image.Base + evidence.LeaRva);
+                        if (frame && evidence.StoreRva + 3 <= frame.EndRva) evidence.FunctionRva = frame.BeginRva;
+                        ++diagnostic.ConstructorEvidenceCount;
+                        sites.push_back(evidence);
+                        const auto [position, inserted] = byVtable.try_emplace(evidence.VtableRva, candidates.size());
+                        if (inserted) candidates.push_back(evidence);
+                        else if (candidates[position->second].FunctionRva == 0 && evidence.FunctionRva != 0)
+                            candidates[position->second] = evidence;
+                    }
+                }
+                offset += count;
+            }
+        }
+        SummarizeConstructorFamilies(candidates, diagnostic);
+        candidates = std::move(sites);
+    }
+
+    struct SemanticRange final
+    {
+        std::uint32_t Rva{};
+        std::vector<std::uint8_t> Bytes;
+    };
+
+    struct SemanticImage final
+    {
+        std::vector<SemanticRange> Ranges;
+        [[nodiscard]] std::span<const std::uint8_t> Window(
+            std::uint32_t rva, std::size_t limit) const noexcept
+        {
+            const auto it = std::ranges::upper_bound(Ranges, rva, {}, &SemanticRange::Rva);
+            if (it == Ranges.begin()) return {};
+            const auto& range = *std::prev(it);
+            const auto offset = static_cast<std::size_t>(rva - range.Rva);
+            if (offset >= range.Bytes.size()) return {};
+            return std::span(range.Bytes).subspan(offset,
+                std::min(limit, range.Bytes.size() - offset));
+        }
+        [[nodiscard]] bool Read(std::uintptr_t rva, void* out, std::size_t length) const noexcept
+        {
+            if (rva > UINT32_MAX) return false;
+            const auto bytes = Window(static_cast<std::uint32_t>(rva), length);
+            if (bytes.size() != length) return false;
+            std::memcpy(out, bytes.data(), length);
+            return true;
+        }
+    };
+
+    [[nodiscard]] bool DecodeSemantic(std::span<const std::uint8_t> input,
+        hde64s& decoded) noexcept
+    {
+        if (input.empty()) return false;
+        std::array<std::uint8_t, 16> bytes{};
+        const auto size = std::min(input.size(), std::size_t{15});
+        std::ranges::copy(input.first(size), bytes.begin());
+        const auto length = hde64_disasm(bytes.data(), &decoded);
+        return length != 0 && length <= size && !(decoded.flags & F_ERROR);
+    }
+
+    [[nodiscard]] constexpr std::optional<std::int32_t> SemanticDisplacement(
+        const hde64s& d) noexcept
+    {
+        if (d.flags & F_DISP32) return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(d.disp.disp32));
+        if (d.flags & F_DISP8) return std::bit_cast<std::int8_t>(d.disp.disp8);
+        if (d.flags & F_DISP16) return std::nullopt;
+        return 0;
+    }
+
+    [[nodiscard]] constexpr std::optional<unsigned> SemanticBase(const hde64s& d) noexcept
+    {
+        if (!(d.flags & F_MODRM) || d.modrm_mod == 3u || d.p_67 || d.p_seg ||
+            (d.flags & F_PREFIX_REX2)) return std::nullopt;
+        if (d.flags & F_SIB)
+        {
+            if (d.sib_index != 4u || d.rex_x || (d.modrm_mod == 0u && d.sib_base == 5u))
+                return std::nullopt;
+            return static_cast<unsigned>(d.sib_base) + (d.rex_b ? 8u : 0u);
+        }
+        if (d.modrm_mod == 0u && d.modrm_rm == 5u) return std::nullopt;
+        return static_cast<unsigned>(d.modrm_rm) + (d.rex_b ? 8u : 0u);
+    }
+
+    [[nodiscard]] constexpr unsigned SemanticReg(const hde64s& d) noexcept
+    { return static_cast<unsigned>(d.modrm_reg) + (d.rex_r ? 8u : 0u); }
+
+    [[nodiscard]] constexpr unsigned SemanticRm(const hde64s& d) noexcept
+    { return static_cast<unsigned>(d.modrm_rm) + (d.rex_b ? 8u : 0u); }
+
+    [[nodiscard]] constexpr std::optional<unsigned> SemanticRole(const hde64s& d) noexcept
+    {
+        const bool accumulator = d.opcode == 0x3Du;
+        if ((!accumulator && ((d.opcode != 0x83u && d.opcode != 0x81u) ||
+                d.modrm_reg != 7u || !(d.flags & F_MODRM))) ||
+            d.rex_w || d.p_66 || d.p_67 || d.p_seg ||
+            (d.flags & F_PREFIX_REX2)) return std::nullopt;
+        const auto value = d.opcode == 0x83u && (d.flags & F_IMM8)
+            ? static_cast<std::int32_t>(std::bit_cast<std::int8_t>(d.imm.imm8))
+            : (d.opcode == 0x81u || accumulator) && (d.flags & F_IMM32)
+                ? std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(d.imm.imm32)) : -1;
+        switch (value)
+        {
+        case 16: return 0;
+        case 32: return 1;
+        case 500: return 2;
+        default: return std::nullopt;
+        }
+    }
+
+    [[nodiscard]] constexpr std::optional<unsigned> SemanticVirtual(const hde64s& d) noexcept
+    {
+        if (d.opcode != 0xFFu || d.modrm_reg != 2u || !SemanticBase(d)) return std::nullopt;
+        const auto disp = SemanticDisplacement(d);
+        if (!disp) return std::nullopt;
+        switch (*disp)
+        {
+        case 0x18: return 0;
+        case 0x50: return 1;
+        case 0x38: return 2;
+        default: return std::nullopt;
+        }
+    }
+
+    enum class SemanticOrigin : std::uint8_t
+    { Unknown, Arg0, Arg1, Arg2, Arg3, Table0, Table1, Stack, Fifth, Field0 };
+
+    struct SemanticValue final
+    {
+        SemanticOrigin Origin{};
+        std::int32_t Offset{};
+        bool operator==(const SemanticValue&) const = default;
+    };
+    using SemanticState = std::array<SemanticValue, 16>;
+
+    [[nodiscard]] constexpr SemanticValue OffsetStack(SemanticValue value,
+        std::int64_t delta) noexcept
+    {
+        const auto offset = static_cast<std::int64_t>(value.Offset) + delta;
+        if (value.Origin != SemanticOrigin::Stack || offset < -0x10000 || offset > 0x10000)
+            return {};
+        return {SemanticOrigin::Stack, static_cast<std::int32_t>(offset)};
+    }
+
+    void SemanticTransfer(const hde64s& d, std::span<const std::uint8_t> bytes,
+        SemanticState& state) noexcept
+    {
+        using enum SemanticOrigin;
+        const auto op = d.opcode;
+        const auto reg = SemanticReg(d);
+        const auto rm = SemanticRm(d);
+        const auto base = SemanticBase(d);
+        const auto disp = SemanticDisplacement(d);
+        const bool modrm = (d.flags & F_MODRM) != 0;
+        const bool directReg = modrm && d.modrm_mod == 3u;
+        if ((d.flags & F_PREFIX_REX2) || op == 0x62u || op == 0xC4u || op == 0xC5u ||
+            (op == 0x8Fu && bytes.size() > 1 && (bytes[1] & 0x1Fu) >= 8u))
+        { state = {}; return; }
+        const auto invalidateByte = [&](unsigned index) noexcept
+        {
+            if (!d.rex && index >= 4u && index <= 7u) index -= 4u;
+            state[index] = {};
+        };
+        if ((op >= 0x50u && op <= 0x57u) || op == 0x68u || op == 0x6Au)
+        { state[4] = OffsetStack(state[4], -8); return; }
+        if (op >= 0x58u && op <= 0x5Fu)
+        {
+            const auto dest = static_cast<unsigned>(op & 7u) + (d.rex_b ? 8u : 0u);
+            state[4] = OffsetStack(state[4], 8);
+            state[dest] = {};
+            return;
+        }
+        if (op == 0xE8u || (op == 0xFFu && modrm && d.modrm_reg == 2u))
+        {
+            for (const auto r : {0u, 1u, 2u, 8u, 9u, 10u, 11u}) state[r] = {};
+            return;
+        }
+        if (op == 0x8Bu || op == 0x89u || op == 0x8Au || op == 0x88u || op == 0x8Du)
+        {
+            if (!modrm) { state = {}; return; }
+            if (op == 0x89u || op == 0x88u)
+            {
+                if (directReg)
+                {
+                    const auto value = state[reg];
+                    if (op == 0x88u) invalidateByte(rm);
+                    else state[rm] = (!d.p_66 &&
+                        (d.rex_w || value.Origin == Arg2 || value.Origin == Arg3 ||
+                         value.Origin == Field0)) ? value : SemanticValue{};
+                }
+                return;
+            }
+            SemanticValue value{};
+            if (directReg && op == 0x8Bu && !d.p_66)
+            {
+                value = state[rm];
+                if (!d.rex_w && value.Origin != Arg2 && value.Origin != Arg3 && value.Origin != Field0) value = {};
+            }
+            else if (base && disp)
+            {
+                const auto source = state[*base];
+                if (op == 0x8Du && d.rex_w) value = OffsetStack(source, *disp);
+                if (op == 0x8Bu && d.rex_w && *disp == 0)
+                {
+                    if (source.Origin == Arg0) value.Origin = Table0;
+                    if (source.Origin == Arg1) value.Origin = Table1;
+                }
+                if (op == 0x8Bu && !d.rex_w && !d.p_66 && source.Origin == Arg0 && *disp >= 0)
+                    value = {Field0, *disp};
+                if (op == 0x8Au && OffsetStack(source, *disp) == SemanticValue{Stack, 0x28})
+                    value.Origin = Fifth;
+            }
+            if (op == 0x8Au)
+            {
+                invalidateByte(reg);
+                if (d.rex || reg < 4u) state[reg] = value;
+            }
+            else state[reg] = value;
+            return;
+        }
+        if ((op == 0x81u || op == 0x83u) && modrm)
+        {
+            if (d.modrm_reg == 7u || !directReg) return;
+            if (d.rex_w && rm == 4u && (d.modrm_reg == 0u || d.modrm_reg == 5u))
+            {
+                const auto delta = op == 0x83u
+                    ? static_cast<std::int64_t>(std::bit_cast<std::int8_t>(d.imm.imm8))
+                    : static_cast<std::int64_t>(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(d.imm.imm32)));
+                state[4] = OffsetStack(state[4], d.modrm_reg == 5u ? -delta : delta);
+            }
+            else state[rm] = {};
+            return;
+        }
+        if (op == 0x39u || op == 0x3Bu || op == 0x3Du || op == 0x84u || op == 0x85u ||
+            op == 0x90u || op == 0xEBu || op == 0xE9u || (op >= 0x70u && op <= 0x7Fu) ||
+            (op == 0x0Fu && d.opcode2 >= 0x80u && d.opcode2 <= 0x8Fu)) return;
+        if (op == 0x0Fu && d.opcode2 == 0x1Fu) return;
+        if (op == 0x0Fu && modrm && !d.p_lock && !d.p_rep &&
+            (d.opcode2 == 0x57u || d.opcode2 == 0x29u || d.opcode2 == 0x28u ||
+             d.opcode2 == 0x10u || d.opcode2 == 0x11u)) return;
+        if (op == 0x0Fu && d.opcode2 >= 0x40u && d.opcode2 <= 0x4Fu && modrm)
+        {
+            if (!directReg || d.p_66 || state[reg] != state[rm] ||
+                (!d.rex_w && state[reg].Origin != Arg2 && state[reg].Origin != Arg3 && state[reg].Origin != Field0))
+                state[reg] = {};
+            return;
+        }
+        if ((op == 0xFFu || op == 0xFEu) && modrm && d.modrm_reg <= 1u)
+        {
+            if (directReg)
+            {
+                if (op == 0xFEu) invalidateByte(rm);
+                else state[rm] = {};
+            }
+            return;
+        }
+        if (modrm && op <= 0x33u && (op & 7u) <= 3u)
+        {
+            if ((op & 2u) != 0u)
+            {
+                if ((op & 1u) == 0u) invalidateByte(reg);
+                else state[reg] = {};
+            }
+            else if (directReg)
+            {
+                if ((op & 1u) == 0u) invalidateByte(rm);
+                else state[rm] = {};
+            }
+            return;
+        }
+        if (op == 0x0Fu && d.opcode2 == 0xB6u && modrm)
+        {
+            const bool fromFifth = (directReg && (d.rex || rm < 4u) && state[rm].Origin == Fifth) ||
+                (base && disp && OffsetStack(state[*base], *disp) == SemanticValue{Stack, 0x28});
+            state[reg] = fromFifth && !d.p_66 ? SemanticValue{Fifth} : SemanticValue{};
+            return;
+        }
+        if ((op == 0x69u || op == 0x6Bu || op == 0x63u ||
+             (op == 0x0Fu && (d.opcode2 == 0xAFu || d.opcode2 == 0xB7u ||
+                              d.opcode2 == 0xBEu || d.opcode2 == 0xBFu))) && modrm)
+        { state[reg] = {}; return; }
+        if ((op == 0xC0u || op == 0xC1u || (op >= 0xD0u && op <= 0xD3u)) && modrm)
+        {
+            if (directReg)
+            {
+                if ((op & 1u) == 0u) invalidateByte(rm);
+                else state[rm] = {};
+            }
+            return;
+        }
+        if (op >= 0xB8u && op <= 0xBFu)
+        { state[static_cast<unsigned>(op & 7u) + (d.rex_b ? 8u : 0u)] = {}; return; }
+        if (op >= 0xB0u && op <= 0xB7u)
+        { invalidateByte(static_cast<unsigned>(op & 7u) + (d.rex_b ? 8u : 0u)); return; }
+        if ((op == 0xC6u || op == 0xC7u) && modrm && d.modrm_reg == 0u)
+        {
+            if (directReg)
+            {
+                if (op == 0xC6u) invalidateByte(rm);
+                else state[rm] = {};
+            }
+            return;
+        }
+        if ((op & 7u) == 5u && op <= 0x35u) { state[0] = {}; return; }
+        state = {};
+    }
+
+    struct SemanticNode final
+    {
+        SemanticState State{};
+        std::uint8_t Length{};
+    };
+
+    struct SemanticAuditResult final
+    {
+        CEventGenerator::SemanticEndpointEvidence Evidence{};
+        std::array<std::uint32_t, 3> Comparisons{};
+        std::array<std::uint32_t, 3> OriginComparisons{};
+        std::array<std::uint32_t, 3> Fields{};
+        std::array<bool, 3> ConflictingFields{};
+        std::unordered_map<std::uint32_t, std::uint32_t> Calls;
+        std::uint32_t FirstCallRva{};
+        SemanticState FirstCallState{};
+    };
+
+    [[nodiscard]] SemanticAuditResult TraceSemanticEndpoint(const SemanticImage& image,
+        RuntimeFunctionView frame, std::uint32_t& remaining,
+        const std::unordered_set<std::uint32_t>& constructors)
+    {
+        using enum SemanticOrigin;
+        using namespace CEventGenerator;
+        SemanticAuditResult result{};
+        auto& evidence = result.Evidence;
+        evidence.EntryRva = frame.BeginRva;
+        if (!frame || !remaining) return result;
+        constexpr std::size_t Limit = 768;
+        std::unordered_map<std::uint32_t, SemanticNode> nodes;
+        std::vector<std::uint32_t> pending;
+        SemanticState entry{};
+        entry[1].Origin = Arg0;
+        entry[2].Origin = Arg1;
+        entry[8].Origin = Arg2;
+        entry[9].Origin = Arg3;
+        entry[4].Origin = Stack;
+        const auto add = [&](std::uint32_t rva, const SemanticState& state)
+        {
+            if (image.Window(rva, 1).empty()) return false;
+            const auto found = nodes.find(rva);
+            if (found == nodes.end())
+            {
+                if (nodes.size() >= Limit) { evidence.BudgetExceeded = true; return false; }
+                nodes.emplace(rva, SemanticNode{state, 0});
+                pending.push_back(rva);
+            }
+            else
+            {
+                auto& target = found->second.State;
+                bool changed = false;
+                for (std::size_t i = 0; i < target.size(); ++i)
+                    if (target[i] != state[i] && target[i] != SemanticValue{})
+                    { target[i] = {}; changed = true; }
+                if (changed) pending.push_back(rva);
+            }
+            return true;
+        };
+        static_cast<void>(add(frame.BeginRva, entry));
+        const auto relative = [&](std::uint32_t rva, const hde64s& d)
+            -> std::optional<std::uint32_t>
+        {
+            if (!(d.flags & F_RELATIVE)) return std::nullopt;
+            const auto disp = d.flags & F_IMM8
+                ? static_cast<std::int64_t>(std::bit_cast<std::int8_t>(d.imm.imm8))
+                : static_cast<std::int64_t>(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(d.imm.imm32)));
+            const auto target = MethodTrace::RelativeAddress(rva, d.len, disp);
+            if (!target || *target > UINT32_MAX) return std::nullopt;
+            return static_cast<std::uint32_t>(*target);
+        };
+        const auto thunk = [&](std::uint32_t rva) -> std::optional<std::uint32_t>
+        {
+            std::array<std::uint8_t, 16> bytes{};
+            if (!image.Read(rva, bytes.data(), bytes.size())) return std::nullopt;
+            MethodTrace::Step step{};
+            if (!MethodTrace::ResolveStackExchange(rva, bytes,
+                    [&](std::uintptr_t a, void* out, std::size_t n) { return image.Read(a, out, n); }, step) ||
+                !step.Next || step.Next > UINT32_MAX) return std::nullopt;
+            return static_cast<std::uint32_t>(step.Next);
+        };
+        std::uint32_t visits{};
+        while (!pending.empty() && remaining && visits < 4096u)
+        {
+            const auto rva = pending.back();
+            pending.pop_back();
+            --remaining;
+            ++visits;
+            auto state = nodes.at(rva).State;
+            const auto bytes = image.Window(rva, 16);
+            hde64s d{};
+            if (!DecodeSemantic(bytes, d)) continue;
+            nodes.at(rva).Length = d.len;
+            if (const auto target = thunk(rva)) { static_cast<void>(add(*target, state)); continue; }
+            if (MethodTrace::ClassifyReturnTail(bytes) != MethodTrace::ReturnTail::Unknown) continue;
+            const auto op = d.opcode;
+            if (op == 0xC2u || op == 0xC3u || op == 0xCAu || op == 0xCBu || op == 0xCCu ||
+                op == 0xEAu || (op == 0x0Fu && d.opcode2 == 0x0Bu) ||
+                (op == 0xFFu && (d.modrm_reg == 4u || d.modrm_reg == 5u))) continue;
+            const bool conditional = (op >= 0x70u && op <= 0x7Fu) ||
+                (op >= 0xE0u && op <= 0xE3u) || (op == 0x0Fu && d.opcode2 >= 0x80u && d.opcode2 <= 0x8Fu);
+            const bool jump = op == 0xE9u || op == 0xEBu;
+            SemanticTransfer(d, bytes, state);
+            if (conditional || jump)
+                if (const auto target = relative(rva, d)) static_cast<void>(add(*target, state));
+            if (!jump && rva <= UINT32_MAX - d.len) static_cast<void>(add(rva + d.len, state));
+        }
+        evidence.BudgetExceeded = evidence.BudgetExceeded || !pending.empty();
+        evidence.Instructions = static_cast<std::uint32_t>(nodes.size());
+        std::vector<std::uint32_t> starts;
+        starts.reserve(nodes.size());
+        for (const auto& [rva, node] : nodes) starts.push_back(rva);
+        std::ranges::sort(starts);
+        std::uint64_t lastEnd{};
+        for (const auto rva : starts)
+        {
+            const auto& node = nodes.at(rva);
+            if (rva < lastEnd) { ++evidence.UnknownExits; continue; }
+            lastEnd = static_cast<std::uint64_t>(rva) + node.Length;
+            const auto bytes = image.Window(rva, 16);
+            hde64s d{};
+            if (!node.Length || !DecodeSemantic(bytes, d)) { ++evidence.UnknownExits; continue; }
+            if (rva < frame.BeginRva || rva >= frame.EndRva) ++evidence.CrossEdges;
+            if (const auto target = thunk(rva))
+            {
+                if (!nodes.contains(*target)) ++evidence.UnknownExits;
+                continue;
+            }
+            if (MethodTrace::ClassifyReturnTail(bytes) != MethodTrace::ReturnTail::Unknown || d.opcode == 0xC2u)
+            { ++evidence.Returns; continue; }
+            if (const auto role = SemanticRole(d))
+            {
+                ++result.Comparisons[*role];
+                std::optional<std::int32_t> field;
+                if (const auto base = SemanticBase(d); base && node.State[*base].Origin == Arg0)
+                    field = SemanticDisplacement(d);
+                else if (d.opcode == 0x3Du && node.State[0].Origin == Field0)
+                    field = node.State[0].Offset;
+                else if (d.modrm_mod == 3u && node.State[SemanticRm(d)].Origin == Field0)
+                    field = node.State[SemanticRm(d)].Offset;
+                if (field && *field >= 0)
+                {
+                    const auto value = static_cast<std::uint32_t>(*field);
+                    auto& count = result.OriginComparisons[*role];
+                    if (count != 0 && result.Fields[*role] != value) result.ConflictingFields[*role] = true;
+                    else if (count == 0) result.Fields[*role] = value;
+                    ++count;
+                }
+            }
+            if (const auto slot = SemanticVirtual(d))
+            {
+                ++evidence.VirtualCounts[*slot];
+                const auto origin = node.State[*SemanticBase(d)].Origin;
+                if (((*slot == 0 && origin == Table0) || (*slot == 2 && origin == Table1) ||
+                    (*slot == 1 && (origin == Table0 || origin == Table1))) &&
+                    ((origin == Table0 && node.State[1].Origin == Arg0) ||
+                     (origin == Table1 && node.State[1].Origin == Arg1)))
+                    ++evidence.OriginVirtualCounts[*slot];
+            }
+            if (d.opcode == 0x8Bu || d.opcode == 0x89u)
+            {
+                const auto source = d.opcode == 0x89u ? std::optional<unsigned>(SemanticReg(d)) :
+                    d.modrm_mod == 3u ? std::optional<unsigned>(SemanticRm(d)) : std::nullopt;
+                if (source && !d.p_66)
+                {
+                    const auto origin = node.State[*source].Origin;
+                    if (origin == Arg0) evidence.ArgumentMask |= 1u;
+                    if (origin == Arg1) evidence.ArgumentMask |= 2u;
+                    if (origin == Arg2) evidence.ArgumentMask |= 4u;
+                    if (origin == Arg3) evidence.ArgumentMask |= 8u;
+                    const auto bit = origin == Arg0 ? 1u : origin == Arg1 ? 2u :
+                        origin == Arg2 ? 4u : origin == Arg3 ? 8u : 0u;
+                    if (d.rex_w) evidence.WideArgumentMask |= bit;
+                    else evidence.NarrowArgumentMask |= bit;
+                }
+            }
+            if (const auto base = SemanticBase(d); base && SemanticDisplacement(d))
+            {
+                const auto origin = node.State[*base].Origin;
+                if (origin == Arg2) evidence.ScalarDereferenceMask |= 4u;
+                if (origin == Arg3) evidence.ScalarDereferenceMask |= 8u;
+                const auto stack = OffsetStack(node.State[*base], *SemanticDisplacement(d));
+                if (stack.Origin == Stack && stack.Offset >= 0x30 &&
+                    (d.opcode == 0x8Au || d.opcode == 0x8Bu ||
+                     (d.opcode == 0x0Fu && (d.opcode2 == 0xB6u || d.opcode2 == 0xBEu))))
+                    ++evidence.HigherStackLoads;
+                if (stack == SemanticValue{Stack, 0x28} &&
+                    (d.opcode == 0x8Au || (d.opcode == 0x0Fu &&
+                     (d.opcode2 == 0xB6u || d.opcode2 == 0xBEu))))
+                    evidence.ArgumentMask |= 16u;
+            }
+            if (d.opcode == 0xE8u)
+            {
+                ++evidence.DirectCalls;
+                if (!result.FirstCallRva || rva < result.FirstCallRva)
+                {
+                    result.FirstCallRva = rva;
+                    result.FirstCallState = node.State;
+                }
+                if (const auto target = relative(rva, d); target && !image.Window(*target, 1).empty())
+                {
+                    const auto trace = MethodTrace::Resolve(*target,
+                        [&](std::uintptr_t a, void* out, std::size_t n) { return image.Read(a, out, n); },
+                        [](std::uintptr_t, std::uintptr_t&) { return false; });
+                    const auto terminal = trace.Reason == MethodTrace::Stop::Body && trace.Body <= UINT32_MAX
+                        ? static_cast<std::uint32_t>(trace.Body) : *target;
+                    hde64s targetInstruction{};
+                    if (trace.Reason == MethodTrace::Stop::Body &&
+                        DecodeSemantic(image.Window(terminal, 16), targetInstruction))
+                    {
+                        ++evidence.ResolvedCalls;
+                        ++result.Calls[terminal];
+                    }
+                    if (constructors.contains(*target) || constructors.contains(terminal)) ++evidence.ConstructorCalls;
+                }
+                if (rva > UINT32_MAX - d.len || !nodes.contains(rva + d.len)) ++evidence.UnknownExits;
+                continue;
+            }
+            const auto op = d.opcode;
+            const bool jump = op == 0xE9u || op == 0xEBu;
+            const bool conditional = (op >= 0x70u && op <= 0x7Fu) ||
+                (op >= 0xE0u && op <= 0xE3u) || (op == 0x0Fu && d.opcode2 >= 0x80u && d.opcode2 <= 0x8Fu);
+            if (jump || conditional)
+            {
+                const auto target = relative(rva, d);
+                if (!target || !nodes.contains(*target)) ++evidence.UnknownExits;
+            }
+            const bool unknownTerminal = op == 0xCCu || op == 0xEAu || op == 0xCAu || op == 0xCBu ||
+                (op == 0x0Fu && d.opcode2 == 0x0Bu) ||
+                (op == 0xFFu && (d.modrm_reg == 4u || d.modrm_reg == 5u));
+            if (unknownTerminal || (!jump && (rva > UINT32_MAX - d.len || !nodes.contains(rva + d.len))))
+                ++evidence.UnknownExits;
+        }
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> calls(result.Calls.begin(), result.Calls.end());
+        std::ranges::sort(calls, [](const auto& a, const auto& b)
+        { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+        const auto shown = std::min(calls.size(), evidence.CallRvas.size());
+        evidence.CallsOmitted = static_cast<std::uint32_t>(calls.size() - shown);
+        for (std::size_t i = 0; i < shown; ++i)
+        { evidence.CallRvas[i] = calls[i].first; evidence.CallCounts[i] = calls[i].second; }
+        return result;
+    }
+
+    struct SemanticSeed final
+    {
+        RuntimeFunctionView Frame{};
+        std::uint32_t Score{};
+    };
+
+    [[nodiscard]] std::array<std::uint32_t, 4> RankSemanticSeed(std::span<const std::uint8_t> bytes) noexcept
+    {
+        std::array<std::uint32_t, 3> comparisons{}, slots{};
+        std::uint32_t calls{}, byteLoads{}, argumentMoves{};
+        for (std::size_t i = 0; i < bytes.size(); ++i)
+        {
+            const auto op = bytes[i];
+            if (op == 0xE8u) { ++calls; continue; }
+            if (op != 0x81u && op != 0x83u && op != 0x3Du && op != 0xFFu && op != 0x8Au &&
+                op != 0x0Fu && !(op >= 0x40u && op <= 0x4Fu)) continue;
+            if (op >= 0x40u && op <= 0x4Fu && (i + 1 >= bytes.size() ||
+                (bytes[i + 1] != 0x89u && bytes[i + 1] != 0x8Bu && bytes[i + 1] != 0x8Au && bytes[i + 1] != 0x0Fu))) continue;
+            if (op == 0x0Fu && (i + 1 >= bytes.size() ||
+                (bytes[i + 1] != 0xB6u && bytes[i + 1] != 0xBEu))) continue;
+            hde64s d{};
+            if (!DecodeSemantic(bytes.subspan(i), d)) continue;
+            if (const auto role = SemanticRole(d)) ++comparisons[*role];
+            if (const auto slot = SemanticVirtual(d)) ++slots[*slot];
+            if (d.opcode == 0x8Au || (d.opcode == 0x0Fu && (d.opcode2 == 0xB6u || d.opcode2 == 0xBEu)))
+                if (const auto base = SemanticBase(d); base && (*base == 4u || *base == 5u)) ++byteLoads;
+            if ((d.opcode == 0x89u || d.opcode == 0x8Bu) && d.modrm_mod == 3u && !d.p_66)
+            {
+                const auto source = d.opcode == 0x89u ? SemanticReg(d) : SemanticRm(d);
+                if (source == 8u || source == 9u) ++argumentMoves;
+            }
+        }
+        const auto virtuals = static_cast<std::uint32_t>(std::ranges::count_if(slots, [](auto v) { return v != 0; }));
+        std::array<std::uint32_t, 4> scores{};
+        for (std::size_t i = 0; i < comparisons.size(); ++i)
+            if (comparisons[i] >= 2u || (comparisons[i] && virtuals))
+                scores[i] = std::min(comparisons[i], 4u) * 8u + virtuals * 6u + std::min(calls, 8u);
+        if (byteLoads && argumentMoves && calls >= 3u)
+            scores[3] = std::min(byteLoads, 4u) * 6u + std::min(argumentMoves, 4u) * 8u + std::min(calls, 8u);
+        return scores;
+    }
+
+    [[nodiscard]] std::uint32_t SemanticScore(const SemanticAuditResult& trace, unsigned role) noexcept
+    {
+        const auto& e = trace.Evidence;
+        if (role < 3u)
+        {
+            if (!trace.Comparisons[role]) return 0;
+            return std::min(trace.Comparisons[role], 4u) * 8u +
+                std::min(trace.OriginComparisons[role], 4u) * 16u +
+                (e.VirtualCounts[0] ? 12u : 0u) + std::min(e.VirtualCounts[1], 2u) * 10u +
+                (e.VirtualCounts[2] ? 12u : 0u) +
+                std::min(e.OriginVirtualCounts[0] + e.OriginVirtualCounts[1] + e.OriginVirtualCounts[2], 4u) * 8u +
+                std::min(e.DirectCalls, 8u);
+        }
+        if (!(e.ArgumentMask & 16u) || e.DirectCalls < 3u) return 0;
+        const auto base = static_cast<std::uint32_t>(std::popcount(e.ArgumentMask & 31u)) * 16u +
+            std::min(e.DirectCalls, 8u) * 2u;
+        const auto penalty = std::min(e.HigherStackLoads, 4u) * 8u +
+            std::popcount(e.ScalarDereferenceMask) * 16u;
+        return base > penalty ? base - penalty : 1u;
+    }
+
+    [[nodiscard]] SemanticImage CaptureSemanticImage(ImageView image,
+        CEventGenerator::EventLocatorDiagnostics& d)
+    {
+        SemanticImage snapshot;
+        constexpr std::size_t MaxBytes = 96u * 1024u * 1024u;
+        const auto base = reinterpret_cast<std::uintptr_t>(image.Base);
+        for (const auto& range : ExecutableScanRanges(image))
+        {
+            if (range.Size > MaxBytes - d.SemanticSnapshotBytes)
+            { ++d.SemanticSnapshotFailures; d.SemanticBudgetExceeded = true; continue; }
+            SemanticRange segment{static_cast<std::uint32_t>(range.Base - image.Base),
+                std::vector<std::uint8_t>(range.Size)};
+            if (!ReadImageBytes(image, base + segment.Rva, segment.Bytes.data(), segment.Bytes.size(), true))
+            { ++d.SemanticSnapshotFailures; continue; }
+            d.SemanticSnapshotBytes += segment.Bytes.size();
+            snapshot.Ranges.push_back(std::move(segment));
+        }
+        std::ranges::sort(snapshot.Ranges, {}, &SemanticRange::Rva);
+        return snapshot;
+    }
+
+    [[nodiscard]] std::vector<RuntimeFunctionView> SemanticRuntimeEntries(ImageView image,
+        CEventGenerator::EventLocatorDiagnostics& d)
+    {
+        const auto base = reinterpret_cast<std::uintptr_t>(image.Base);
+        IMAGE_DOS_HEADER dos{};
+        IMAGE_NT_HEADERS64 nt{};
+        if (!ReadImageBytes(image, base, &dos, sizeof(dos), false) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+            dos.e_lfanew <= 0 || static_cast<std::size_t>(dos.e_lfanew) >= image.Size ||
+            !ReadImageBytes(image, base + static_cast<std::size_t>(dos.e_lfanew), &nt, sizeof(nt), false) ||
+            nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+            nt.OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION) return {};
+        const auto table = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+        constexpr std::size_t MaxEntries = 500000;
+        if (!table.VirtualAddress || !table.Size || table.Size % sizeof(RUNTIME_FUNCTION) ||
+            table.Size / sizeof(RUNTIME_FUNCTION) > MaxEntries || table.VirtualAddress >= image.Size ||
+            table.Size > image.Size - table.VirtualAddress) return {};
+        std::vector<RUNTIME_FUNCTION> raw(table.Size / sizeof(RUNTIME_FUNCTION));
+        if (!ReadImageBytes(image, base + table.VirtualAddress, raw.data(), table.Size, false)) return {};
+        d.SemanticRuntimeTableValid = true;
+        d.SemanticRuntimeEntries = static_cast<std::uint32_t>(raw.size());
+        std::vector<RuntimeFunctionView> entries;
+        entries.reserve(raw.size());
+        for (const auto& row : raw)
+        {
+            if (!row.BeginAddress || row.BeginAddress >= row.EndAddress || row.EndAddress > image.Size)
+            { ++d.SemanticInvalidEntries; continue; }
+            entries.push_back({row.BeginAddress, row.EndAddress});
+        }
+        std::ranges::sort(entries, [](const auto& a, const auto& b)
+        { return a.BeginRva != b.BeginRva ? a.BeginRva < b.BeginRva : a.EndRva < b.EndRva; });
+        const auto duplicates = std::ranges::unique(entries, [](const auto& a, const auto& b)
+        { return a.BeginRva == b.BeginRva && a.EndRva == b.EndRva; });
+        entries.erase(duplicates.begin(), duplicates.end());
+        return entries;
+    }
+
+    void RecordSemanticHelperPairs(const std::array<std::vector<SemanticAuditResult>, 4>& ranked,
+        CEventGenerator::EventLocatorDiagnostics& d)
+    {
+        using namespace CEventGenerator;
+        struct PairCandidates final
+        {
+            std::array<std::vector<std::uint32_t>, 4> Entries;
+            std::uint32_t CompleteMask{};
+        };
+        std::unordered_map<std::uint64_t, PairCandidates> pairs;
+        for (std::size_t role = 0; role < ranked.size(); ++role)
+        {
+            for (const auto& candidate : ranked[role])
+            {
+                if (candidate.Calls.size() > 32u) continue;
+                for (const auto& [a, countA] : candidate.Calls)
+                {
+                    if (countA != (role == 3u ? 2u : 1u)) continue;
+                    for (const auto& [b, countB] : candidate.Calls)
+                    {
+                        if (a == b || countB != (role == 3u ? 1u : 2u)) continue;
+                        const auto key = (static_cast<std::uint64_t>(a) << 32u) | b;
+                        auto& pair = pairs[key];
+                        if (!candidate.Evidence.BudgetExceeded && !candidate.Evidence.UnknownExits &&
+                            candidate.Evidence.Returns && candidate.Evidence.DirectCalls == candidate.Evidence.ResolvedCalls)
+                            pair.CompleteMask |= 1u << role;
+                        auto& entries = pair.Entries[role];
+                        if (!std::ranges::contains(entries, candidate.Evidence.EntryRva))
+                            entries.push_back(candidate.Evidence.EntryRva);
+                    }
+                }
+            }
+        }
+        std::vector<SemanticHelperEvidence> matches;
+        for (const auto& [key, pair] : pairs)
+        {
+            const auto& roles = pair.Entries;
+            const auto present = std::ranges::count_if(roles, [](const auto& entries) { return !entries.empty(); });
+            if (present < 2) continue;
+            SemanticHelperEvidence match{};
+            match.HelperA = static_cast<std::uint32_t>(key >> 32u);
+            match.HelperB = static_cast<std::uint32_t>(key);
+            match.CompleteRoleMask = pair.CompleteMask;
+            std::unordered_set<std::uint32_t> distinct;
+            for (std::size_t role = 0; role < roles.size(); ++role)
+            {
+                match.Counts[role] = static_cast<std::uint32_t>(roles[role].size());
+                if (roles[role].empty()) continue;
+                match.RoleMask |= 1u << role;
+                match.Entries[role] = roles[role].front();
+                distinct.insert(match.Entries[role]);
+            }
+            match.DistinctExampleEntries = static_cast<std::uint32_t>(distinct.size());
+            if (match.RoleMask == 15u) ++d.SemanticFullHelperPairs;
+            matches.push_back(match);
+        }
+        std::ranges::sort(matches, [](const auto& a, const auto& b)
+        {
+            if (std::popcount(a.RoleMask) != std::popcount(b.RoleMask))
+                return std::popcount(a.RoleMask) > std::popcount(b.RoleMask);
+            if (std::popcount(a.CompleteRoleMask) != std::popcount(b.CompleteRoleMask))
+                return std::popcount(a.CompleteRoleMask) > std::popcount(b.CompleteRoleMask);
+            if (a.DistinctExampleEntries != b.DistinctExampleEntries)
+                return a.DistinctExampleEntries > b.DistinctExampleEntries;
+            const auto total = [](const auto& m) { return m.Counts[0] + m.Counts[1] + m.Counts[2] + m.Counts[3]; };
+            if (total(a) != total(b)) return total(a) < total(b);
+            return std::pair{a.HelperA, a.HelperB} < std::pair{b.HelperA, b.HelperB};
+        });
+        d.SemanticHelperPairs = static_cast<std::uint32_t>(matches.size());
+        const auto count = std::min(matches.size(), d.SemanticHelpers.size());
+        d.SemanticHelperShown = static_cast<std::uint32_t>(count);
+        std::ranges::copy(std::span(matches).first(count), d.SemanticHelpers.begin());
+    }
+
+    constexpr std::string_view ReactionProfile =
+        "4156565755534883EC304889D74889CE8B819000000085C00F8EAD00000031EDEB1A66666666662E0F1F8400000000008B86"
+        "90000000FFC539C57D3C8B8E8C0000008D1429FFC201E983C11085D20F49CA83E1F029CA4863CA488B5CCE084885DB74D348"
+        "8B034889D94889FAFF504084C074BDE9E900000083F810754E4889F1E8????????83BE9000000010753D488B064889F1FF50"
+        "184885C074264889C3488B004889D9FF505089C5488B074889F9FF505039C57D0B4889F14889DAE8????????83BE90000000"
+        "10747748C744242800000000488B074889F9FF50384C8D7424284C89F14889C2E8????????488B5C24284885DB744B8BAE90"
+        "00000083FD0F7F528B8688000000FFC031FF83F8100F45F84863C7488D0CC64883C1084C39F174244889DAE8????????488B"
+        "5C242889BE88000000FFC589AE900000004885DB751231DBEB1B89BE88000000FFC589AE90000000488D5424284889D9E8??"
+        "??????4889D84883C4305B5D5F5E415EC3";
+
+    constexpr std::string_view GroupProfile =
+        "4156565755534883EC304889D74889CE8B811001000085C00F8EAD00000031EDEB1A66666666662E0F1F8400000000008B86"
+        "10010000FFC539C57D3C8B8E0C0100008D1429FFC201E983C12085D20F49CA83E1E029CA4863CA488B5CCE084885DB74D348"
+        "8B034889D94889FAFF504084C074BDE9E900000083F820754E4889F1E8????????83BE1001000020753D488B064889F1FF50"
+        "184885C074264889C3488B004889D9FF505089C5488B074889F9FF505039C57D0B4889F14889DAE8????????83BE10010000"
+        "20747748C744242800000000488B074889F9FF50384C8D7424284C89F14889C2E8????????488B5C24284885DB744B8BAE10"
+        "01000083FD1F7F528B8608010000FFC031FF83F8200F45F84863C7488D0CC64883C1084C39F174244889DAE8????????488B"
+        "5C242889BE08010000FFC589AE100100004885DB751231DBEB1B89BE08010000FFC589AE10010000488D5424284889D9E8??"
+        "??????4889D84883C4305B5D5F5E415EC3";
+
+    constexpr std::string_view GlobalProfile =
+        "4156565755534883EC304889D74889CE8B81B00F000085C00F8EC200000031EDEB1866666666662E0F1F8400000000008B86"
+        "B00F000039C57D4BFFC58B8EAC0F000001E94863C94869D1D34D62104889D348C1EB3F48C1FA2501DA69D2F401000029D148"
+        "63C9488B5CCE084885DB74C6488B034889D94889FAFF504084C074B0E9F60000003DF401000075544889F1E8????????81BE"
+        "B00F0000F40100007540488B064889F1FF50184885C074264889C3488B004889D9FF505089C5488B074889F9FF505039C57D"
+        "0B4889F14889DAE8????????81BEB00F0000F4010000747C48C744242800000000488B074889F9FF50384C8D7424284C89F1"
+        "4889C2E8????????488B5C24284885DB74508BAEB00F000081FDF30100007F548B86A80F0000FFC031FF3DF40100000F45F8"
+        "4863C7488D0CC64883C1084C39F174244889DAE8????????488B5C242889BEA80F0000FFC589AEB00F00004885DB751231DB"
+        "EB1B89BEA80F0000FFC589AEB00F0000488D5424284889D9E8????????4889D84883C4305B5D5F5E415EC3";
+
+    constexpr std::string_view HelperAProfile =
+        "41565657534883EC284889D74989CE488D0D9A3EE602E8????????410FB756086683FAFF74794531C00F1F80000000000FB6"
+        "05A13EE602488B05AA3EE60248C1C01D488B1D973EE6024831C3241F8D48014889DE48D3E6343F89C148D3EB09F3480FA4F3"
+        "2048F7D30FB605693EE602A801490F44D80FB7C2480FAF4320488B4B08488D140148393C01740C0FB7520A6683FAFF759BEB"
+        "084C89F1E8????????488D0D0A3EE6024883C4285B5F5E415EE9EC521000";
+
+    constexpr std::string_view HelperBProfile =
+        "41565657534883EC284839110F84A80000004989D64889CE488D0D8135E602E8????????4C8B064D85C00F849C000000410F"
+        "B740086683F8FF0F848D0000004531C966666666662E0F1F8400000000000FB60D7135E602488B157A35E60248C1C21D488B"
+        "3D6735E6024831D780E21F8D4A014889FB48D3E380F23F89D148D3EF09DF480FA4DF2048F7D70FB60D3735E602F6C101490F"
+        "44F90FB7C0480FAF4720488B4F08488D14014839340174160FB7420A6683F8FF7598EB124883C4285B5F5E415EC34C89C1E8"
+        "????????4C89364D85F6740B4C89F14889F2E8????????488D0DBA34E6024883C4285B5F5E415EE99C491000";
+
+    constexpr std::string_view DamageProfile =
+        "4156565755534883EC504489CB4489C54889CE440FB6B424A00000000F57C00F29442420C644243000488D7C24204889F9E8"
+        "????????896C2428895C242C4488742430488B5C242048895C24384885DB7424488D2D????????4889E9E8????????488D54"
+        "24384889D9E8????????4889E9E8????????0FB6471088442448488B47084889442440488D5424384889F1E8????????488B"
+        "4C24204885C9740A488D542420E8????????904883C4505B5D5F5E415EC3";
+
+    constexpr std::string_view DamageRecordProfile =
+        "4157415641554154565755534883EC284989D44989CE488BA9880200004885ED74758B454885C00F8EF1000000498B0C244D"
+        "8D7C2408418B54240831FF31F6EB1B6666666666662E0F1F84000000000048FFC64883C7184839F0747448394C3D0075ED39"
+        "543D0875E783FEFF7462FFC839F00F858F010000418B44240C89443D0C410FB6442410498B8E8802000088443910E9F30100"
+        "00B950000000E8????????4889C50F57C00F1100C64010000F114018C64028000F114030C6404000C7404800000000498986"
+        "8802000031C0EB4E83F803754931F64889EF660F1F44000048FFC6488D5F18488B57184889F9E8????????0FB64728884710"
+        "488B4720488947084863454848FFC84889DF4839C67CCF894548498BAE880200008B45488D4801894D484898488D3440488D"
+        "0CF5000000004801E94C39E17409498B1424E8????????410FB64424108844F510498B442408488944F508498B0C244885C9"
+        "0F84370100000FB6412883F804742E83F8030F851D010000480FBE81A10C00003881A00C00000F8600010000488B8CC1A80C"
+        "00004885C90F84EF000000F68190100000020F84E2000000488B81A81000004885C00F84D2000000410FB656284C39F10F84"
+        "B800000080FA040F85AF0000000FB6885510000089CA80CA10889055100000BA00C01F004123969810000081FA000007000F"
+        "849100000080C930888855100000E98300000039F07E364801EF669048FFC64C8D6F18488B57184889F9E8????????0FB647"
+        "28884710488B4720488947084863454848FFC84C89EF4839C67CCF894548498BB688020000486346488D4801894E48488D3C"
+        "40488D0CFE4C39E17409498B1424E8????????410FB647088844FE10498B07488944FE08EB0C80FA03750780885510000040"
+        "498B0C244885C974084C89E2E8????????49C70424000000004883C4285B5D5F5E415C415D415E415FC3";
+
+    [[nodiscard]] bool MatchFocusedProfile(std::span<const std::uint8_t> bytes,
+        std::string_view pattern) noexcept
+    {
+        if (bytes.size() != pattern.size() / 2 || pattern.size() % 2 != 0) return false;
+        const auto hex = [](char value) noexcept -> unsigned
+        { return value <= '9' ? static_cast<unsigned>(value - '0') : static_cast<unsigned>(value - 'A' + 10); };
+        for (std::size_t i = 0; i < bytes.size(); ++i)
+        {
+            if (pattern[2 * i] == '?' && pattern[2 * i + 1] == '?') continue;
+            if (bytes[i] != (hex(pattern[2 * i]) * 16u + hex(pattern[2 * i + 1]))) return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] std::optional<std::uint32_t> FocusedRelCall(
+        std::span<const std::uint8_t> bytes, std::uint32_t rva, std::size_t offset) noexcept
+    {
+        if (offset > bytes.size() || bytes.size() - offset < 5u || bytes[offset] != 0xE8u ||
+            offset > UINT32_MAX - rva) return std::nullopt;
+        std::int32_t displacement{};
+        std::memcpy(&displacement, bytes.data() + offset + 1, sizeof(displacement));
+        const auto target = CEventGenerator::MethodTrace::RelativeAddress(
+            static_cast<std::uintptr_t>(rva) + offset, 5, displacement);
+        if (!target || *target > UINT32_MAX) return std::nullopt;
+        return static_cast<std::uint32_t>(*target);
+    }
+
+    [[nodiscard]] std::uint32_t FocusedTerminal(const SemanticImage& snapshot,
+        std::uint32_t rva) noexcept
+    {
+        const auto trace = CEventGenerator::MethodTrace::Resolve(rva,
+            [&](std::uintptr_t a, void* out, std::size_t n) { return snapshot.Read(a, out, n); },
+            [](std::uintptr_t, std::uintptr_t&) { return false; });
+        if (trace.Reason != CEventGenerator::MethodTrace::Stop::Body || trace.Body > UINT32_MAX)
+            return 0;
+        hde64s d{};
+        return DecodeSemantic(snapshot.Window(static_cast<std::uint32_t>(trace.Body), 16), d)
+            ? static_cast<std::uint32_t>(trace.Body) : 0u;
+    }
+
+    [[nodiscard]] std::uint32_t FocusedCallCount(const SemanticAuditResult& result,
+        std::uint32_t target) noexcept
+    {
+        const auto it = result.Calls.find(target);
+        return it != result.Calls.end() ? it->second : 0u;
+    }
+
+    [[nodiscard]] bool FocusedComplete(const SemanticAuditResult& trace) noexcept
+    {
+        const auto& e = trace.Evidence;
+        return !e.BudgetExceeded && !e.UnknownExits && !e.CrossEdges && e.Returns == 1u &&
+            e.DirectCalls == e.ResolvedCalls;
+    }
+
+    [[nodiscard]] std::uint32_t FocusedFamilyMask(const CEventGenerator::EventLocatorDiagnostics& d) noexcept
+    {
+        const auto families = std::span(d.ConstructorFamilies).first(
+            std::min<std::size_t>(d.ConstructorFamilyShown, d.ConstructorFamilies.size()));
+        std::uint32_t mask{};
+        std::uint32_t arguments{};
+        std::array<std::uint32_t, 6> entities{};
+        for (std::size_t i = 0; i < ReferenceGroups.size(); ++i)
+        {
+            const CEventGenerator::ConstructorFamilyEvidence* selected{};
+            for (const auto& f : families)
+            {
+                if (f.ReferenceGroup != i || f.ReferenceTypeCount != ReferenceGroups[i].size() ||
+                    f.MatchedTypes != f.ReferenceTypeCount || f.OtherReferenceTypes ||
+                    !f.ArgumentsTerminalRva || !f.EntityTerminalRva) continue;
+                if (selected != nullptr) { selected = nullptr; break; }
+                selected = &f;
+            }
+            if (!selected || (arguments && arguments != selected->ArgumentsTerminalRva) ||
+                std::ranges::contains(std::span(entities).first(i), selected->EntityTerminalRva)) continue;
+            arguments = selected->ArgumentsTerminalRva;
+            entities[i] = selected->EntityTerminalRva;
+            mask |= 1u << i;
+        }
+        return mask;
+    }
+
+    [[nodiscard]] bool HasNoFocusedUnwindMetadata(ImageView image,
+        std::uint32_t entry, std::size_t size) noexcept
+    {
+        if (!image.Base || !size || entry >= image.Size || size > image.Size - entry)
+            return false;
+        for (std::size_t offset = 0; offset < size; ++offset)
+        {
+            DWORD64 allocation{};
+            if (RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(image.Base + entry + offset),
+                    &allocation, nullptr) != nullptr)
+                return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] CEventGenerator::FocusedDependencyFailure ReadFocusedTailTarget(
+        ImageView image, CEventGenerator::FocusedDependencyEvidence& evidence) noexcept
+    {
+        using enum CEventGenerator::FocusedDependencyFailure;
+        const auto base = reinterpret_cast<std::uintptr_t>(image.Base);
+        if (!ReadImageBytes(image, base + evidence.SlotRva, &evidence.Target,
+                sizeof(evidence.Target), false)) return SlotUnreadable;
+        const auto target = evidence.Target;
+        const auto entry = base + evidence.EntryRva;
+        const auto slot = base + evidence.SlotRva;
+        if ((target >= entry && target - entry < evidence.Code.size()) ||
+            (target >= slot && target - slot < sizeof(target))) return TailCycle;
+        MEMORY_BASIC_INFORMATION page{};
+        if (!target || VirtualQuery(reinterpret_cast<const void*>(target), &page, sizeof(page)) != sizeof(page))
+            return TargetNotExecutableImage;
+        evidence.TargetAllocation = reinterpret_cast<std::uintptr_t>(page.AllocationBase);
+        evidence.TargetProtection = page.Protect;
+        evidence.TargetMemoryType = page.Type;
+        evidence.TargetMemoryState = page.State;
+        if (page.State != MEM_COMMIT || page.Type != MEM_IMAGE || !page.AllocationBase ||
+            (page.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u)
+            return TargetNotExecutableImage;
+        const auto protection = page.Protect & 0xFFu;
+        if (protection != PAGE_EXECUTE && protection != PAGE_EXECUTE_READ &&
+            protection != PAGE_EXECUTE_READWRITE && protection != PAGE_EXECUTE_WRITECOPY)
+            return TargetNotExecutableImage;
+        const auto region = reinterpret_cast<std::uintptr_t>(page.BaseAddress);
+        if (target < region || target - region >= page.RegionSize) return TargetUnreadable;
+        const auto length = std::min<std::size_t>(evidence.TargetPrefix.size(),
+            page.RegionSize - (target - region));
+        SIZE_T read{};
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(target),
+                evidence.TargetPrefix.data(), length, &read) || read != length)
+            return TargetUnreadable;
+        evidence.TargetBytesRead = static_cast<std::uint32_t>(length);
+        std::uintptr_t confirmed{};
+        if (!ReadImageBytes(image, slot, &confirmed, sizeof(confirmed), false)) return SlotUnreadable;
+        if (confirmed != target) return SlotChanged;
+        return None;
+    }
+
+    [[nodiscard]] CEventGenerator::FocusedDependencyFailure ReadFocusedLeaf(
+        ImageView image, CEventGenerator::FocusedDependencyEvidence& evidence) noexcept
+    {
+        using namespace CEventGenerator;
+        using enum FocusedDependencyFailure;
+        if (!image.Base || !evidence.EntryRva || evidence.EntryRva >= image.Size ||
+            ConditionalTail::CodeSize > image.Size - evidence.EntryRva ||
+            evidence.EntryRva > UINT32_MAX - ConditionalTail::CodeSize)
+            return InvalidEntry;
+        evidence.EndRva = evidence.EntryRva + static_cast<std::uint32_t>(ConditionalTail::CodeSize);
+        if (!HasNoFocusedUnwindMetadata(image, evidence.EntryRva, ConditionalTail::CodeSize))
+            return MetadataConflict;
+        const auto section = FindImageSection(image, evidence.EntryRva);
+        if (!(section.Characteristics & IMAGE_SCN_MEM_EXECUTE) || section.End < evidence.EndRva ||
+            !ReadImageBytes(image, reinterpret_cast<std::uintptr_t>(image.Base + evidence.EntryRva),
+                evidence.Code.data(), evidence.Code.size(), true)) return UnreadableCode;
+        if (!ConditionalTail::Matches(evidence.Code)) return TailShape;
+        const auto slot = ConditionalTail::SlotRva(evidence.Code, evidence.EntryRva, image.Size);
+        if (!slot) return SlotRange;
+        evidence.Kind = FocusedDependencyKind::ConditionalTail;
+        evidence.SlotRva = *slot;
+        return ReadFocusedTailTarget(image, evidence);
+    }
+
+    [[nodiscard]] CEventGenerator::FocusedDependencyFailure RecheckFocusedLeaf(
+        ImageView image, const CEventGenerator::FocusedDependencyEvidence& evidence) noexcept
+    {
+        using namespace CEventGenerator;
+        using enum FocusedDependencyFailure;
+        if (evidence.Kind != FocusedDependencyKind::ConditionalTail || evidence.Failure != None)
+            return InvalidEntry;
+        FocusedDependencyEvidence current{};
+        current.EntryRva = evidence.EntryRva;
+        if (const auto failure = ReadFocusedLeaf(image, current); failure != None) return failure;
+        if (current.Code != evidence.Code || current.EndRva != evidence.EndRva ||
+            current.SlotRva != evidence.SlotRva) return CodeChanged;
+        if (current.Target != evidence.Target) return SlotChanged;
+        if (current.TargetAllocation != evidence.TargetAllocation ||
+            current.TargetProtection != evidence.TargetProtection ||
+            current.TargetMemoryType != evidence.TargetMemoryType ||
+            current.TargetMemoryState != evidence.TargetMemoryState ||
+            current.TargetBytesRead != evidence.TargetBytesRead ||
+            current.TargetPrefix != evidence.TargetPrefix) return TargetChanged;
+        return None;
+    }
+
+    [[nodiscard]] std::uint32_t RecheckFocusedLeaves(ImageView image,
+        CEventGenerator::EventLocatorDiagnostics& d) noexcept
+    {
+        using namespace CEventGenerator;
+        std::uint32_t failures{};
+        for (std::size_t i = 0; i < d.FocusedDependencies.size(); ++i)
+        {
+            auto& evidence = d.FocusedDependencies[i];
+            if (evidence.Kind != FocusedDependencyKind::ConditionalTail) continue;
+            evidence.RecheckFailure = RecheckFocusedLeaf(image, evidence);
+            if (evidence.RecheckFailure != FocusedDependencyFailure::None) failures |= 1u << i;
+        }
+        return failures;
+    }
+
+    struct FocusedReverseSeed final
+    {
+        RuntimeFunctionView Frame{};
+        std::uint32_t A{};
+        std::uint32_t B{};
+        bool Profile{};
+        std::uint32_t Rank{};
+    };
+
+    [[nodiscard]] bool LocateFocusedProfiles(ImageView image, const SemanticImage& snapshot,
+        std::span<const RuntimeFunctionView> entries,
+        const std::unordered_set<std::uint32_t>& constructors,
+        CEventGenerator::EventLocatorResult& result)
+    {
+        using namespace CEventGenerator;
+        auto& d = result.Diagnostics;
+        d.FocusedAttempted = true;
+        d.FocusedFamilyMask = FocusedFamilyMask(d);
+        constexpr std::array profiles{ReactionProfile, GroupProfile, GlobalProfile};
+        constexpr std::array<std::array<std::size_t, 5>, 3> callsites{{
+            {0x80, 0xBD, 0xE8, 0x125, 0x15C},
+            {0x80, 0xBD, 0xE8, 0x125, 0x15C},
+            {0x8F, 0xCF, 0xFD, 0x13F, 0x176}}};
+        constexpr std::array<std::uint32_t, 3> fields{0x90, 0x110, 0xFB0};
+        std::array<RuntimeFunctionView, 3> receivers{};
+        if (!d.SemanticRuntimeTableValid || d.SemanticInvalidEntries || entries.empty())
+            d.FocusedCoverageReasons |= 1u;
+        if (d.SemanticSnapshotFailures || d.SemanticBudgetExceeded)
+            d.FocusedCoverageReasons |= 2u;
+        RuntimeFunctionView damageFrame{};
+        for (const auto& frame : entries)
+        {
+            const bool damageSize = frame.Size() == DamageProfile.size() / 2u;
+            const bool receiverSize = std::ranges::any_of(profiles, [&](auto profile)
+            { return frame.Size() == profile.size() / 2u; });
+            if (!damageSize && !receiverSize) continue;
+            const auto bytes = snapshot.Window(frame.BeginRva, frame.Size());
+            if (bytes.size() != frame.Size())
+            {
+                d.FocusedCoverageReasons |= 4u;
+                ++d.FocusedUnreadableProfileFrames;
+                continue;
+            }
+            if (damageSize && MatchFocusedProfile(bytes, DamageProfile))
+            {
+                ++d.FocusedDamageRawMatches;
+                if (d.FocusedDamageRawMatches == 1u) damageFrame = frame;
+            }
+            for (std::size_t role = 0; role < profiles.size(); ++role)
+            {
+                if (!MatchFocusedProfile(bytes, profiles[role])) continue;
+                ++d.FocusedReceiverMatches[role];
+                if (d.FocusedReceiverMatches[role] == 1u)
+                {
+                    receivers[role] = frame;
+                    d.FocusedReceivers[role] = frame.BeginRva;
+                }
+            }
+        }
+        d.FocusedCoverageLimited = d.FocusedCoverageReasons != 0;
+        if (!std::ranges::all_of(d.FocusedReceiverMatches, [](auto n) { return n == 1u; }))
+        { d.FocusedBlockers = 1u | (d.FocusedCoverageLimited ? 64u : 0u); return false; }
+
+        bool receiverSemantics = true;
+        std::uint32_t receiverBudget = 24000u;
+        for (std::size_t role = 0; role < receivers.size(); ++role)
+        {
+            const auto frame = receivers[role];
+            const auto bytes = snapshot.Window(frame.BeginRva, frame.Size());
+            std::array<std::uint32_t, 5> targets{};
+            for (std::size_t i = 0; i < targets.size(); ++i)
+            {
+                const auto raw = FocusedRelCall(bytes, frame.BeginRva, callsites[role][i]);
+                if (!raw || !(targets[i] = FocusedTerminal(snapshot, *raw)))
+                { d.FocusedBlockers = 2u; return false; }
+            }
+            if (targets[2] != targets[3] || targets[2] == targets[4] ||
+                (role != 0 && (d.FocusedHelpers[0] != targets[4] || d.FocusedHelpers[1] != targets[2])))
+            { d.FocusedBlockers = 2u; return false; }
+            d.FocusedHelpers = {targets[4], targets[2]};
+            d.FocusedCallers[role * 2] = targets[0];
+            d.FocusedCallers[role * 2 + 1] = targets[1];
+            for (const auto callee : std::span(targets).first(2))
+            {
+                const auto frame = ResolveRuntimeFunction(image, image.Base + callee);
+                if (frame.BeginRva != callee) receiverSemantics = false;
+            }
+            const auto trace = TraceSemanticEndpoint(snapshot, frame, receiverBudget, constructors);
+            receiverSemantics = receiverSemantics && FocusedComplete(trace) &&
+                trace.OriginComparisons[role] >= 2u && !trace.ConflictingFields[role] &&
+                trace.Fields[role] == fields[role] && trace.Evidence.ArgumentMask == 3u &&
+                trace.Evidence.VirtualCounts == std::array<std::uint32_t, 3>{1, 2, 1} &&
+                std::ranges::all_of(trace.Evidence.OriginVirtualCounts, [](auto n) { return n != 0; }) &&
+                FocusedCallCount(trace, targets[4]) == 1u && FocusedCallCount(trace, targets[2]) == 2u;
+        }
+        if (!receiverSemantics) d.FocusedBlockers |= 4u;
+        const auto helperA = d.FocusedHelpers[0];
+        const auto helperB = d.FocusedHelpers[1];
+        const auto helperBytesA = snapshot.Window(helperA, HelperAProfile.size() / 2);
+        const auto helperBytesB = snapshot.Window(helperB, HelperBProfile.size() / 2);
+        const auto helperFrameA = ResolveRuntimeFunction(image, image.Base + helperA);
+        const auto helperFrameB = ResolveRuntimeFunction(image, image.Base + helperB);
+        const auto sameCallee = [&](std::size_t offsetA, std::size_t offsetB) noexcept
+        {
+            const auto a = FocusedRelCall(helperBytesA, helperA, offsetA);
+            const auto b = FocusedRelCall(helperBytesB, helperB, offsetB);
+            if (!a || !b) return false;
+            const auto ta = FocusedTerminal(snapshot, *a);
+            return ta != 0 && ta == FocusedTerminal(snapshot, *b);
+        };
+        if (!MatchFocusedProfile(helperBytesA, HelperAProfile) ||
+            !MatchFocusedProfile(helperBytesB, HelperBProfile) ||
+            helperFrameA.BeginRva != helperA || helperFrameA.Size() != helperBytesA.size() ||
+            helperFrameB.BeginRva != helperB || helperFrameB.Size() != helperBytesB.size() ||
+            !sameCallee(0x16, 0x1F) || !sameCallee(0x9A, 0xC7))
+            d.FocusedBlockers |= 2u;
+        if (d.FocusedFamilyMask != 0x3Fu || d.ConstructorEvidenceTruncated)
+            d.FocusedBlockers |= 8u;
+
+        const auto frameAt = [&](std::uint32_t rva) noexcept -> RuntimeFunctionView
+        {
+            if (!rva || rva >= image.Size) return {};
+            const auto frame = ResolveRuntimeFunction(image, image.Base + rva);
+            return frame && frame.BeginRva == rva ? frame : RuntimeFunctionView{};
+        };
+        const auto addDependency = [&](std::size_t index, std::uint32_t rva, bool allowTail)
+        {
+            using enum FocusedDependencyFailure;
+            auto& evidence = d.FocusedDependencies[index];
+            evidence.EntryRva = rva;
+            if (!rva || rva >= image.Size)
+                evidence.Failure = InvalidEntry;
+            else if (const auto frame = frameAt(rva); frame)
+            {
+                evidence.Kind = FocusedDependencyKind::RuntimeFrame;
+                evidence.EndRva = frame.EndRva;
+                if (frame.Size() > 65536u) evidence.Failure = InvalidFrame;
+                else if (snapshot.Window(rva, frame.Size()).size() != frame.Size())
+                    evidence.Failure = UnreadableCode;
+            }
+            else if (!allowTail)
+                evidence.Failure = MissingMetadata;
+            else
+            {
+                const auto bytes = snapshot.Window(rva, ConditionalTail::CodeSize);
+                if (bytes.size() != ConditionalTail::CodeSize)
+                    evidence.Failure = UnreadableCode;
+                else if (std::ranges::any_of(entries, [&](const auto& frame)
+                    { return frame.BeginRva < static_cast<std::uint64_t>(rva) + ConditionalTail::CodeSize &&
+                        rva < frame.EndRva; }))
+                    evidence.Failure = MetadataConflict;
+                else
+                {
+                    evidence.Failure = ReadFocusedLeaf(image, evidence);
+                    if (evidence.Failure == None && !std::ranges::equal(bytes, evidence.Code))
+                        evidence.Failure = CodeChanged;
+                }
+            }
+            return evidence.Failure == None;
+        };
+        const auto targetAt = [&](std::span<const std::uint8_t> bytes,
+            std::uint32_t rva, std::size_t offset) noexcept -> std::uint32_t
+        {
+            const auto raw = FocusedRelCall(bytes, rva, offset);
+            if (!raw || *raw >= image.Size) return 0u;
+            const auto terminal = FocusedTerminal(snapshot, *raw);
+            return terminal == *raw ? terminal : 0u;
+        };
+        const auto ripTarget = [](std::span<const std::uint8_t> bytes, std::uint32_t rva,
+            std::size_t offset, std::size_t length, std::size_t displacementOffset) noexcept
+            -> std::optional<std::uintptr_t>
+        {
+            if (offset > bytes.size() || length > bytes.size() - offset ||
+                displacementOffset > length || length - displacementOffset < 4u ||
+                offset > UINT32_MAX - rva) return std::nullopt;
+            std::int32_t displacement{};
+            std::memcpy(&displacement, bytes.data() + offset + displacementOffset, sizeof(displacement));
+            return MethodTrace::RelativeAddress(static_cast<std::uintptr_t>(rva) + offset, length, displacement);
+        };
+        if (d.FocusedDamageRawMatches == 1u && damageFrame)
+        {
+            d.FocusedDamageEntry = damageFrame.BeginRva;
+            const auto bytes = snapshot.Window(damageFrame.BeginRva, damageFrame.Size());
+            std::uint32_t budget = 24000u;
+            const auto trace = TraceSemanticEndpoint(snapshot, damageFrame, budget, constructors);
+            const auto& e = trace.Evidence;
+            d.FocusedDamageDirectMask = e.ArgumentMask;
+            if (trace.FirstCallRva == damageFrame.BeginRva + 0x31u &&
+                trace.FirstCallState[2].Origin == SemanticOrigin::Arg1 &&
+                trace.FirstCallState[1] == SemanticValue{SemanticOrigin::Stack, -0x58})
+                d.FocusedDamageForwardMask = 2u;
+            constexpr std::array<std::size_t, 6> offsets{0x31, 0x5C, 0x69, 0x71, 0x8F, 0xA3};
+            std::array<std::uint32_t, offsets.size()> callees{};
+            for (std::size_t i = 0; i < offsets.size(); ++i)
+                callees[i] = targetAt(bytes, damageFrame.BeginRva, offsets[i]);
+            d.FocusedDamageCallTargets = callees;
+            d.FocusedDamageRecord = callees[4];
+            d.FocusedReferenceHelper = callees[2];
+            const auto helperEnter = targetAt(helperBytesB, helperB, 0x1Fu);
+            const auto helperReference = targetAt(helperBytesB, helperB, 0xDAu);
+            const auto helperExitRva = ripTarget(helperBytesB, helperB, 0xEFu, 5u, 1u);
+            const auto helperExit = helperExitRva && *helperExitRva < image.Size &&
+                *helperExitRva <= UINT32_MAX && FocusedTerminal(snapshot, static_cast<std::uint32_t>(*helperExitRva)) == *helperExitRva
+                ? static_cast<std::uint32_t>(*helperExitRva) : 0u;
+            const auto lockAddress = ripTarget(bytes, damageFrame.BeginRva, 0x52u, 7u, 3u);
+            const auto helperLockAddress = ripTarget(helperBytesB, helperB, 0x18u, 7u, 3u);
+            const bool distinct = std::ranges::all_of(callees, [](auto rva) { return rva != 0; }) &&
+                [&]() { auto sorted = callees; std::ranges::sort(sorted);
+                    return std::ranges::adjacent_find(sorted) == sorted.end(); }();
+            const bool wrapperComplete = FocusedComplete(trace) && e.DirectCalls == 6u &&
+                trace.Calls.size() == 6u && distinct &&
+                std::ranges::all_of(callees, [&](auto rva) { return FocusedCallCount(trace, rva) == 1u; }) &&
+                d.FocusedDamageForwardMask == 2u && (e.ArgumentMask | d.FocusedDamageForwardMask) == 31u &&
+                (e.WideArgumentMask & 1u) != 0u && (e.NarrowArgumentMask & 12u) == 12u &&
+                !(e.WideArgumentMask & 12u) && !e.ScalarDereferenceMask && !e.HigherStackLoads;
+            if (wrapperComplete) d.FocusedDamageEvidenceMask |= 1u;
+            if (distinct && callees[0] == helperB && callees[5] == helperA &&
+                callees[1] == helperEnter && callees[2] == helperReference && callees[3] == helperExit &&
+                lockAddress && helperLockAddress && *lockAddress == *helperLockAddress &&
+                *lockAddress < image.Size)
+                d.FocusedDamageEvidenceMask |= 2u;
+            const auto recordFrame = frameAt(callees[4]);
+            const auto recordBytes = recordFrame
+                ? snapshot.Window(recordFrame.BeginRva, recordFrame.Size()) : std::span<const std::uint8_t>{};
+            if (recordFrame && recordFrame.BeginRva != damageFrame.BeginRva &&
+                MatchFocusedProfile(recordBytes, DamageRecordProfile))
+            {
+                const auto recordTrace = TraceSemanticEndpoint(snapshot, recordFrame, budget, constructors);
+                constexpr std::array<std::size_t, 4> referenceCalls{0xEE, 0x13E, 0x21E, 0x266};
+                if (FocusedComplete(recordTrace) && recordTrace.Evidence.DirectCalls == 6u &&
+                    FocusedCallCount(recordTrace, helperB) == 4u && FocusedCallCount(recordTrace, helperA) == 1u &&
+                    std::ranges::all_of(referenceCalls, [&](auto offset)
+                    { return targetAt(recordBytes, recordFrame.BeginRva, offset) == helperB; }) &&
+                    targetAt(recordBytes, recordFrame.BeginRva, 0x296u) == helperA)
+                    d.FocusedDamageEvidenceMask |= 4u;
+            }
+            for (std::size_t i = 0; i < callees.size(); ++i)
+            {
+                const bool allowTail = (i == 1u || i == 3u) &&
+                    (d.FocusedDamageEvidenceMask & 3u) == 3u;
+                if (!addDependency(i, callees[i], allowTail)) d.FocusedMissingDependencies |= 1u << i;
+            }
+            auto& enter = d.FocusedDependencies[1];
+            auto& exit = d.FocusedDependencies[3];
+            if (enter.Kind == FocusedDependencyKind::ConditionalTail &&
+                exit.Kind == FocusedDependencyKind::ConditionalTail &&
+                enter.Failure == FocusedDependencyFailure::None && exit.Failure == FocusedDependencyFailure::None)
+            {
+                const auto base = reinterpret_cast<std::uintptr_t>(image.Base);
+                const auto targetsWrapper = [base](const auto& source, const auto& other) noexcept
+                {
+                    const auto start = base + other.EntryRva;
+                    return source.Target >= start && source.Target - start < other.Code.size();
+                };
+                const auto lowSlot = std::min(enter.SlotRva, exit.SlotRva);
+                const auto highSlot = std::max(enter.SlotRva, exit.SlotRva);
+                if (highSlot - lowSlot < sizeof(std::uintptr_t) ||
+                    targetsWrapper(enter, exit) || targetsWrapper(exit, enter))
+                {
+                    enter.Failure = exit.Failure = FocusedDependencyFailure::PairConflict;
+                    d.FocusedMissingDependencies |= 0xAu;
+                }
+            }
+            if (!d.FocusedMissingDependencies) d.FocusedDamageEvidenceMask |= 8u;
+            if (d.FocusedDamageEvidenceMask == 15u) d.FocusedDamageProfiles = 1u;
+            auto evidence = e;
+            evidence.Role = 3u;
+            evidence.Score = SemanticScore(trace, 3u);
+            d.FocusedDamage[0] = {evidence, FocusedCallCount(trace, helperA),
+                FocusedCallCount(trace, helperB), true};
+            d.FocusedDamageShown = 1u;
+        }
+        if (d.FocusedDamageProfiles != 1u) d.FocusedBlockers |= 16u;
+        if (d.FocusedCoverageLimited) d.FocusedBlockers |= 64u;
+        if (d.FocusedBlockers && Configuration::LogEnabled())
+        {
+            std::vector<FocusedReverseSeed> reverse;
+            std::vector<FocusedReverseSeed> single;
+            std::unordered_map<std::uint32_t, std::uint32_t> aliases;
+            constexpr std::uint64_t MaxBytes = 64u * 1024u * 1024u;
+            constexpr std::size_t MaxAliases = 65536u;
+            constexpr std::size_t MaxReverse = 4096u;
+            std::uint64_t scanned{};
+            for (const auto& frame : entries)
+            {
+                const auto bytes = snapshot.Window(frame.BeginRva, frame.Size());
+                if (bytes.size() != frame.Size())
+                {
+                    if (!bytes.empty()) d.FocusedDiagnosticLimited = true;
+                    continue;
+                }
+                if (bytes.size() > MaxBytes - scanned) { d.FocusedDiagnosticLimited = true; break; }
+                scanned += bytes.size();
+                ++d.FocusedReverseFrames;
+                if (std::ranges::contains(d.FocusedReceivers, frame.BeginRva)) continue;
+                std::uint32_t a{}, b{};
+                for (std::size_t offset = 0; offset + 5 <= bytes.size(); ++offset)
+                {
+                    if (bytes[offset] != 0xE8u) continue;
+                    const auto raw = FocusedRelCall(bytes, frame.BeginRva, offset);
+                    if (!raw) continue;
+                    auto target = *raw;
+                    if (target != helperA && target != helperB)
+                    {
+                        const auto cached = aliases.find(target);
+                        if (cached != aliases.end()) target = cached->second;
+                        else
+                        {
+                            const auto code = snapshot.Window(target, 16);
+                            if (code.size() < 2u) continue;
+                            const auto prefix = code[0] == 0x41u ? std::size_t{1} : std::size_t{0};
+                            const bool exchange = code.size() >= prefix + 4u &&
+                                code[prefix] >= 0x50u && code[prefix] <= 0x57u &&
+                                (code[prefix + 1] == 0x48u || code[prefix + 1] == 0x4Cu) &&
+                                code[prefix + 2] == 0x8Du && (code[prefix + 3] & 0xC7u) == 5u;
+                            if (code[0] != 0xE9u && code[0] != 0xEBu &&
+                                !(code[0] == 0xFFu && code[1] == 0x25u) && !exchange) continue;
+                            if (aliases.size() == MaxAliases)
+                            { d.FocusedDiagnosticLimited = true; continue; }
+                            const auto terminal = FocusedTerminal(snapshot, target);
+                            aliases.emplace(target, terminal);
+                            target = terminal;
+                        }
+                    }
+                    if (target == helperA) ++a;
+                    if (target == helperB) ++b;
+                }
+                if (!a && !b) continue;
+                if (a && b) ++d.FocusedReverseBoth;
+                else ++d.FocusedReverseSingle;
+                const bool profile = MatchFocusedProfile(bytes, DamageProfile);
+                if (a && b)
+                {
+                    if (reverse.size() >= MaxReverse) { d.FocusedDiagnosticLimited = true; continue; }
+                    const auto rank = RankSemanticSeed(bytes.first(std::min(bytes.size(), std::size_t{4096})))[3];
+                    reverse.push_back({frame, a, b, profile, rank});
+                }
+                else if (bytes.size() <= 4096u)
+                {
+                    const auto rank = RankSemanticSeed(bytes)[3];
+                    if (rank && single.size() < MaxReverse) single.push_back({frame, a, b, profile, rank});
+                }
+            }
+            std::ranges::sort(reverse, [](const auto& a, const auto& b)
+            {
+                const auto score = [](const auto& c)
+                { return (c.Profile ? 10000u : 0u) + (c.A == 2u && c.B == 1u ? 80u : 0u) + c.Rank; };
+                return score(a) != score(b) ? score(a) > score(b) : a.Frame.BeginRva < b.Frame.BeginRva;
+            });
+            std::ranges::sort(single, [](const auto& a, const auto& b)
+            { return a.Rank != b.Rank ? a.Rank > b.Rank : a.Frame.BeginRva < b.Frame.BeginRva; });
+            const auto singles = std::span(single).first(std::min(single.size(), std::size_t{128}));
+            reverse.insert(reverse.end(), singles.begin(), singles.end());
+            constexpr std::uint32_t ReverseLimit = 384u;
+            std::uint32_t reverseBudget = 180000u;
+            std::vector<FocusedDamageEvidence> damage;
+            for (const auto& seed : reverse)
+            {
+                if (!reverseBudget || d.FocusedReverseAnalyzed >= ReverseLimit)
+                {
+                    if (seed.A && seed.B) d.FocusedDiagnosticLimited = true;
+                    break;
+                }
+                if (seed.Frame.Size() > 65536u) { if (seed.A && seed.B) d.FocusedDiagnosticLimited = true; continue; }
+                ++d.FocusedReverseAnalyzed;
+                const auto trace = TraceSemanticEndpoint(snapshot, seed.Frame, reverseBudget, constructors);
+                const auto a = FocusedCallCount(trace, helperA), b = FocusedCallCount(trace, helperB);
+                if (trace.Evidence.BudgetExceeded && seed.A && seed.B) d.FocusedDiagnosticLimited = true;
+                if (!a && !b) continue;
+                auto e = trace.Evidence;
+                e.Role = 3u;
+                e.Score = SemanticScore(trace, 3u);
+                damage.push_back({e, a, b, seed.Profile});
+
+            }
+            std::ranges::sort(damage, [](const auto& a, const auto& b)
+            {
+                const auto score = [](const auto& c)
+                {
+                    const auto& e = c.Endpoint;
+                    return (c.ProfileMatch ? 10000u : 0u) + (c.HelperACalls && c.HelperBCalls ? 500u : 0u) +
+                        (c.HelperACalls == 2u && c.HelperBCalls == 1u ? 80u : 0u) +
+                        ((e.WideArgumentMask & 3u) == 3u ? 150u : 0u) +
+                        ((e.NarrowArgumentMask & 12u) == 12u ? 150u : 0u) +
+                        ((e.ArgumentMask & 16u) != 0u ? 150u : 0u) + e.Score;
+                };
+                return score(a) != score(b) ? score(a) > score(b) : a.Endpoint.EntryRva < b.Endpoint.EntryRva;
+            });
+            for (const auto& candidate : damage)
+            {
+                if (d.FocusedDamageShown == d.FocusedDamage.size()) break;
+                if (d.FocusedDamageShown && candidate.Endpoint.EntryRva == d.FocusedDamage[0].Endpoint.EntryRva) continue;
+                d.FocusedDamage[d.FocusedDamageShown++] = candidate;
+            }
+        }
+        const auto typeAnchors = FindAllExecutable(image, EnhancedEventTypePattern, 2);
+        if (typeAnchors.size() != 1 || !Contains(image, typeAnchors.front() + EnhancedEventTypePattern.size(), 1) ||
+            !ResolveRuntimeFunction(image, typeAnchors.front()) ||
+            ByteAt(typeAnchors.front() + EnhancedEventTypePattern.size()) != 0x48u)
+            d.FocusedBlockers |= 32u;
+        if (d.FocusedBlockers) return false;
+
+        d.FocusedLiveRecheckAttempted = true;
+        const auto unchanged = [&](RuntimeFunctionView frame) noexcept
+        {
+            if (!frame || frame.EndRva > image.Size || frame.Size() > 65536u) return false;
+            const auto bytes = snapshot.Window(frame.BeginRva, frame.Size());
+            const auto live = frameAt(frame.BeginRva);
+            if (!live || live.EndRva != frame.EndRva || bytes.size() != frame.Size()) return false;
+            std::array<std::uint8_t, 512> current{};
+            for (std::size_t offset = 0; offset < bytes.size();)
+            {
+                const auto length = std::min(current.size(), bytes.size() - offset);
+                if (!ReadImageBytes(image, reinterpret_cast<std::uintptr_t>(image.Base + frame.BeginRva) + offset,
+                        current.data(), length, true) ||
+                    !std::ranges::equal(bytes.subspan(offset, length), std::span(current).first(length))) return false;
+                offset += length;
+            }
+            return true;
+        };
+        const auto unchangedDependency = [&](const FocusedDependencyEvidence& evidence) noexcept
+        {
+            if (evidence.Failure != FocusedDependencyFailure::None) return false;
+            if (evidence.Kind == FocusedDependencyKind::ConditionalTail)
+                return evidence.RecheckFailure == FocusedDependencyFailure::None;
+            return evidence.Kind == FocusedDependencyKind::RuntimeFrame &&
+                unchanged(RuntimeFunctionView{evidence.EntryRva, evidence.EndRva});
+        };
+        d.FocusedLeafLiveFailureMask = RecheckFocusedLeaves(image, d);
+        if (!std::ranges::all_of(receivers, unchanged) || !unchanged(damageFrame) ||
+            !unchanged(helperFrameA) || !unchanged(helperFrameB) ||
+            d.FocusedLeafLiveFailureMask || !std::ranges::all_of(d.FocusedDependencies, unchangedDependency) ||
+            std::ranges::contains(d.FocusedReceivers, damageFrame.BeginRva))
+        { d.FocusedBlockers |= 128u; return false; }
+        d.FocusedLiveRecheckPassed = true;
+        const std::array required{receivers[0], receivers[1], receivers[2], damageFrame};
+        for (std::size_t i = 0; i < required.size(); ++i)
+            std::ranges::copy(snapshot.Window(required[i].BeginRva, d.FocusedTargetPrefixes[i].size()),
+                d.FocusedTargetPrefixes[i].begin());
+        for (std::size_t i = 0; i < receivers.size(); ++i)
+            result.Targets.Functions[i] = const_cast<std::byte*>(image.Base + receivers[i].BeginRva);
+        result.Targets.DamageFunction = const_cast<std::byte*>(image.Base + damageFrame.BeginRva);
+        result.Targets.DamageProcessFunction = nullptr;
+        result.Targets.EventIdVFuncOffset = 0x48u;
+        result.Targets.EventArgumentsVFuncOffset = 0x60u;
+        result.Targets.EventEntityVFuncOffset = 0xF8u;
+        d.EventTypeVFuncOffset = 0x48u;
+        d.EventTypeAnchorCount = 1u;
+        d.PedMatchCount = 2u;
+        d.GlobalMatchCount = 1u;
+        d.DamageMatchCount = 1u;
+        d.FocusedAdmitted = true;
+        d.Failure = LocatorFailure::None;
+        result.State = Status::Ready;
+        return true;
+    }
+
+    void RecordSemanticEndpoints(ImageView image, CEventGenerator::EventLocatorResult& result,
+        const std::unordered_set<std::uint32_t>& constructors,
+        const std::unordered_set<std::uint32_t>& constructorCallers,
+        std::span<const EnhancedReceiverCandidate> pedCandidates = {},
+        std::span<const EnhancedReceiverCandidate> globalCandidates = {}) noexcept
+    try
+    {
+        using namespace CEventGenerator;
+        auto& d = result.Diagnostics;
+        const bool logging = Configuration::LogEnabled();
+        if (!logging && result.Targets.Edition != GameEdition::Enhanced) return;
+        d.SemanticAuditAttempted = true;
+        const auto snapshot = CaptureSemanticImage(image, d);
+        if (snapshot.Ranges.empty())
+        {
+            if (result.Targets.Edition == GameEdition::Enhanced)
+            {
+                d.FocusedAttempted = true;
+                d.FocusedCoverageLimited = true;
+                d.FocusedCoverageReasons = 2u;
+                d.FocusedBlockers = 64u;
+            }
+            return;
+        }
+        std::array<std::vector<SemanticSeed>, 4> seeds;
+        if (result.Targets.Edition == GameEdition::Legacy && result.State == Status::Ready)
+        {
+            const std::array<void*, 4> targets{result.Targets.Functions[0], result.Targets.Functions[1],
+                result.Targets.Functions[2], result.Targets.DamageFunction};
+            for (std::size_t role = 0; role < targets.size(); ++role)
+            {
+                const auto frame = ResolveRuntimeFunction(image, static_cast<const std::byte*>(targets[role]));
+                if (frame) seeds[role].push_back({frame, 1u});
+            }
+        }
+        else
+        {
+            auto entries = SemanticRuntimeEntries(image, d);
+            if (LocateFocusedProfiles(image, snapshot, entries, constructors, result) || !logging) return;
+            constexpr std::uint64_t MaxSeedBytes = 64u * 1024u * 1024u;
+            std::uint64_t seedBytes{};
+            for (const auto& frame : entries)
+            {
+                if (frame.Size() > 4096u)
+                { ++d.SemanticOversizeEntries; continue; }
+                const auto bytes = snapshot.Window(frame.BeginRva, frame.Size());
+                if (bytes.size() != frame.Size() || bytes.size() < 24u) continue;
+                if (bytes.size() > MaxSeedBytes - seedBytes)
+                { d.SemanticBudgetExceeded = true; break; }
+                seedBytes += bytes.size();
+                auto scores = RankSemanticSeed(bytes);
+                if (constructorCallers.contains(frame.BeginRva))
+                    for (auto& score : scores) if (score) score += 10u;
+                for (std::size_t role = 0; role < scores.size(); ++role)
+                    if (scores[role]) seeds[role].push_back({frame, scores[role]});
+            }
+            const auto addCandidates = [&](std::span<const EnhancedReceiverCandidate> source,
+                std::size_t role)
+            {
+                for (const auto& candidate : source.first(std::min(source.size(), std::size_t{4096})))
+                {
+                    const auto frame = ResolveRuntimeFunction(image, candidate.Entry);
+                    if (!frame) continue;
+                    seeds[role].push_back({frame, 80u});
+                    if (role == 0u) seeds[1].push_back({frame, 80u});
+                }
+            };
+            addCandidates(pedCandidates, 0u);
+            addCandidates(globalCandidates, 2u);
+            for (const auto rva : constructorCallers)
+            {
+                if (rva >= image.Size) continue;
+                const auto frame = ResolveRuntimeFunction(image, image.Base + rva);
+                if (frame) for (auto& role : seeds) role.push_back({frame, 30u});
+            }
+        }
+        std::array<std::vector<SemanticAuditResult>, 4> ranked;
+        std::unordered_map<std::uint32_t, SemanticAuditResult> cache;
+        constexpr std::size_t MaxPerRole = 512;
+        constexpr std::uint32_t RoleBudget = 160000u;
+        for (std::size_t role = 0; role < seeds.size(); ++role)
+        {
+            auto& candidates = seeds[role];
+            d.SemanticSeeds[role] = static_cast<std::uint32_t>(candidates.size());
+            std::ranges::sort(candidates, [](const auto& a, const auto& b)
+            { return a.Score != b.Score ? a.Score > b.Score : a.Frame.BeginRva < b.Frame.BeginRva; });
+            auto remaining = RoleBudget;
+            std::unordered_set<std::uint32_t> seen;
+            for (const auto& seed : candidates)
+            {
+                if (!seen.insert(seed.Frame.BeginRva).second) continue;
+                if (d.SemanticAnalyzed[role] >= MaxPerRole || !remaining)
+                { d.SemanticBudgetExceeded = true; break; }
+                const auto [it, inserted] = cache.try_emplace(seed.Frame.BeginRva);
+                if (inserted) it->second = TraceSemanticEndpoint(snapshot, seed.Frame, remaining, constructors);
+                auto trace = it->second;
+                if (trace.Evidence.BudgetExceeded)
+                {
+                    d.SemanticBudgetExceeded = true;
+                    cache.erase(it);
+                }
+                ++d.SemanticAnalyzed[role];
+                const auto score = SemanticScore(trace, static_cast<unsigned>(role));
+                if (!score && result.Targets.Edition != GameEdition::Legacy) continue;
+                auto& e = trace.Evidence;
+                e.Role = static_cast<std::uint32_t>(role);
+                e.Score = score;
+                if (role < 3u)
+                {
+                    e.ComparisonCount = trace.Comparisons[role];
+                    e.ReceiverComparisons = trace.OriginComparisons[role];
+                    e.ComparisonField = trace.ConflictingFields[role] ? 0u : trace.Fields[role];
+                }
+                ranked[role].push_back(std::move(trace));
+            }
+            d.SemanticInstructionCount += RoleBudget - remaining;
+            auto& rows = ranked[role];
+            d.SemanticCandidates[role] = static_cast<std::uint32_t>(rows.size());
+            std::ranges::sort(rows, [](const auto& a, const auto& b)
+            {
+                const auto& l = a.Evidence;
+                const auto& r = b.Evidence;
+                if (l.Score != r.Score) return l.Score > r.Score;
+                if (l.UnknownExits != r.UnknownExits) return l.UnknownExits < r.UnknownExits;
+                return l.EntryRva < r.EntryRva;
+            });
+            constexpr std::size_t PairLimit = 24;
+            if (rows.size() > PairLimit) rows.resize(PairLimit);
+            for (const auto& row : std::span(rows).first(std::min(rows.size(), std::size_t{8})))
+                d.SemanticEndpoints[d.SemanticShown++] = row.Evidence;
+        }
+        RecordSemanticHelperPairs(ranked, d);
+    }
+    catch (...)
+    {
+        result.Diagnostics.SemanticAuditFailed = true;
+    }
+
     [[nodiscard]] CEventGenerator::EventLocatorResult LocateEnhanced(
         ImageView image,
         CEventGenerator::EventLocatorResult result)
     {
         using namespace CEventGenerator;
 
+        CheckScanAuthority();
+        RecordEnhancedPeFingerprint(image, result.Diagnostics);
+
         if (TryLocateEnhancedFiveMReceivers(image, result))
         {
             return result;
         }
 
+        Configuration::ReportFallbackStarted();
+        result.UsedFallback = true;
+        const bool logging = Configuration::LogEnabled();
+        if (logging) RecordEnhancedSplitSignatures(image, result.Diagnostics);
+        std::vector<ConstructorEvidence> constructorCandidates;
+        std::unordered_set<std::uint32_t> constructors, constructorCallers;
+        CheckScanAuthority();
+        RecordConstructorEvidence(image, result.Diagnostics, constructorCandidates);
+        CheckScanAuthority();
+        RecordConstructorCallerEvidence(image, result.Diagnostics, constructorCandidates, constructors, constructorCallers);
         constexpr std::size_t SearchLimit = 4096;
         const auto directPedMatches = FindEnhancedReceivers(
             image, false, SearchLimit, false);
@@ -5241,6 +7507,15 @@ namespace
             ? CorrelateEnhancedReceivers(pedMatches, globalMatches,
                 selectedComplete)
             : directCorrelation;
+        CheckScanAuthority();
+        RecordSemanticEndpoints(image, result, constructors, constructorCallers, pedMatches, globalMatches);
+        CheckScanAuthority();
+        if (result.State == Status::Ready) return result;
+        if (!Configuration::LogEnabled())
+        {
+            result.Diagnostics.Failure = LocatorFailure::EnhancedDispatchUnresolved;
+            return result;
+        }
         RecordEnhancedOutgoingAbi(
             image, pedMatches, 1u, result.Diagnostics);
         RecordEnhancedOutgoingAbi(
@@ -5276,7 +7551,7 @@ namespace
             usePointerFallback ? 1u : 0u;
         result.Diagnostics.EnhancedCorrelationGroupCount =
             correlation.UniqueGroups;
-        const auto damageMatches = FindAll(image, DamageEventPattern, 2);
+        const auto damageMatches = FindAllExecutable(image, DamageEventPattern, 2);
         RecordEnhancedReceiverEvidence(
             image, pedMatches, globalMatches, usePointerFallback,
             result.Diagnostics);
@@ -5306,7 +7581,76 @@ namespace
         result.Diagnostics.DamageMatchCount =
             static_cast<std::uint32_t>(damageMatches.size());
 
-        const auto countAnchors = FindAll(image, EnhancedCEventCountPattern, 4);
+        const auto shvdnConstructors = FindAllExecutable(
+            image, ShvdnSwitch2NmVtablePattern, 8);
+        const auto shvdnGetters = FindAllExecutable(
+            image, ShvdnEventTypeGetterPattern, 8);
+        result.Diagnostics.ShvdnConstructorPatternCount =
+            static_cast<std::uint32_t>(shvdnConstructors.size());
+        result.Diagnostics.ShvdnGetterPatternCount =
+            static_cast<std::uint32_t>(shvdnGetters.size());
+        const ImageView readonlyData = FindReadOnlyDataSection(image);
+        result.Diagnostics.EnhancedRttiReadOnlySectionFound =
+            readonlyData.Base != nullptr ? 1u : 0u;
+        if (readonlyData.Base != nullptr)
+        {
+            const auto classNames = FindAll(
+                readonlyData, EnhancedRttiCEventClassPattern, 32);
+            const auto structNames = FindAll(
+                readonlyData, EnhancedRttiCEventStructPattern, 32);
+            result.Diagnostics.EnhancedRttiClassNameMatches =
+                static_cast<std::uint32_t>(classNames.size());
+            result.Diagnostics.EnhancedRttiStructNameMatches =
+                static_cast<std::uint32_t>(structNames.size());
+            std::size_t sampleIndex{};
+            for (const auto* name : classNames)
+            {
+                if (sampleIndex >=
+                    result.Diagnostics.EnhancedRttiNameSampleRvas.size())
+                {
+                    break;
+                }
+                result.Diagnostics.EnhancedRttiNameSampleRvas[
+                    sampleIndex++] = static_cast<std::uint32_t>(
+                        name - image.Base);
+            }
+            for (const auto* name : structNames)
+            {
+                if (sampleIndex >=
+                    result.Diagnostics.EnhancedRttiNameSampleRvas.size())
+                {
+                    break;
+                }
+                result.Diagnostics.EnhancedRttiNameSampleRvas[
+                    sampleIndex++] = static_cast<std::uint32_t>(
+                        name - image.Base);
+            }
+        }
+        if (shvdnConstructors.size() == 1)
+        {
+            const auto* instruction = shvdnConstructors.front();
+            const std::int64_t instructionRva = instruction - image.Base;
+            const std::int64_t vtableRva = instructionRva + 7 +
+                ReadInt32(instruction + 3);
+            if (vtableRva > 0 &&
+                static_cast<std::uint64_t>(vtableRva) < image.Size)
+            {
+                result.Diagnostics.ShvdnConstructorVtableRva =
+                    static_cast<std::uint32_t>(vtableRva);
+            }
+        }
+        if (shvdnGetters.size() == 1)
+        {
+            const auto getterOffset =
+                static_cast<std::uint32_t>(ByteAt(shvdnGetters.front() + 12));
+            if (getterOffset != 0 && getterOffset <= 0x800 &&
+                getterOffset % sizeof(void*) == 0)
+            {
+                result.Diagnostics.ShvdnGetterVFuncOffset = getterOffset;
+            }
+        }
+
+        const auto countAnchors = FindAllExecutable(image, EnhancedCEventCountPattern, 4);
         result.Diagnostics.CEventCountAnchorCount =
             static_cast<std::uint32_t>(countAnchors.size());
         if (countAnchors.size() != 1)
@@ -5340,7 +7684,7 @@ namespace
         result.Diagnostics.CEventStackAnchorRva = static_cast<std::uint32_t>(
             stackAnchors.front() - image.Base);
 
-        const auto typeAnchors = FindAll(image, EnhancedEventTypePattern, 4);
+        const auto typeAnchors = FindAllExecutable(image, EnhancedEventTypePattern, 4);
         result.Diagnostics.EventTypeAnchorCount =
             static_cast<std::uint32_t>(typeAnchors.size());
         if (typeAnchors.size() != 1)
@@ -5358,6 +7702,23 @@ namespace
         {
             result.Diagnostics.Failure = LocatorFailure::EnhancedStructureInvalid;
             return result;
+        }
+
+        const auto typeLikeCalls = FindAll(
+            {image.Base + typeFunction.BeginRva, typeFunction.Size()},
+            EnhancedTypeLikeCallPattern, 4);
+        result.Diagnostics.EnhancedTypeLikeCallPatternCount =
+            static_cast<std::uint32_t>(typeLikeCalls.size());
+        if (typeLikeCalls.size() == 1)
+        {
+            const auto* call = typeLikeCalls.front();
+            const auto slot = static_cast<std::uint32_t>(ByteAt(call + 8));
+            if (slot != 0 && slot % sizeof(void*) == 0)
+            {
+                result.Diagnostics.EnhancedTypeLikeSlotOffset = slot;
+                result.Diagnostics.EnhancedTypeLikeCallsiteRva =
+                    static_cast<std::uint32_t>(call + 6 - image.Base);
+            }
         }
 
         result.Diagnostics.EventTypeFunctionRva = typeFunction.BeginRva;
@@ -5380,6 +7741,43 @@ namespace
         result.Diagnostics.CEventStackOffset =
             static_cast<std::uint32_t>(stackOffset);
         result.Diagnostics.EventTypeVFuncOffset = typeOffset;
+        result.Diagnostics.EnhancedSecondarySlotOffset = typeOffset;
+        const auto* secondaryCall = typeAnchors.front() + 18;
+        if (typeLikeCalls.size() == 1 &&
+            result.Diagnostics.EnhancedTypeLikeSlotOffset != 0 &&
+            typeLikeCalls.front() < secondaryCall &&
+            Contains(image, typeAnchors.front() + 21, 5))
+        {
+            const auto* compare = typeAnchors.front() + 21;
+            result.Diagnostics.EnhancedTypeLikeSavedReturnBranch =
+                ByteAt(compare) == 0x41 && ByteAt(compare + 1) == 0x83 &&
+                ByteAt(compare + 2) == 0xFE && ByteAt(compare + 3) == 0x04 &&
+                ByteAt(compare + 4) == 0x75 ? 1u : 0u;
+        }
+        result.Diagnostics.ShvdnGetterSlotAgrees =
+            result.Diagnostics.ShvdnGetterVFuncOffset != 0 &&
+            result.Diagnostics.ShvdnGetterVFuncOffset == typeOffset ? 1u : 0u;
+        const auto vtableRva =
+            result.Diagnostics.ShvdnConstructorVtableRva;
+        if (vtableRva != 0 &&
+            static_cast<std::size_t>(vtableRva) + typeOffset <= image.Size &&
+            sizeof(std::uintptr_t) <= image.Size -
+                (static_cast<std::size_t>(vtableRva) + typeOffset))
+        {
+            std::uintptr_t target{};
+            SIZE_T bytesRead{};
+            const BOOL readable = ReadProcessMemory(GetCurrentProcess(),
+                image.Base + vtableRva + typeOffset, &target,
+                sizeof(target), &bytesRead);
+            const auto imageBase =
+                reinterpret_cast<std::uintptr_t>(image.Base);
+            if (readable != FALSE && bytesRead == sizeof(target) &&
+                target >= imageBase && target - imageBase < image.Size)
+            {
+                result.Diagnostics.ShvdnConstructorTypeTargetRva =
+                    static_cast<std::uint32_t>(target - imageBase);
+            }
+        }
 
         RecordEnhancedAnchorCallEvidence(image,
             countFunction.BeginRva, typeFunction.BeginRva,
@@ -5401,8 +7799,60 @@ namespace
 
 namespace CEventGenerator
 {
-    EventLocatorResult LocateEventHooks() noexcept
+    std::uint32_t RecheckFocusedLeafDependencies(EventLocatorDiagnostics& diagnostics) noexcept
     {
+        diagnostics.FocusedLeafLiveFailureMask = RecheckFocusedLeaves(GetImageView(), diagnostics);
+        return diagnostics.FocusedLeafLiveFailureMask;
+    }
+
+    bool FindLegacyDiagnosticEvidence() noexcept
+    try
+    {
+        const auto image = GetImageView();
+        if (!image.Base || !Configuration::LogEnabled()) return false;
+        bool found = false;
+        const auto inspect = [&](auto pattern, auto offsets, const char* role, std::size_t expected,
+            std::size_t entryBack)
+        {
+            const auto exact = FindAllExecutable(image, pattern, expected + 1);
+            if (exact.size() >= expected) return;
+            for (auto offset : offsets)
+            {
+                CheckScanAuthority();
+                auto relaxed = pattern;
+                relaxed[offset] = -1;
+                const auto candidates = FindAllExecutable(image, relaxed, expected + 1);
+                if (candidates.size() != expected) continue;
+                std::vector<std::uint32_t> entries;
+                bool valid = true;
+                for (const auto* match : candidates)
+                {
+                    const auto* entry = ResolveFiveMReceiverEntry(image, match, entryBack, pattern.size());
+                    if (!entry) { valid = false; break; }
+                    const auto rva = static_cast<std::uint32_t>(entry - image.Base);
+                    if (std::ranges::contains(entries, rva)) { valid = false; break; }
+                    entries.push_back(rva);
+                }
+                if (!valid) continue;
+                for (const auto rva : entries)
+                    Configuration::RecordHiddenEvidence(
+                        "LegacyDiagnosticCandidate;Role=%s;EntryRva=0x%X;RelaxedOperand=%zu;UniqueRuntimeBoundary=1;HookAdmission=no",
+                        role, rva, static_cast<std::size_t>(offset));
+                found = true;
+                return;
+            }
+        };
+        inspect(PedEventPattern, std::array<std::size_t, 2>{4, 5}, "Ped", 2, 0x36);
+        inspect(GlobalEventPattern, std::array<std::size_t, 2>{4, 5}, "Global", 1, 0x36);
+        inspect(DamageEventPattern, std::array<std::size_t, 2>{2, 5}, "Damage", 1, 0x1F);
+        return found;
+    }
+    catch (...) { return false; }
+
+    EventLocatorResult LocateEventHooks() noexcept
+    try
+    {
+        CheckScanAuthority();
         EventLocatorResult result{};
         const auto path = GetExecutablePath();
         result.Targets.Edition = DetectEdition(path);
@@ -5422,13 +7872,26 @@ namespace CEventGenerator
             return result;
         }
 
-        if (result.Targets.Edition == GameEdition::Enhanced)
-        {
-            return LocateEnhanced(image, result);
-        }
-        return LocateLegacy(image, result);
+        auto located = result.Targets.Edition == GameEdition::Enhanced
+            ? LocateEnhanced(image, result) : LocateLegacy(image, result);
+        if (located.State == Status::Ready && located.Targets.Edition == GameEdition::Legacy)
+            RecordSemanticEndpoints(image, located, {}, {});
+        CheckScanAuthority();
+        if (located.State == Status::Uninitialized || located.State == Status::Initializing)
+            located.State = Status::HookNotFound;
+        return located;
+    }
+    catch (const ScanCancelled&)
+    {
+        EventLocatorResult result{};
+        result.State = Status::Stopping;
+        return result;
+    }
+    catch (...)
+    {
+        EventLocatorResult result{};
+        result.Diagnostics.Failure = LocatorFailure::ImageUnavailable;
+        result.State = Status::HookInstallationFailed;
+        return result;
     }
 }
-
-
-

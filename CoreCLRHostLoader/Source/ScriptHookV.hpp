@@ -29,5 +29,3 @@ __declspec(dllimport) void nativePush64(
     std::uint64_t value);
 
 __declspec(dllimport) std::uint64_t* nativeCall();
-
-#pragma comment(lib, "ScriptHookV.lib")

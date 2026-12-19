@@ -9,6 +9,12 @@
 using namespace CEventGenerator;
 
 extern "C" __declspec(dllexport)
+std::uint32_t CEG_GetFocusedLocatorEvidence(std::uint32_t role, std::uint32_t field) noexcept
+{
+    return GetFocusedLocatorEvidence(role, field);
+}
+
+extern "C" __declspec(dllexport)
 std::uint32_t CEG_GetAbiVersion() noexcept
 {
     return BridgeAbiVersion;
@@ -1122,4 +1128,10 @@ std::uint32_t CEG_SetCatalogCaptureStreamMask(
     std::uint32_t streamMask) noexcept
 {
     return SetCatalogCaptureStreamMask(catalogEventId, streamMask) ? 1u : 0u;
+}
+
+extern "C" __declspec(dllexport)
+void* CEG_GetQueueSignalV1() noexcept
+{
+    return EventQueue::Instance().SignalHandle();
 }

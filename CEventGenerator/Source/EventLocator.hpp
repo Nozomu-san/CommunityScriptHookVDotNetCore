@@ -2,12 +2,446 @@
 
 #include "EventAbi.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <optional>
+#include <span>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 
 namespace CEventGenerator
 {
+    namespace MethodTrace
+    {
+        enum class Stop : std::uint32_t
+        {
+            Unreadable = 0, Body = 1, Cycle = 2, DepthLimit = 3,
+            UnresolvedTransfer = 4
+        };
+        enum class Transfer : std::uint32_t
+        {
+            None = 0, Rel8 = 1, Rel32 = 2, RipIndirect = 3, StackExchange = 4
+        };
+        struct Step final
+        {
+            std::uintptr_t Address{};
+            std::uintptr_t Next{};
+            Transfer Kind{};
+            std::array<std::uint8_t, 16> Bytes{};
+        };
+        struct Result final
+        {
+            Stop Reason{Stop::Unreadable};
+            std::uintptr_t Body{};
+            std::array<std::uint8_t, 16> Bytes{};
+            std::array<Step, 16> Steps{};
+            std::size_t Count{};
+        };
+        enum class ReturnWidth : std::uint8_t { Unknown, LowByte, Eax };
+        enum class ReturnTail : std::uint8_t { Unknown, Ret, StackJump };
+        struct ConstantReturn final
+        {
+            std::uint32_t Value{};
+            ReturnWidth Width{};
+            ReturnTail Tail{};
+        };
+
+        [[nodiscard]] constexpr ReturnTail ClassifyReturnTail(
+            std::span<const std::uint8_t> bytes) noexcept
+        {
+            if (!bytes.empty() && bytes.front() == 0xC3u)
+                return ReturnTail::Ret;
+            constexpr std::array<std::uint8_t, 9> tail{
+                0x48, 0x8D, 0x64, 0x24, 0x08, 0xFF, 0x64, 0x24, 0xF8};
+            if (bytes.size() >= tail.size() &&
+                std::ranges::equal(bytes.first(tail.size()), tail))
+                return ReturnTail::StackJump;
+            return ReturnTail::Unknown;
+        }
+
+        [[nodiscard]] constexpr std::optional<ConstantReturn> AnalyzeConstantReturn(
+            const Result& trace) noexcept
+        {
+            if (trace.Reason != Stop::Body) return std::nullopt;
+            const auto b = std::span(trace.Bytes);
+            ConstantReturn result{};
+            std::size_t length{};
+            if (b[0] == 0xB0u)
+            {
+                result.Value = b[1];
+                result.Width = ReturnWidth::LowByte;
+                length = 2;
+            }
+            else if (b[0] == 0xB8u)
+            {
+                result.Value = static_cast<std::uint32_t>(b[1]) |
+                    (static_cast<std::uint32_t>(b[2]) << 8) |
+                    (static_cast<std::uint32_t>(b[3]) << 16) |
+                    (static_cast<std::uint32_t>(b[4]) << 24);
+                result.Width = ReturnWidth::Eax;
+                length = 5;
+            }
+            else if ((b[0] == 0x31u || b[0] == 0x33u) && b[1] == 0xC0u)
+            {
+                result.Width = ReturnWidth::Eax;
+                length = 2;
+            }
+            else
+                return std::nullopt;
+            result.Tail = ClassifyReturnTail(b.subspan(length));
+            if (result.Tail == ReturnTail::Unknown) return std::nullopt;
+            return result;
+        }
+
+        [[nodiscard]] constexpr std::optional<std::uint32_t> TypeConstant(
+            const Result& trace) noexcept
+        {
+            const auto value = AnalyzeConstantReturn(trace);
+            if (!value || value->Width != ReturnWidth::Eax || trace.Bytes[0] != 0xB8u)
+                return std::nullopt;
+            return value->Value;
+        }
+
+        [[nodiscard]] constexpr std::uint32_t ArgumentsShape(const Result& trace) noexcept
+        {
+            if (trace.Reason != Stop::Body) return 3u;
+            const auto value = AnalyzeConstantReturn(trace);
+            if (!value || value->Value > 1u) return 0u;
+            return value->Value == 1u ? 1u : 2u;
+        }
+
+        [[nodiscard]] constexpr std::optional<std::uintptr_t> RelativeAddress(
+            std::uintptr_t address, std::size_t length,
+            std::int64_t displacement) noexcept
+        {
+            constexpr auto max = (std::numeric_limits<std::uintptr_t>::max)();
+            if (length > max - address) return std::nullopt;
+            const auto next = address + length;
+            const auto magnitude = displacement < 0
+                ? static_cast<std::uint64_t>(-(displacement + 1)) + 1
+                : static_cast<std::uint64_t>(displacement);
+            if (displacement < 0 ? magnitude > next : magnitude > max - next)
+                return std::nullopt;
+            const auto target = displacement < 0
+                ? next - static_cast<std::uintptr_t>(magnitude)
+                : next + static_cast<std::uintptr_t>(magnitude);
+            if (target == 0) return std::nullopt;
+            return target;
+        }
+
+        [[nodiscard]] constexpr bool AddRelative(std::uintptr_t address,
+            std::size_t length, std::int64_t displacement,
+            std::uintptr_t& result) noexcept
+        {
+            const auto target = RelativeAddress(address, length, displacement);
+            result = target.value_or(0);
+            return target.has_value();
+        }
+
+        template<class CodeReader>
+        [[nodiscard]] bool ResolveStackExchange(std::uintptr_t address,
+            std::span<const std::uint8_t, 16> bytes, CodeReader&& readCode,
+            Step& step) noexcept
+        {
+            const std::size_t pushPrefix = bytes[0] == 0x41u ? 1u : 0u;
+            const auto push = bytes[pushPrefix];
+            if (push < 0x50u || push > 0x57u) return false;
+            const auto reg = static_cast<unsigned>(push) - 0x50u +
+                static_cast<unsigned>(pushPrefix) * 8u;
+            if (reg == 4u) return false;
+            const std::size_t lea = pushPrefix + 1;
+            const auto rex = static_cast<std::uint8_t>(0x48u | ((reg >> 3u) << 2u));
+            const auto modrm = static_cast<std::uint8_t>(((reg & 7u) << 3u) | 5u);
+            if (bytes[lea] != rex || bytes[lea + 1] != 0x8Du ||
+                bytes[lea + 2] != modrm) return false;
+            const auto xchg = lea + 7;
+            if (bytes[xchg] != rex || bytes[xchg + 1] != 0x87u ||
+                bytes[xchg + 2] != static_cast<std::uint8_t>(((reg & 7u) << 3u) | 4u) ||
+                bytes[xchg + 3] != 0x24u) return false;
+            step.Kind = Transfer::StackExchange;
+            const auto tail = RelativeAddress(address, xchg + 4, 0);
+            std::uint8_t opcode{};
+            if (!tail || !readCode(*tail, &opcode, sizeof(opcode))) return true;
+            bool complete = opcode == 0xC3u;
+            if (!complete)
+            {
+                constexpr std::array<std::uint8_t, 9> expected{
+                    0x48, 0x8D, 0x64, 0x24, 0x08, 0xFF, 0x64, 0x24, 0xF8};
+                std::array<std::uint8_t, expected.size()> actual{};
+                complete = readCode(*tail, actual.data(), actual.size()) && actual == expected;
+            }
+            if (complete)
+            {
+                std::int32_t displacement{};
+                std::memcpy(&displacement, bytes.data() + lea + 3, sizeof(displacement));
+                step.Next = RelativeAddress(address, lea + 7, displacement).value_or(0);
+            }
+            return true;
+        }
+
+        template<class CodeReader, class PointerReader>
+        [[nodiscard]] Result Resolve(std::uintptr_t address,
+            CodeReader&& readCode, PointerReader&& readPointer) noexcept
+        {
+            Result result{};
+            while (result.Count < result.Steps.size())
+            {
+                if (std::ranges::any_of(std::span(result.Steps).first(result.Count),
+                        [address](const Step& step) { return step.Address == address; }))
+                {
+                    result.Reason = Stop::Cycle;
+                    return result;
+                }
+                auto& step = result.Steps[result.Count];
+                if (!readCode(address, step.Bytes.data(), step.Bytes.size()))
+                    return result;
+                step.Address = address;
+                ++result.Count;
+                const auto& b = step.Bytes;
+                std::int32_t disp{};
+                bool resolved = false;
+                if (b[0] == 0xEBu)
+                {
+                    step.Kind = Transfer::Rel8;
+                    resolved = AddRelative(address, 2,
+                        std::bit_cast<std::int8_t>(b[1]),
+                        step.Next);
+                }
+                else if (b[0] == 0xE9u)
+                {
+                    step.Kind = Transfer::Rel32;
+                    std::memcpy(&disp, b.data() + 1, sizeof(disp));
+                    resolved = AddRelative(address, 5, disp, step.Next);
+                }
+                else if (b[0] == 0xFFu && b[1] == 0x25u)
+                {
+                    step.Kind = Transfer::RipIndirect;
+                    std::memcpy(&disp, b.data() + 2, sizeof(disp));
+                    std::uintptr_t slot{};
+                    resolved = AddRelative(address, 6, disp, slot) &&
+                        readPointer(slot, step.Next) && step.Next != 0;
+                }
+                else if (ResolveStackExchange(address, b, readCode, step))
+                {
+                    resolved = step.Next != 0;
+                }
+                else
+                {
+                    const std::size_t op = (b[0] >= 0x40 && b[0] <= 0x4F) ? 1 : 0;
+                    if (b[op] == 0xEA || (b[op] == 0xFF &&
+                        ((b[op + 1] >> 3) & 7u) >= 4u &&
+                        ((b[op + 1] >> 3) & 7u) <= 5u))
+                    {
+                        result.Reason = Stop::UnresolvedTransfer;
+                        return result;
+                    }
+                    result.Reason = Stop::Body;
+                    result.Body = address;
+                    result.Bytes = b;
+                    return result;
+                }
+                if (!resolved)
+                {
+                    step.Next = 0;
+                    result.Reason = Stop::UnresolvedTransfer;
+                    return result;
+                }
+                address = step.Next;
+            }
+            result.Reason = Stop::DepthLimit;
+            return result;
+        }
+    }
+
+    struct PartialSignatureDiagnostic final
+    {
+        std::uint32_t Rva{};
+        std::uint32_t EntryRva{};
+        std::uint32_t FailureRva{};
+        std::uint32_t MatchedBytes{};
+        std::uint32_t TransferStop{};
+        std::uint32_t ByteCount{};
+        std::array<std::uint8_t, 32> Bytes{};
+    };
+
+    struct ConstructorEvidence final
+    {
+        std::uint32_t LeaRva{};
+        std::uint32_t StoreRva{};
+        std::uint32_t FunctionRva{};
+        std::uint32_t VtableRva{};
+        std::uint32_t TypeValue{};
+        std::array<std::uint32_t, 3> MethodRvas{};
+        std::array<std::uint32_t, 3> TerminalRvas{};
+        std::array<std::uint32_t, 3> Stops{};
+        std::uint32_t ArgumentsShape{};
+        std::uint32_t ObjectBaseRegister{};
+        std::uint32_t TypeReturnTail{};
+        std::uint32_t ArgumentsReturnTail{};
+    };
+
+    struct ConstructorFamilyEvidence final
+    {
+        std::uint32_t ReferenceGroup{};
+        std::uint32_t ReferenceTypeCount{};
+        std::uint32_t ArgumentsTerminalRva{};
+        std::uint32_t EntityTerminalRva{};
+        std::uint32_t CandidateVtables{};
+        std::uint32_t DistinctTypes{};
+        std::uint32_t MatchedTypes{};
+        std::uint32_t OtherReferenceTypes{};
+        std::array<std::uint32_t, 16> MatchedTypeIds{};
+    };
+
+    struct ConstructorCallerEvidence final
+    {
+        std::uint32_t ConstructorRva{};
+        std::uint32_t CallerRva{};
+        std::uint32_t CallsiteRva{};
+        std::uint32_t CallerEndRva{};
+        bool LinearBoundary{};
+        bool CfgBoundary{};
+        std::uint32_t CfgUnknownExits{};
+    };
+
+    struct SemanticEndpointEvidence final
+    {
+        std::uint32_t EntryRva{};
+        std::uint32_t Role{};
+        std::uint32_t Score{};
+        std::uint32_t Instructions{};
+        std::uint32_t UnknownExits{};
+        std::uint32_t CrossEdges{};
+        std::uint32_t Returns{};
+        std::uint32_t ComparisonCount{};
+        std::uint32_t ReceiverComparisons{};
+        std::uint32_t ComparisonField{};
+        std::array<std::uint32_t, 3> VirtualCounts{};
+        std::array<std::uint32_t, 3> OriginVirtualCounts{};
+        std::uint32_t ArgumentMask{};
+        std::uint32_t WideArgumentMask{};
+        std::uint32_t NarrowArgumentMask{};
+        std::uint32_t ScalarDereferenceMask{};
+        std::uint32_t HigherStackLoads{};
+        std::uint32_t DirectCalls{};
+        std::uint32_t ResolvedCalls{};
+        std::uint32_t ConstructorCalls{};
+        bool BudgetExceeded{};
+        std::array<std::uint32_t, 12> CallRvas{};
+        std::array<std::uint32_t, 12> CallCounts{};
+        std::uint32_t CallsOmitted{};
+    };
+
+    struct SemanticHelperEvidence final
+    {
+        std::uint32_t HelperA{};
+        std::uint32_t HelperB{};
+        std::uint32_t RoleMask{};
+        std::uint32_t CompleteRoleMask{};
+        std::uint32_t DistinctExampleEntries{};
+        std::array<std::uint32_t, 4> Counts{};
+        std::array<std::uint32_t, 4> Entries{};
+    };
+
+    enum class FocusedDependencyKind : std::uint32_t
+    {
+        Unknown, RuntimeFrame, ConditionalTail
+    };
+
+    enum class FocusedDependencyFailure : std::uint32_t
+    {
+        None, InvalidEntry, InvalidFrame, UnreadableCode, MissingMetadata,
+        MetadataConflict, TailShape, SlotRange, SlotUnreadable,
+        TargetNotExecutableImage, TargetUnreadable, SlotChanged,
+        CodeChanged, TargetChanged, TailCycle, PairConflict
+    };
+
+    namespace ConditionalTail
+    {
+        inline constexpr std::size_t CodeSize = 14u;
+        inline constexpr std::array<std::uint8_t, 9> Prefix{
+            0x48, 0x83, 0x39, 0x00, 0x74, 0x07, 0x48, 0xFF, 0x25};
+
+        [[nodiscard]] constexpr bool Matches(std::span<const std::uint8_t> bytes) noexcept
+        {
+            return bytes.size() >= CodeSize && bytes[CodeSize - 1] == 0xC3u &&
+                std::ranges::equal(bytes.first(Prefix.size()), Prefix);
+        }
+
+        [[nodiscard]] constexpr std::optional<std::uint32_t> SlotRva(
+            std::span<const std::uint8_t> bytes, std::uint32_t entry,
+            std::size_t imageSize) noexcept
+        {
+            if (!Matches(bytes) || entry == 0 || entry >= imageSize ||
+                CodeSize > imageSize - entry || entry > UINT32_MAX - CodeSize)
+                return std::nullopt;
+            std::uint32_t encoded{};
+            for (std::size_t i = 0; i < sizeof(encoded); ++i)
+                encoded |= static_cast<std::uint32_t>(bytes[Prefix.size() + i]) << (i * 8u);
+            const auto target = MethodTrace::RelativeAddress(entry, CodeSize - 1,
+                std::bit_cast<std::int32_t>(encoded));
+            if (!target || *target > UINT32_MAX || *target >= imageSize ||
+                sizeof(std::uintptr_t) > imageSize - *target ||
+                (*target < static_cast<std::uint64_t>(entry) + CodeSize &&
+                    static_cast<std::uint64_t>(entry) < static_cast<std::uint64_t>(*target) + sizeof(std::uintptr_t)))
+                return std::nullopt;
+            return static_cast<std::uint32_t>(*target);
+        }
+    }
+
+    struct FocusedDependencyEvidence final
+    {
+        FocusedDependencyKind Kind{};
+        FocusedDependencyFailure Failure{};
+        FocusedDependencyFailure RecheckFailure{};
+        std::uint32_t EntryRva{};
+        std::uint32_t EndRva{};
+        std::uint32_t SlotRva{};
+        std::uintptr_t Target{};
+        std::uintptr_t TargetAllocation{};
+        std::uint32_t TargetProtection{};
+        std::uint32_t TargetMemoryType{};
+        std::uint32_t TargetMemoryState{};
+        std::uint32_t TargetBytesRead{};
+        std::array<std::uint8_t, ConditionalTail::CodeSize> Code{};
+        std::array<std::uint8_t, 16> TargetPrefix{};
+    };
+
+    struct FocusedDamageEvidence final
+    {
+        SemanticEndpointEvidence Endpoint{};
+        std::uint32_t HelperACalls{};
+        std::uint32_t HelperBCalls{};
+        bool ProfileMatch{};
+    };
+
+    struct SplitSignatureDiagnostic final
+    {
+        std::uint32_t FirstFragmentHits{};
+        std::uint32_t CompleteMatches{};
+        std::uint32_t SplitMatches{};
+        std::uint32_t RuntimeFunctionMatches{};
+        std::uint32_t Truncated{};
+        std::array<std::uint32_t, 8> SampleRvas{};
+        std::array<std::uint32_t, 8> SampleEntryRvas{};
+        std::array<std::uint32_t, 8> SampleTransferCounts{};
+        std::uint32_t SampleCount{};
+        std::uint32_t PartialCount{};
+        std::array<PartialSignatureDiagnostic, 8> PartialSamples{};
+    };
+
+    struct ExecutableSectionDiagnostic final
+    {
+        std::uint32_t Rva{};
+        std::uint32_t Size{};
+        std::uint32_t Characteristics{};
+        std::array<char, 9> Name{};
+        std::uint64_t SampleHash{};
+    };
+
     inline constexpr std::size_t EnhancedDiagnosticCandidateCapacity = 16;
     inline constexpr std::size_t EnhancedReceiverAbiSampleCapacity = 20;
     inline constexpr std::size_t EnhancedProducerDiagnosticCapacity = 16;
@@ -519,6 +953,107 @@ namespace CEventGenerator
         std::uint32_t CEventCountOffset{};
         std::uint32_t CEventStackOffset{};
         std::uint32_t EventTypeVFuncOffset{};
+        std::uint32_t EnhancedPeTimeDateStamp{};
+        std::uint32_t EnhancedPeCheckSum{};
+        std::uint32_t EnhancedPeSizeOfImage{};
+        std::uint32_t EnhancedPeSectionCount{};
+        std::uint32_t EnhancedExecutableSectionCount{};
+        std::array<ExecutableSectionDiagnostic, 96> EnhancedExecutableSections{};
+        std::uint32_t EnhancedExecutablePageRangeCount{};
+        std::uint64_t EnhancedExecutablePageBytes{};
+        std::array<SplitSignatureDiagnostic, 4> EnhancedSplitSignatures{};
+        std::uint32_t EnhancedCodeScanRangeCount{};
+        std::uint64_t EnhancedCodeScanBytes{};
+        std::uint32_t ConstructorEvidenceProbeCount{};
+        bool ConstructorEvidenceTruncated{};
+        std::uint32_t ConstructorEvidenceCount{};
+        std::uint32_t ConstructorEvidenceShown{};
+        std::array<ConstructorEvidence, 96> ConstructorEvidenceSamples{};
+        std::uint32_t ConstructorUniqueVtables{};
+        std::uint32_t ConstructorFamilyGroupCount{};
+        std::uint32_t ConstructorFamilyShown{};
+        std::array<ConstructorFamilyEvidence, 18> ConstructorFamilies{};
+        std::uint32_t ConstructorCallerHits{};
+        std::uint32_t ConstructorCallerBoundaries{};
+        std::uint32_t ConstructorCallerCfgBoundaries{};
+        std::uint32_t ConstructorCallerOmitted{};
+        std::uint32_t ConstructorCallerReadFailures{};
+        std::uint32_t ConstructorCallerShown{};
+        bool ConstructorCallerTruncated{};
+        std::array<ConstructorCallerEvidence, 48> ConstructorCallers{};
+        bool FocusedAttempted{};
+        bool FocusedCoverageLimited{};
+        bool FocusedAdmitted{};
+        bool FocusedDiagnosticLimited{};
+        bool FocusedLiveRecheckAttempted{};
+        bool FocusedLiveRecheckPassed{};
+        std::uint32_t FocusedCoverageReasons{};
+        std::uint32_t FocusedUnreadableProfileFrames{};
+        std::uint32_t FocusedDamageRawMatches{};
+        std::uint32_t FocusedDamageEntry{};
+        std::uint32_t FocusedDamageRecord{};
+        std::uint32_t FocusedReferenceHelper{};
+        std::uint32_t FocusedDamageDirectMask{};
+        std::uint32_t FocusedDamageForwardMask{};
+        std::uint32_t FocusedDamageEvidenceMask{};
+        std::uint32_t FocusedMissingDependencies{};
+        std::array<std::uint32_t, 6> FocusedDamageCallTargets{};
+        std::array<FocusedDependencyEvidence, 6> FocusedDependencies{};
+        std::uint32_t FocusedLeafLiveFailureMask{};
+        std::array<std::array<std::uint8_t, 16>, 4> FocusedTargetPrefixes{};
+        std::uint32_t FocusedBlockers{};
+        std::array<std::uint32_t, 3> FocusedReceiverMatches{};
+        std::array<std::uint32_t, 3> FocusedReceivers{};
+        std::array<std::uint32_t, 2> FocusedHelpers{};
+        std::array<std::uint32_t, 6> FocusedCallers{};
+        std::uint32_t FocusedFamilyMask{};
+        std::uint32_t FocusedReverseFrames{};
+        std::uint32_t FocusedReverseSingle{};
+        std::uint32_t FocusedReverseBoth{};
+        std::uint32_t FocusedReverseAnalyzed{};
+        std::uint32_t FocusedDamageProfiles{};
+        std::uint32_t FocusedDamageShown{};
+        std::array<FocusedDamageEvidence, 24> FocusedDamage{};
+        std::uint64_t SemanticSnapshotBytes{};
+        std::uint32_t SemanticSnapshotFailures{};
+        std::uint32_t SemanticRuntimeEntries{};
+        std::uint32_t SemanticInvalidEntries{};
+        std::uint32_t SemanticOversizeEntries{};
+        std::array<std::uint32_t, 4> SemanticSeeds{};
+        std::array<std::uint32_t, 4> SemanticAnalyzed{};
+        std::array<std::uint32_t, 4> SemanticCandidates{};
+        std::uint32_t SemanticInstructionCount{};
+        bool SemanticBudgetExceeded{};
+        bool SemanticRuntimeTableValid{};
+        bool SemanticAuditFailed{};
+        bool SemanticAuditAttempted{};
+        std::uint32_t SemanticFullHelperPairs{};
+        std::uint32_t SemanticShown{};
+        std::array<SemanticEndpointEvidence, 32> SemanticEndpoints{};
+        std::uint32_t SemanticHelperPairs{};
+        std::uint32_t SemanticHelperShown{};
+        std::array<SemanticHelperEvidence, 12> SemanticHelpers{};
+        std::uint32_t EnhancedTextSectionRva{};
+        std::uint32_t EnhancedTextSectionSize{};
+        std::uint32_t EnhancedRdataSectionRva{};
+        std::uint32_t EnhancedRdataSectionSize{};
+        std::uint64_t EnhancedTextSampleHash{};
+        std::uint64_t EnhancedRdataSampleHash{};
+        std::uint32_t ShvdnConstructorPatternCount{};
+        std::uint32_t ShvdnConstructorVtableRva{};
+        std::uint32_t ShvdnGetterPatternCount{};
+        std::uint32_t ShvdnGetterVFuncOffset{};
+        std::uint32_t ShvdnGetterSlotAgrees{};
+        std::uint32_t ShvdnConstructorTypeTargetRva{};
+        std::uint32_t EnhancedTypeLikeCallPatternCount{};
+        std::uint32_t EnhancedTypeLikeCallsiteRva{};
+        std::uint32_t EnhancedTypeLikeSlotOffset{};
+        std::uint32_t EnhancedSecondarySlotOffset{};
+        std::uint32_t EnhancedTypeLikeSavedReturnBranch{};
+        std::uint32_t EnhancedRttiReadOnlySectionFound{};
+        std::uint32_t EnhancedRttiClassNameMatches{};
+        std::uint32_t EnhancedRttiStructNameMatches{};
+        std::array<std::uint32_t, 8> EnhancedRttiNameSampleRvas{};
         std::uint32_t CEventStackFunctionMatchCount{};
         std::uint32_t CEventStackAnchorRva{};
         std::uint32_t CEventCountFunctionRva{};
@@ -618,13 +1153,13 @@ namespace CEventGenerator
 
     struct EventLocatorResult final
     {
+        bool UsedFallback{};
         Status State{Status::HookNotFound};
         EventHookTargets Targets{};
         EventLocatorDiagnostics Diagnostics{};
     };
 
     [[nodiscard]] EventLocatorResult LocateEventHooks() noexcept;
+    [[nodiscard]] bool FindLegacyDiagnosticEvidence() noexcept;
+    [[nodiscard]] std::uint32_t RecheckFocusedLeafDependencies(EventLocatorDiagnostics& diagnostics) noexcept;
 }
-
-
-

@@ -1,6 +1,7 @@
 #pragma warning disable SYSLIB1054
-
 using System.Runtime.InteropServices;
+using System.Diagnostics;
+using System.Globalization;
 
 namespace LocalNativeMemories.Source;
 
@@ -283,7 +284,7 @@ internal static class MemoryAccess
     internal static bool TryCaptureExecutableSegments(
         nint moduleBase,
         int moduleSize,
-        out MemorySegment[] segments)
+        out MemorySegment[] segments, CancellationToken token = default)
     {
         segments = [];
 
@@ -304,6 +305,7 @@ internal static class MemoryAccess
 
             while (cursor < end)
             {
+                token.ThrowIfCancellationRequested();
                 nint current = unchecked((nint)(nuint)cursor);
 
                 if (!TryQuery(
@@ -366,6 +368,50 @@ internal static class MemoryAccess
         {
             return false;
         }
+    }
+
+    internal static (long Bytes, bool Complete) ScanModuleData(
+        nint moduleBase, int moduleSize, long maxBytes,Func<MemorySegment, bool> inspect,
+        CancellationToken token)
+    {
+        if (!OperatingSystem.IsWindows() || moduleBase <= 0 || moduleSize <= 0 || maxBytes <= 0)
+            return (0, false);
+        const int ChunkSize = 64 * 1024;
+        const int Overlap = 64;
+        long read = 0, attempted = 0;
+        long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + 4L * System.Diagnostics.Stopwatch.Frequency;
+        bool complete = true;
+        long cursor = moduleBase.ToInt64();
+        long end = checked(cursor + moduleSize);
+        while (cursor < end)
+        {
+            token.ThrowIfCancellationRequested();
+            if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadline) return (read, false);
+            if (!TryQuery((nint)cursor, out MemoryBasicInformation info)) return (read, false);
+            long regionEnd = Math.Min(end, checked(info.BaseAddress.ToInt64() + (long)info.RegionSize));
+            if (regionEnd <= cursor) return (read, false);
+            if (info.AllocationBase == moduleBase && IsCommitted(info) &&
+                HasReadAccess(info.Protect) && !HasExecuteAccess(info.Protect))
+            {
+                for (long pos = cursor; pos < regionEnd;)
+                {
+                    token.ThrowIfCancellationRequested();
+                    int count = (int)Math.Min(ChunkSize + Overlap, regionEnd - pos);
+                    if (attempted + count > maxBytes || System.Diagnostics.Stopwatch.GetTimestamp() >= deadline)
+                        return (read, false);
+                    attempted += count;
+                    if (TryReadBuffer((nint)pos, count, out byte[] bytes))
+                    {
+                        read += count;
+                        if (!inspect(new((nint)pos, bytes))) return (read, false);
+                    }
+                    else complete = false;
+                    pos += Math.Min(ChunkSize, regionEnd - pos);
+                }
+            }
+            cursor = regionEnd;
+        }
+        return (read, complete);
     }
 
     internal static bool TryReadBuffer(
@@ -584,10 +630,25 @@ internal sealed class LocalMemoryService : ILocalMemory
             return LocalDataResult<nint>.Failed(LocalDataStatus.InvalidRequest);
         }
 
-        nint match = ModulePattern.Find(expression);
+        nint match = ModulePattern.FindUnique(expression, out int matches);
         return match != 0
             ? LocalDataResult<nint>.Succeeded(match)
-            : LocalDataResult<nint>.Failed(LocalDataStatus.DataUnavailable);
+            : LocalDataResult<nint>.Failed(matches > 1
+                ? LocalDataStatus.VerificationFailed : LocalDataStatus.DataUnavailable);
+    }
+
+    public LocalDataResult<nint[]> FindPatterns(string expression, int maximumMatches) =>
+        FindPatterns(expression, maximumMatches, CancellationToken.None);
+
+    internal static LocalDataResult<nint[]> FindPatterns(string expression, int maximumMatches, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(expression) || maximumMatches is < 1 or > 1024)
+            return LocalDataResult<nint[]>.Failed(LocalDataStatus.InvalidRequest);
+        nint[] matches = ModulePattern.FindBounded(expression, maximumMatches, out bool complete, token);
+        if (!complete) return LocalDataResult<nint[]>.Failed(LocalDataStatus.VerificationFailed);
+        return matches.Length == 0
+            ? LocalDataResult<nint[]>.Failed(LocalDataStatus.DataUnavailable)
+            : LocalDataResult<nint[]>.Succeeded(matches);
     }
 
     public LocalDataResult<nint> ResolveRipRelative(
@@ -598,7 +659,7 @@ internal sealed class LocalMemoryService : ILocalMemory
         if (instruction <= 0 ||
             displacementOffset < 0 ||
             instructionLength <= 0 ||
-            displacementOffset >= instructionLength)
+            displacementOffset > instructionLength - sizeof(int))
         {
             return LocalDataResult<nint>.Failed(LocalDataStatus.InvalidRequest);
         }
@@ -665,6 +726,76 @@ internal sealed class LocalMemoryService : ILocalMemory
         }
     }
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleW", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern nint GetLoadedModule(string name);
+
+    private LocalDataResult<nint> ResolveScriptGlobal(int index)
+    {
+        if (index is <= 0 or >= 0x1000000)
+        {
+            return LocalDataResult<nint>.Failed(LocalDataStatus.InvalidRequest);
+        }
+
+        nint module = GetLoadedModule("ScriptHookV.dll");
+        if (module == 0)
+        {
+            return LocalDataResult<nint>.Failed(LocalDataStatus.DataUnavailable);
+        }
+
+        if (!NativeLibrary.TryGetExport(module, "?getGlobalPtr@@YAPEA_KH@Z", out nint function) &&
+            !NativeLibrary.TryGetExport(module, "getGlobalPtr", out function))
+        {
+            return LocalDataResult<nint>.Failed(LocalDataStatus.DataUnavailable);
+        }
+
+        return InvokeInt32ToPointer(function, index);
+    }
+
+    public LocalDataResult<int> ReadScriptGlobalInt32(int index)
+    {
+        var address = ResolveScriptGlobal(index);
+        return address.IsSuccess
+            ? ReadInt32(address.Value)
+            : LocalDataResult<int>.Failed(address.Status);
+    }
+
+    public LocalDataStatus TryReplaceScriptGlobalInt32(int index, int expected, int replacement)
+    {
+        var address = ResolveScriptGlobal(index);
+        if (!address.IsSuccess)
+        {
+            return address.Status;
+        }
+
+        if (address.Value % sizeof(int) != 0 || !IsWritableRange(address.Value, sizeof(int)))
+        {
+            return LocalDataStatus.AccessRejected;
+        }
+
+        var current = ReadInt32(address.Value);
+        if (!current.IsSuccess || current.Value != expected)
+        {
+            return LocalDataStatus.VerificationFailed;
+        }
+
+        if (expected == replacement)
+        {
+            return LocalDataStatus.Success;
+        }
+
+        var result = WriteUInt32(address.Value, unchecked((uint)replacement));
+        if (result != LocalDataStatus.Success)
+        {
+            return result;
+        }
+
+        var observed = ReadInt32(address.Value);
+        return observed.IsSuccess && observed.Value == replacement
+            ? LocalDataStatus.Success
+            : LocalDataStatus.VerificationFailed;
+    }
+
     public LocalDataResult<byte> ReadByte(nint address) =>
         MemoryAccess.TryReadByte(address, out byte value)
             ? LocalDataResult<byte>.Succeeded(value)
@@ -728,3 +859,172 @@ internal sealed class LocalMemoryService : ILocalMemory
 }
 
 #pragma warning restore SYSLIB1054
+
+internal static class ModulePattern
+{
+    private static readonly Lock Gate = new();
+
+    private static ModuleImage? s_image;
+    private static bool s_captureAttempted;
+    private static readonly AsyncLocal<DiagnosticCapture?> Diagnostic = new();
+
+    internal static IDisposable BeginDiagnosticCapture(CancellationToken token)
+    {
+        var previous = Diagnostic.Value;
+        var capture = new DiagnosticCapture(CaptureImage(token), previous);
+        Diagnostic.Value = capture;
+        return capture;
+    }
+
+    private sealed class DiagnosticCapture(ModuleImage? image, DiagnosticCapture? previous) : IDisposable
+    {
+        internal ModuleImage? Image { get; } = image;
+        public void Dispose() => Diagnostic.Value = previous;
+    }
+
+    internal static nint FindUnique(string expression, out int matches)
+    {
+        nint[] candidates = FindBounded(expression, 1, out bool complete);
+        matches = complete || candidates.Length == 0 ? candidates.Length : 2;
+        return complete && candidates.Length == 1 ? candidates[0] : 0;
+    }
+
+    internal static nint[] FindBounded(string expression, int limit, out bool complete, CancellationToken token = default)
+    {
+        complete = false;
+        if (limit <= 0 || string.IsNullOrWhiteSpace(expression)) return [];
+        Pattern pattern;
+        try { pattern = Pattern.Parse(expression); }
+        catch (Exception exception) when (exception is FormatException or OverflowException) { return []; }
+        ModuleImage? image = GetImage();
+        if (image is null) return [];
+        return FindBounded(image.Segments, pattern.Bytes, limit, out complete, token);
+    }
+
+    internal static nint[] FindBounded(MemoryAccess.MemorySegment[] segments, byte?[] pattern,
+        int limit, out bool complete, CancellationToken token = default)
+    {
+        complete = false;
+        if (limit < 1 || pattern.Length == 0) return [];
+        int anchorIndex = Array.FindIndex(pattern, static value => value.HasValue);
+        if (anchorIndex < 0 || pattern[anchorIndex] is not byte anchor) return [];
+        List<nint> found = [with(limit)];
+        foreach (MemoryAccess.MemorySegment segment in segments)
+        {
+            token.ThrowIfCancellationRequested();
+            ReadOnlySpan<byte> bytes = segment.Bytes;
+            int last = bytes.Length - pattern.Length;
+            int offset = 0;
+            int iterations = 0;
+            while (offset <= last)
+            {
+                if ((iterations++ & 4095) == 0) token.ThrowIfCancellationRequested();
+                int next = bytes.Slice(offset + anchorIndex, last - offset + 1).IndexOf(anchor);
+                if (next < 0) break;
+                offset += next;
+                bool match = true;
+                for (int i = 0; i < pattern.Length; i++)
+                    if (pattern[i] is byte expected && bytes[offset + i] != expected)
+                    { match = false; break; }
+                if (match && MemoryAccess.TryAdd(segment.BaseAddress, offset, out nint address))
+                {
+                    if (found.Count == limit) return [.. found];
+                    found.Add(address);
+                }
+                offset++;
+            }
+        }
+        complete = true;
+        return [.. found];
+    }
+
+    internal static bool Contains(
+        nint address,
+        int size = 1)
+    {
+        ModuleImage? image = GetImage();
+        if (image is null || address <= 0 || size <= 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            ulong start = unchecked((ulong)(nuint)image.BaseAddress);
+            ulong end = checked(start + (uint)image.Size);
+            ulong value = unchecked((ulong)(nuint)address);
+            ulong valueEnd = checked(value + (uint)size);
+
+            return value >= start && valueEnd <= end;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+    }
+
+    private static ModuleImage? GetImage()
+    {
+        if (Diagnostic.Value is { } capture) return capture.Image;
+        lock (Gate)
+        {
+            if (s_captureAttempted) return s_image;
+            s_captureAttempted = true;
+            return s_image = CaptureImage(CancellationToken.None);
+        }
+    }
+
+    private static ModuleImage? CaptureImage(CancellationToken token)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            using Process process = Process.GetCurrentProcess();
+            ProcessModule? module = process.MainModule;
+            if (module is null || module.BaseAddress == 0 || module.ModuleMemorySize <= 0 ||
+                !MemoryAccess.TryCaptureExecutableSegments(module.BaseAddress, module.ModuleMemorySize,
+                    out MemoryAccess.MemorySegment[] segments, token)) return null;
+            return new(module.BaseAddress, module.ModuleMemorySize, segments);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception) { return null; }
+    }
+
+    private sealed record ModuleImage(
+        nint BaseAddress,
+        int Size,
+        MemoryAccess.MemorySegment[] Segments);
+
+    private readonly record struct Pattern(byte?[] Bytes)
+    {
+        internal static Pattern Parse(string expression)
+        {
+            string[] parts = expression.Split(
+                ' ',
+                StringSplitOptions.RemoveEmptyEntries |
+                StringSplitOptions.TrimEntries);
+
+            if (parts.Length == 0)
+            {
+                throw new FormatException("The pattern is empty.");
+            }
+
+            byte?[] bytes = new byte?[parts.Length];
+
+            for (int index = 0; index < parts.Length; ++index)
+            {
+                string part = parts[index];
+
+                bytes[index] = part is "?" or "??"
+                    ? null
+                    : byte.Parse(
+                        part,
+                        NumberStyles.AllowHexSpecifier,
+                        CultureInfo.InvariantCulture);
+            }
+
+            return new(bytes);
+        }
+    }
+}

@@ -2,10 +2,10 @@
 #include "EventHook.hpp"
 #include "EventLocator.hpp"
 #include "EventQueue.hpp"
-#include "MinHook/src/hde/hde64.h"
 
 #include <Windows.h>
 #include <MinHook.h>
+#include <winver.h>
 
 #pragma comment(lib, "User32.lib")
 
@@ -18,8 +18,14 @@
 #include <cstring>
 #include <cmath>
 #include <iterator>
+#include <limits>
 #include <cstdio>
 #include <cwchar>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -65,276 +71,316 @@ namespace
     constexpr std::uint32_t CatalogEventCacheMiss = 0xFFFFFFFFu;
     constexpr std::size_t CatalogVtableCacheCapacity = 256;
 
-    constexpr std::array CatalogEventNames
+    using namespace std::string_view_literals;
+
+    constexpr auto CatalogEventNames = std::to_array<std::string_view>({
+        "CEventAcquaintancePed"sv,
+        "CEventAcquaintancePedDead"sv,
+        "CEventAcquaintancePedDislike"sv,
+        "CEventAcquaintancePedHate"sv,
+        "CEventAcquaintancePedLike"sv,
+        "CEventAcquaintancePedWanted"sv,
+        "CEventAgitated"sv,
+        "CEventAgitatedAction"sv,
+        "CEventCallForCover"sv,
+        "CEventCarUndriveable"sv,
+        "CEventClimbLadderOnRoute"sv,
+        "CEventClimbNavMeshOnRoute"sv,
+        "CEventCombatTaunt"sv,
+        "CEventCommunicateEvent"sv,
+        "CEventCopCarBeingStolen"sv,
+        "CEventCrimeCryForHelp"sv,
+        "CEventCrimeReported"sv,
+        "CEventDamage"sv,
+        "CEventDataDecisionMaker"sv,
+        "CEventDataFileMounter"sv,
+        "CEventDataResponseAggressiveRubberneck"sv,
+        "CEventDataResponseDeferToScenarioPointFlags"sv,
+        "CEventDataResponseFriendlyAimedAt"sv,
+        "CEventDataResponseFriendlyNearMiss"sv,
+        "CEventDataResponsePlayerDeath"sv,
+        "CEventDataResponsePoliceTaskWanted"sv,
+        "CEventDataResponseSwatTaskWanted"sv,
+        "CEventDataResponseTask"sv,
+        "CEventDataResponseTaskAgitated"sv,
+        "CEventDataResponseTaskCombat"sv,
+        "CEventDataResponseTaskCower"sv,
+        "CEventDataResponseTaskCrouch"sv,
+        "CEventDataResponseTaskDuckAndCover"sv,
+        "CEventDataResponseTaskEscapeBlast"sv,
+        "CEventDataResponseTaskEvasiveStep"sv,
+        "CEventDataResponseTaskExhaustedFlee"sv,
+        "CEventDataResponseTaskExplosion"sv,
+        "CEventDataResponseTaskFlee"sv,
+        "CEventDataResponseTaskFlyAway"sv,
+        "CEventDataResponseTaskGrowlAndFlee"sv,
+        "CEventDataResponseTaskGunAimedAt"sv,
+        "CEventDataResponseTaskHandsUp"sv,
+        "CEventDataResponseTaskHeadTrack"sv,
+        "CEventDataResponseTaskLeaveCarAndFlee"sv,
+        "CEventDataResponseTaskScenarioFlee"sv,
+        "CEventDataResponseTaskSharkAttack"sv,
+        "CEventDataResponseTaskShockingEventBackAway"sv,
+        "CEventDataResponseTaskShockingEventGoto"sv,
+        "CEventDataResponseTaskShockingEventHurryAway"sv,
+        "CEventDataResponseTaskShockingEventReact"sv,
+        "CEventDataResponseTaskShockingEventReactToAircraft"sv,
+        "CEventDataResponseTaskShockingEventStopAndStare"sv,
+        "CEventDataResponseTaskShockingEventThreatResponse"sv,
+        "CEventDataResponseTaskShockingEventWatch"sv,
+        "CEventDataResponseTaskShockingNiceCar"sv,
+        "CEventDataResponseTaskShockingPoliceInvestigate"sv,
+        "CEventDataResponseTaskThreat"sv,
+        "CEventDataResponseTaskTurnToFace"sv,
+        "CEventDataResponseTaskWalkAway"sv,
+        "CEventDataResponseTaskWalkRoundEntity"sv,
+        "CEventDataResponseTaskWalkRoundFire"sv,
+        "CEventDeadPedFound"sv,
+        "CEventDeath"sv,
+        "CEventDecisionMakerResponse"sv,
+        "CEventDisturbance"sv,
+        "CEventDraggedOutCar"sv,
+        "CEventEditableResponse"sv,
+        "CEventEncroachingPed"sv,
+        "CEventEntityDamaged"sv,
+        "CEventEntityDestroyed"sv,
+        "CEventExplosion"sv,
+        "CEventExplosionHeard"sv,
+        "CEventFireNearby"sv,
+        "CEventFootStepHeard"sv,
+        "CEventFriendlyAimedAt"sv,
+        "CEventFriendlyFireNearMiss"sv,
+        "CEventGetOutOfWater"sv,
+        "CEventGivePedTask"sv,
+        "CEventGroupScriptAI"sv,
+        "CEventGroupScriptNetwork"sv,
+        "CEventGunAimedAt"sv,
+        "CEventGunShot"sv,
+        "CEventGunShotBulletImpact"sv,
+        "CEventGunShotWhizzedBy"sv,
+        "CEventHelpAmbientFriend"sv,
+        "CEventHurtTransition"sv,
+        "CEventInAir"sv,
+        "CEventInfo"sv,
+        "CEventInfoBase"sv,
+        "CEventInjuredCryForHelp"sv,
+        "CEventLeaderEnteredCarAsDriver"sv,
+        "CEventLeaderExitedCarAsDriver"sv,
+        "CEventLeaderHolsteredWeapon"sv,
+        "CEventLeaderLeftCover"sv,
+        "CEventLeaderUnholsteredWeapon"sv,
+        "CEventMeleeAction"sv,
+        "CEventMustLeaveBoat"sv,
+        "CEventNetworkAdminInvited"sv,
+        "CEventNetworkAttemptHostMigration"sv,
+        "CEventNetworkBail"sv,
+        "CEventNetworkCashTransactionLog"sv,
+        "CEventNetworkCheatTriggered"sv,
+        "CEventNetworkClanInviteReceived"sv,
+        "CEventNetworkClanJoined"sv,
+        "CEventNetworkClanKicked"sv,
+        "CEventNetworkClanLeft"sv,
+        "CEventNetworkClanRankChanged"sv,
+        "CEventNetworkCloudEvent"sv,
+        "CEventNetworkCloudFileResponse"sv,
+        "CEventNetworkEmailReceivedEvent"sv,
+        "CEventNetworkEndMatch"sv,
+        "CEventNetworkEndSession"sv,
+        "CEventNetworkEntityDamage"sv,
+        "CEventNetworkFindSession"sv,
+        "CEventNetworkFollowInviteReceived"sv,
+        "CEventNetworkHostMigration"sv,
+        "CEventNetworkHostSession"sv,
+        "CEventNetworkIncrementStat"sv,
+        "CEventNetworkInviteAccepted"sv,
+        "CEventNetworkInviteConfirmed"sv,
+        "CEventNetworkInviteRejected"sv,
+        "CEventNetworkJoinSession"sv,
+        "CEventNetworkJoinSessionResponse"sv,
+        "CEventNetworkOnlinePermissionsUpdated"sv,
+        "CEventNetworkPedLeftBehind"sv,
+        "CEventNetworkPickupRespawned"sv,
+        "CEventNetworkPlayerArrest"sv,
+        "CEventNetworkPlayerCollectedAmbientPickup"sv,
+        "CEventNetworkPlayerCollectedPickup"sv,
+        "CEventNetworkPlayerCollectedPortablePickup"sv,
+        "CEventNetworkPlayerDroppedPortablePickup"sv,
+        "CEventNetworkPlayerEnteredVehicle"sv,
+        "CEventNetworkPlayerJoinScript"sv,
+        "CEventNetworkPlayerLeftScript"sv,
+        "CEventNetworkPlayerScript"sv,
+        "CEventNetworkPlayerSession"sv,
+        "CEventNetworkPlayerSpawn"sv,
+        "CEventNetworkPresenceInvite"sv,
+        "CEventNetworkPresenceInviteRemoved"sv,
+        "CEventNetworkPresenceInviteReply"sv,
+        "CEventNetworkPresenceTriggerEvent"sv,
+        "CEventNetworkPresence_StatUpdate"sv,
+        "CEventNetworkPrimaryClanChanged"sv,
+        "CEventNetworkRequestDelay"sv,
+        "CEventNetworkRosChanged"sv,
+        "CEventNetworkScAdminPlayerUpdated"sv,
+        "CEventNetworkScAdminReceivedCash"sv,
+        "CEventNetworkScriptEvent"sv,
+        "CEventNetworkSessionEvent"sv,
+        "CEventNetworkShopTransaction"sv,
+        "CEventNetworkSignInStateChanged"sv,
+        "CEventNetworkSocialClubAccountLinked"sv,
+        "CEventNetworkSpectateLocal"sv,
+        "CEventNetworkStartMatch"sv,
+        "CEventNetworkStartSession"sv,
+        "CEventNetworkStorePlayerLeft"sv,
+        "CEventNetworkSummon"sv,
+        "CEventNetworkSystemServiceEvent"sv,
+        "CEventNetworkTextMessageReceived"sv,
+        "CEventNetworkTimedExplosion"sv,
+        "CEventNetworkTransitionEvent"sv,
+        "CEventNetworkTransitionGamerInstruction"sv,
+        "CEventNetworkTransitionMemberJoined"sv,
+        "CEventNetworkTransitionMemberLeft"sv,
+        "CEventNetworkTransitionParameterChanged"sv,
+        "CEventNetworkTransitionStarted"sv,
+        "CEventNetworkTransitionStringChanged"sv,
+        "CEventNetworkVehicleUndrivable"sv,
+        "CEventNetworkVoiceConnectionRequested"sv,
+        "CEventNetworkVoiceConnectionResponse"sv,
+        "CEventNetworkVoiceConnectionTerminated"sv,
+        "CEventNetworkVoiceSessionEnded"sv,
+        "CEventNetworkVoiceSessionStarted"sv,
+        "CEventNetworkWithData"sv,
+        "CEventNetwork_InboxMsgReceived"sv,
+        "CEventNewTask"sv,
+        "CEventObjectCollision"sv,
+        "CEventOnFire"sv,
+        "CEventOpenDoor"sv,
+        "CEventPedCollisionWithPed"sv,
+        "CEventPedCollisionWithPlayer"sv,
+        "CEventPedEnteredMyVehicle"sv,
+        "CEventPedJackingMyVehicle"sv,
+        "CEventPedOnCarRoof"sv,
+        "CEventPedSeenDeadPed"sv,
+        "CEventPlayerCollisionWithPed"sv,
+        "CEventPlayerDeath"sv,
+        "CEventPlayerUnableToEnterVehicle"sv,
+        "CEventPotentialBeWalkedInto"sv,
+        "CEventPotentialBlast"sv,
+        "CEventPotentialGetRunOver"sv,
+        "CEventPotentialWalkIntoVehicle"sv,
+        "CEventProvidingCover"sv,
+        "CEventRanOverPed"sv,
+        "CEventReactionEnemyPed"sv,
+        "CEventReactionInvestigateDeadPed"sv,
+        "CEventReactionInvestigateThreat"sv,
+        "CEventRequestHelp"sv,
+        "CEventRequestHelpWithConfrontation"sv,
+        "CEventRespondedToThreat"sv,
+        "CEventScanner"sv,
+        "CEventScenarioForceAction"sv,
+        "CEventScriptCommand"sv,
+        "CEventScriptWithData"sv,
+        "CEventShocking"sv,
+        "CEventShockingBicycleCrash"sv,
+        "CEventShockingBicycleOnPavement"sv,
+        "CEventShockingCarAlarm"sv,
+        "CEventShockingCarChase"sv,
+        "CEventShockingCarCrash"sv,
+        "CEventShockingCarOnCar"sv,
+        "CEventShockingCarPileUp"sv,
+        "CEventShockingDangerousAnimal"sv,
+        "CEventShockingDeadBody"sv,
+        "CEventShockingDrivingOnPavement"sv,
+        "CEventShockingEngineRevved"sv,
+        "CEventShockingExplosion"sv,
+        "CEventShockingFire"sv,
+        "CEventShockingGunFight"sv,
+        "CEventShockingGunshotFired"sv,
+        "CEventShockingHelicopterOverhead"sv,
+        "CEventShockingHornSounded"sv,
+        "CEventShockingInDangerousVehicle"sv,
+        "CEventShockingInjuredPed"sv,
+        "CEventShockingMadDriver"sv,
+        "CEventShockingMadDriverBicycle"sv,
+        "CEventShockingMadDriverExtreme"sv,
+        "CEventShockingMugging"sv,
+        "CEventShockingNonViolentWeaponAimedAt"sv,
+        "CEventShockingParachuterOverhead"sv,
+        "CEventShockingPedKnockedIntoByPlayer"sv,
+        "CEventShockingPedRunOver"sv,
+        "CEventShockingPedShot"sv,
+        "CEventShockingPlaneFlyby"sv,
+        "CEventShockingPotentialBlast"sv,
+        "CEventShockingPropertyDamage"sv,
+        "CEventShockingRunningPed"sv,
+        "CEventShockingRunningStampede"sv,
+        "CEventShockingSeenCarStolen"sv,
+        "CEventShockingSeenConfrontation"sv,
+        "CEventShockingSeenGangFight"sv,
+        "CEventShockingSeenInsult"sv,
+        "CEventShockingSeenMeleeAction"sv,
+        "CEventShockingSeenNiceCar"sv,
+        "CEventShockingSeenPedKilled"sv,
+        "CEventShockingSiren"sv,
+        "CEventShockingStudioBomb"sv,
+        "CEventShockingVehicleTowed"sv,
+        "CEventShockingVisibleWeapon"sv,
+        "CEventShockingWeaponThreat"sv,
+        "CEventShockingWeirdPed"sv,
+        "CEventShockingWeirdPedApproaching"sv,
+        "CEventShoutBlockingLos"sv,
+        "CEventShoutTargetPosition"sv,
+        "CEventShovePed"sv,
+        "CEventSoundBase"sv,
+        "CEventStatChangedValue"sv,
+        "CEventStaticCountReachedMax"sv,
+        "CEventStuckInAir"sv,
+        "CEventSuspiciousActivity"sv,
+        "CEventSwitch2NM"sv,
+        "CEventUnidentifiedPed"sv,
+        "CEventVehicleCollision"sv,
+        "CEventVehicleDamage"sv,
+        "CEventVehicleDamageWeapon"sv,
+        "CEventVehicleOnFire"sv,
+        "CEventWrithe"sv,
+        "CEventErrorArrayOverflow"sv,
+        "CEventErrorInstructionLimit"sv,
+        "CEventErrorUnknownError"sv,
+        "CEventNetworkClanInviteRequestReceived"sv,
+        "CEventNetworkConnectionTimeout"sv,
+        "CEventNetworkFiredDummyProjectile"sv,
+        "CEventNetworkFiredVehicleProjectile"sv,
+        "CEventNetworkMarketingEmailReceivedEvent"sv,
+        "CEventNetworkPedDroppedWeapon"sv,
+        "CEventNetworkPlayerActivatedSpecialAbility"sv,
+        "CEventNetworkPlayerDeactivatedSpecialAbility"sv,
+        "CEventNetworkPlayerSpecialAbilityFailedActivation"sv,
+        "CEventNetworkRemovedFromSessionDueToComplaints"sv,
+        "CEventNetworkRemovedFromSessionDueToStall"sv,
+        "CEventNetworkSignInChangeActioned"sv,
+        "CEventNetworkStuntPerformed"sv,
+        "CEventShockingBrokenGlass"sv
+    });
+
+    struct CatalogNameEntry final
     {
-        std::string_view{"CEventAcquaintancePed"},
-        std::string_view{"CEventAcquaintancePedDead"},
-        std::string_view{"CEventAcquaintancePedDislike"},
-        std::string_view{"CEventAcquaintancePedHate"},
-        std::string_view{"CEventAcquaintancePedLike"},
-        std::string_view{"CEventAcquaintancePedWanted"},
-        std::string_view{"CEventAgitated"},
-        std::string_view{"CEventAgitatedAction"},
-        std::string_view{"CEventCallForCover"},
-        std::string_view{"CEventCarUndriveable"},
-        std::string_view{"CEventClimbLadderOnRoute"},
-        std::string_view{"CEventClimbNavMeshOnRoute"},
-        std::string_view{"CEventCombatTaunt"},
-        std::string_view{"CEventCommunicateEvent"},
-        std::string_view{"CEventCopCarBeingStolen"},
-        std::string_view{"CEventCrimeCryForHelp"},
-        std::string_view{"CEventCrimeReported"},
-        std::string_view{"CEventDamage"},
-        std::string_view{"CEventDataDecisionMaker"},
-        std::string_view{"CEventDataFileMounter"},
-        std::string_view{"CEventDataResponseAggressiveRubberneck"},
-        std::string_view{"CEventDataResponseDeferToScenarioPointFlags"},
-        std::string_view{"CEventDataResponseFriendlyAimedAt"},
-        std::string_view{"CEventDataResponseFriendlyNearMiss"},
-        std::string_view{"CEventDataResponsePlayerDeath"},
-        std::string_view{"CEventDataResponsePoliceTaskWanted"},
-        std::string_view{"CEventDataResponseSwatTaskWanted"},
-        std::string_view{"CEventDataResponseTask"},
-        std::string_view{"CEventDataResponseTaskAgitated"},
-        std::string_view{"CEventDataResponseTaskCombat"},
-        std::string_view{"CEventDataResponseTaskCower"},
-        std::string_view{"CEventDataResponseTaskCrouch"},
-        std::string_view{"CEventDataResponseTaskDuckAndCover"},
-        std::string_view{"CEventDataResponseTaskEscapeBlast"},
-        std::string_view{"CEventDataResponseTaskEvasiveStep"},
-        std::string_view{"CEventDataResponseTaskExhaustedFlee"},
-        std::string_view{"CEventDataResponseTaskExplosion"},
-        std::string_view{"CEventDataResponseTaskFlee"},
-        std::string_view{"CEventDataResponseTaskFlyAway"},
-        std::string_view{"CEventDataResponseTaskGrowlAndFlee"},
-        std::string_view{"CEventDataResponseTaskGunAimedAt"},
-        std::string_view{"CEventDataResponseTaskHandsUp"},
-        std::string_view{"CEventDataResponseTaskHeadTrack"},
-        std::string_view{"CEventDataResponseTaskLeaveCarAndFlee"},
-        std::string_view{"CEventDataResponseTaskScenarioFlee"},
-        std::string_view{"CEventDataResponseTaskSharkAttack"},
-        std::string_view{"CEventDataResponseTaskShockingEventBackAway"},
-        std::string_view{"CEventDataResponseTaskShockingEventGoto"},
-        std::string_view{"CEventDataResponseTaskShockingEventHurryAway"},
-        std::string_view{"CEventDataResponseTaskShockingEventReact"},
-        std::string_view{"CEventDataResponseTaskShockingEventReactToAircraft"},
-        std::string_view{"CEventDataResponseTaskShockingEventStopAndStare"},
-        std::string_view{"CEventDataResponseTaskShockingEventThreatResponse"},
-        std::string_view{"CEventDataResponseTaskShockingEventWatch"},
-        std::string_view{"CEventDataResponseTaskShockingNiceCar"},
-        std::string_view{"CEventDataResponseTaskShockingPoliceInvestigate"},
-        std::string_view{"CEventDataResponseTaskThreat"},
-        std::string_view{"CEventDataResponseTaskTurnToFace"},
-        std::string_view{"CEventDataResponseTaskWalkAway"},
-        std::string_view{"CEventDataResponseTaskWalkRoundEntity"},
-        std::string_view{"CEventDataResponseTaskWalkRoundFire"},
-        std::string_view{"CEventDeadPedFound"},
-        std::string_view{"CEventDeath"},
-        std::string_view{"CEventDecisionMakerResponse"},
-        std::string_view{"CEventDisturbance"},
-        std::string_view{"CEventDraggedOutCar"},
-        std::string_view{"CEventEditableResponse"},
-        std::string_view{"CEventEncroachingPed"},
-        std::string_view{"CEventEntityDamaged"},
-        std::string_view{"CEventEntityDestroyed"},
-        std::string_view{"CEventExplosion"},
-        std::string_view{"CEventExplosionHeard"},
-        std::string_view{"CEventFireNearby"},
-        std::string_view{"CEventFootStepHeard"},
-        std::string_view{"CEventFriendlyAimedAt"},
-        std::string_view{"CEventFriendlyFireNearMiss"},
-        std::string_view{"CEventGetOutOfWater"},
-        std::string_view{"CEventGivePedTask"},
-        std::string_view{"CEventGroupScriptAI"},
-        std::string_view{"CEventGroupScriptNetwork"},
-        std::string_view{"CEventGunAimedAt"},
-        std::string_view{"CEventGunShot"},
-        std::string_view{"CEventGunShotBulletImpact"},
-        std::string_view{"CEventGunShotWhizzedBy"},
-        std::string_view{"CEventHelpAmbientFriend"},
-        std::string_view{"CEventHurtTransition"},
-        std::string_view{"CEventInAir"},
-        std::string_view{"CEventInfo"},
-        std::string_view{"CEventInfoBase"},
-        std::string_view{"CEventInjuredCryForHelp"},
-        std::string_view{"CEventLeaderEnteredCarAsDriver"},
-        std::string_view{"CEventLeaderExitedCarAsDriver"},
-        std::string_view{"CEventLeaderHolsteredWeapon"},
-        std::string_view{"CEventLeaderLeftCover"},
-        std::string_view{"CEventLeaderUnholsteredWeapon"},
-        std::string_view{"CEventMeleeAction"},
-        std::string_view{"CEventMustLeaveBoat"},
-        std::string_view{"CEventNetworkAdminInvited"},
-        std::string_view{"CEventNetworkAttemptHostMigration"},
-        std::string_view{"CEventNetworkBail"},
-        std::string_view{"CEventNetworkCashTransactionLog"},
-        std::string_view{"CEventNetworkCheatTriggered"},
-        std::string_view{"CEventNetworkClanInviteReceived"},
-        std::string_view{"CEventNetworkClanJoined"},
-        std::string_view{"CEventNetworkClanKicked"},
-        std::string_view{"CEventNetworkClanLeft"},
-        std::string_view{"CEventNetworkClanRankChanged"},
-        std::string_view{"CEventNetworkCloudEvent"},
-        std::string_view{"CEventNetworkCloudFileResponse"},
-        std::string_view{"CEventNetworkEmailReceivedEvent"},
-        std::string_view{"CEventNetworkEndMatch"},
-        std::string_view{"CEventNetworkEndSession"},
-        std::string_view{"CEventNetworkEntityDamage"},
-        std::string_view{"CEventNetworkFindSession"},
-        std::string_view{"CEventNetworkFollowInviteReceived"},
-        std::string_view{"CEventNetworkHostMigration"},
-        std::string_view{"CEventNetworkHostSession"},
-        std::string_view{"CEventNetworkIncrementStat"},
-        std::string_view{"CEventNetworkInviteAccepted"},
-        std::string_view{"CEventNetworkInviteConfirmed"},
-        std::string_view{"CEventNetworkInviteRejected"},
-        std::string_view{"CEventNetworkJoinSession"},
-        std::string_view{"CEventNetworkJoinSessionResponse"},
-        std::string_view{"CEventNetworkOnlinePermissionsUpdated"},
-        std::string_view{"CEventNetworkPedLeftBehind"},
-        std::string_view{"CEventNetworkPickupRespawned"},
-        std::string_view{"CEventNetworkPlayerArrest"},
-        std::string_view{"CEventNetworkPlayerCollectedAmbientPickup"},
-        std::string_view{"CEventNetworkPlayerCollectedPickup"},
-        std::string_view{"CEventNetworkPlayerCollectedPortablePickup"},
-        std::string_view{"CEventNetworkPlayerDroppedPortablePickup"},
-        std::string_view{"CEventNetworkPlayerEnteredVehicle"},
-        std::string_view{"CEventNetworkPlayerJoinScript"},
-        std::string_view{"CEventNetworkPlayerLeftScript"},
-        std::string_view{"CEventNetworkPlayerScript"},
-        std::string_view{"CEventNetworkPlayerSession"},
-        std::string_view{"CEventNetworkPlayerSpawn"},
-        std::string_view{"CEventNetworkPresenceInvite"},
-        std::string_view{"CEventNetworkPresenceInviteRemoved"},
-        std::string_view{"CEventNetworkPresenceInviteReply"},
-        std::string_view{"CEventNetworkPresenceTriggerEvent"},
-        std::string_view{"CEventNetworkPresence_StatUpdate"},
-        std::string_view{"CEventNetworkPrimaryClanChanged"},
-        std::string_view{"CEventNetworkRequestDelay"},
-        std::string_view{"CEventNetworkRosChanged"},
-        std::string_view{"CEventNetworkScAdminPlayerUpdated"},
-        std::string_view{"CEventNetworkScAdminReceivedCash"},
-        std::string_view{"CEventNetworkScriptEvent"},
-        std::string_view{"CEventNetworkSessionEvent"},
-        std::string_view{"CEventNetworkShopTransaction"},
-        std::string_view{"CEventNetworkSignInStateChanged"},
-        std::string_view{"CEventNetworkSocialClubAccountLinked"},
-        std::string_view{"CEventNetworkSpectateLocal"},
-        std::string_view{"CEventNetworkStartMatch"},
-        std::string_view{"CEventNetworkStartSession"},
-        std::string_view{"CEventNetworkStorePlayerLeft"},
-        std::string_view{"CEventNetworkSummon"},
-        std::string_view{"CEventNetworkSystemServiceEvent"},
-        std::string_view{"CEventNetworkTextMessageReceived"},
-        std::string_view{"CEventNetworkTimedExplosion"},
-        std::string_view{"CEventNetworkTransitionEvent"},
-        std::string_view{"CEventNetworkTransitionGamerInstruction"},
-        std::string_view{"CEventNetworkTransitionMemberJoined"},
-        std::string_view{"CEventNetworkTransitionMemberLeft"},
-        std::string_view{"CEventNetworkTransitionParameterChanged"},
-        std::string_view{"CEventNetworkTransitionStarted"},
-        std::string_view{"CEventNetworkTransitionStringChanged"},
-        std::string_view{"CEventNetworkVehicleUndrivable"},
-        std::string_view{"CEventNetworkVoiceConnectionRequested"},
-        std::string_view{"CEventNetworkVoiceConnectionResponse"},
-        std::string_view{"CEventNetworkVoiceConnectionTerminated"},
-        std::string_view{"CEventNetworkVoiceSessionEnded"},
-        std::string_view{"CEventNetworkVoiceSessionStarted"},
-        std::string_view{"CEventNetworkWithData"},
-        std::string_view{"CEventNetwork_InboxMsgReceived"},
-        std::string_view{"CEventNewTask"},
-        std::string_view{"CEventObjectCollision"},
-        std::string_view{"CEventOnFire"},
-        std::string_view{"CEventOpenDoor"},
-        std::string_view{"CEventPedCollisionWithPed"},
-        std::string_view{"CEventPedCollisionWithPlayer"},
-        std::string_view{"CEventPedEnteredMyVehicle"},
-        std::string_view{"CEventPedJackingMyVehicle"},
-        std::string_view{"CEventPedOnCarRoof"},
-        std::string_view{"CEventPedSeenDeadPed"},
-        std::string_view{"CEventPlayerCollisionWithPed"},
-        std::string_view{"CEventPlayerDeath"},
-        std::string_view{"CEventPlayerUnableToEnterVehicle"},
-        std::string_view{"CEventPotentialBeWalkedInto"},
-        std::string_view{"CEventPotentialBlast"},
-        std::string_view{"CEventPotentialGetRunOver"},
-        std::string_view{"CEventPotentialWalkIntoVehicle"},
-        std::string_view{"CEventProvidingCover"},
-        std::string_view{"CEventRanOverPed"},
-        std::string_view{"CEventReactionEnemyPed"},
-        std::string_view{"CEventReactionInvestigateDeadPed"},
-        std::string_view{"CEventReactionInvestigateThreat"},
-        std::string_view{"CEventRequestHelp"},
-        std::string_view{"CEventRequestHelpWithConfrontation"},
-        std::string_view{"CEventRespondedToThreat"},
-        std::string_view{"CEventScanner"},
-        std::string_view{"CEventScenarioForceAction"},
-        std::string_view{"CEventScriptCommand"},
-        std::string_view{"CEventScriptWithData"},
-        std::string_view{"CEventShocking"},
-        std::string_view{"CEventShockingBicycleCrash"},
-        std::string_view{"CEventShockingBicycleOnPavement"},
-        std::string_view{"CEventShockingCarAlarm"},
-        std::string_view{"CEventShockingCarChase"},
-        std::string_view{"CEventShockingCarCrash"},
-        std::string_view{"CEventShockingCarOnCar"},
-        std::string_view{"CEventShockingCarPileUp"},
-        std::string_view{"CEventShockingDangerousAnimal"},
-        std::string_view{"CEventShockingDeadBody"},
-        std::string_view{"CEventShockingDrivingOnPavement"},
-        std::string_view{"CEventShockingEngineRevved"},
-        std::string_view{"CEventShockingExplosion"},
-        std::string_view{"CEventShockingFire"},
-        std::string_view{"CEventShockingGunFight"},
-        std::string_view{"CEventShockingGunshotFired"},
-        std::string_view{"CEventShockingHelicopterOverhead"},
-        std::string_view{"CEventShockingHornSounded"},
-        std::string_view{"CEventShockingInDangerousVehicle"},
-        std::string_view{"CEventShockingInjuredPed"},
-        std::string_view{"CEventShockingMadDriver"},
-        std::string_view{"CEventShockingMadDriverBicycle"},
-        std::string_view{"CEventShockingMadDriverExtreme"},
-        std::string_view{"CEventShockingMugging"},
-        std::string_view{"CEventShockingNonViolentWeaponAimedAt"},
-        std::string_view{"CEventShockingParachuterOverhead"},
-        std::string_view{"CEventShockingPedKnockedIntoByPlayer"},
-        std::string_view{"CEventShockingPedRunOver"},
-        std::string_view{"CEventShockingPedShot"},
-        std::string_view{"CEventShockingPlaneFlyby"},
-        std::string_view{"CEventShockingPotentialBlast"},
-        std::string_view{"CEventShockingPropertyDamage"},
-        std::string_view{"CEventShockingRunningPed"},
-        std::string_view{"CEventShockingRunningStampede"},
-        std::string_view{"CEventShockingSeenCarStolen"},
-        std::string_view{"CEventShockingSeenConfrontation"},
-        std::string_view{"CEventShockingSeenGangFight"},
-        std::string_view{"CEventShockingSeenInsult"},
-        std::string_view{"CEventShockingSeenMeleeAction"},
-        std::string_view{"CEventShockingSeenNiceCar"},
-        std::string_view{"CEventShockingSeenPedKilled"},
-        std::string_view{"CEventShockingSiren"},
-        std::string_view{"CEventShockingStudioBomb"},
-        std::string_view{"CEventShockingVehicleTowed"},
-        std::string_view{"CEventShockingVisibleWeapon"},
-        std::string_view{"CEventShockingWeaponThreat"},
-        std::string_view{"CEventShockingWeirdPed"},
-        std::string_view{"CEventShockingWeirdPedApproaching"},
-        std::string_view{"CEventShoutBlockingLos"},
-        std::string_view{"CEventShoutTargetPosition"},
-        std::string_view{"CEventShovePed"},
-        std::string_view{"CEventSoundBase"},
-        std::string_view{"CEventStatChangedValue"},
-        std::string_view{"CEventStaticCountReachedMax"},
-        std::string_view{"CEventStuckInAir"},
-        std::string_view{"CEventSuspiciousActivity"},
-        std::string_view{"CEventSwitch2NM"},
-        std::string_view{"CEventUnidentifiedPed"},
-        std::string_view{"CEventVehicleCollision"},
-        std::string_view{"CEventVehicleDamage"},
-        std::string_view{"CEventVehicleDamageWeapon"},
-        std::string_view{"CEventVehicleOnFire"},
-        std::string_view{"CEventWrithe"}
+        std::string_view Name;
+        std::uint32_t Id;
     };
+
+    constexpr auto CatalogNameLookup = []
+    {
+        std::array<CatalogNameEntry, CatalogEventNames.size()> lookup{};
+        for (std::size_t i = 0; i < lookup.size(); ++i)
+            lookup[i] = {CatalogEventNames[i], static_cast<std::uint32_t>(i + 1)};
+        std::ranges::sort(lookup, {}, &CatalogNameEntry::Name);
+        return lookup;
+    }();
+
+    static_assert([] {
+        for (std::size_t i = 1; i < CatalogNameLookup.size(); ++i)
+            if (CatalogNameLookup[i - 1].Name == CatalogNameLookup[i].Name) return false;
+        return true;
+    }());
+
 
     struct CompleteObjectLocator64 final
     {
@@ -362,165 +408,107 @@ namespace
         DamageMagnitudeSource Source{DamageMagnitudeSource::Unavailable};
     };
 
-    constexpr std::size_t DynamicProbeRecordCapacity = 4096;
-    constexpr std::size_t DynamicProbeWalkerHistoryCapacity = 4096;
-    constexpr std::size_t DynamicProbePendingThreadCapacity = 64;
-    constexpr std::size_t DynamicProbeEventIdentityCapacity = 128;
-    constexpr std::size_t DynamicProbeWalkerSiteCapacity = EnhancedDiagnosticCandidateCapacity;
-    constexpr std::size_t DynamicProbePageCapacity =
-        EnhancedVirtualSlotCallsiteDiagnosticCapacity * 2 +
-        DynamicProbeWalkerSiteCapacity;
-    constexpr std::uint32_t DynamicProbeEventTypeSlotOffset = 0x48;
-    constexpr std::uint32_t DynamicProbeEventObjectFlowRelation = 1u << 8;
-    constexpr std::uint32_t DynamicProbeUnknownEventType = 0xFFFFFFFFu;
-    constexpr std::uint64_t DynamicProbeCorrelationWindowMs = 500;
-    constexpr std::size_t DynamicProbeCorrelationHistoryLimit = 1024;
-    constexpr std::size_t DynamicProbeCorrelationMatchCapacity = 64;
-    constexpr std::uint8_t DynamicProbeBreakpoint = 0xCC;
-    constexpr std::uint64_t DynamicProbeRestartDelayMs = 1000;
-    constexpr std::uint64_t DynamicProbeQuietRestartDelayMs = 3000;
-    constexpr std::uint64_t DynamicProbeHighTrafficDelayMs = 5000;
-    constexpr std::uint64_t DynamicProbeMaximumSessionHits = 64;
-    constexpr std::uint64_t DynamicProbeFailureRetryMs = 5000;
-    constexpr std::uint64_t DynamicProbeMaximumSessionMs = 8000;
+    constexpr std::uint64_t ProductionSnapshotIntervalMs = 10000;
+
+    enum class CaptureMetric : std::size_t
+    {
+        Hits, NullEvent, NullVtable, InvalidLayout, NullMethods, RegionRejected,
+        IdRead, IdOutsideDirectRange, Filtered, DirectInterest, CatalogInterest,
+        Selected, Detailed, EntityAttempted, EntityPresent, DispatchEntityPresent, ArgumentsAttempted,
+        ArgumentsPresent, ArgumentsEmpty, ArgumentsUnavailable, ProbePresent,
+        Fault, StoppedBeforeQueue, Queued, QueueRejected, Count
+    };
+
+    constexpr std::array CaptureMetricNames{
+        "Hits", "NullEvent", "NullVtable", "InvalidLayout", "NullMethods", "RegionRejected",
+        "IdRead", "IdOutsideDirectRange", "Filtered", "DirectInterest", "CatalogInterest",
+        "Selected", "Detailed", "EntityAttempted", "EntityPresent", "DispatchEntityPresent", "ArgumentsAttempted",
+        "ArgumentsPresent", "ArgumentsEmpty", "ArgumentsUnavailable", "ProbePresent",
+        "Fault", "StoppedBeforeQueue", "Queued", "QueueRejected"
+    };
+    static_assert(CaptureMetricNames.size() == std::to_underlying(CaptureMetric::Count));
+    using CaptureMetrics = std::array<std::atomic<std::uint64_t>, std::to_underlying(CaptureMetric::Count)>;
+    std::array<CaptureMetrics, 4> g_productionMetrics{};
+    std::atomic<std::uint64_t> g_directPolicyClears{}, g_directPolicySets{};
+    std::atomic<std::uint64_t> g_catalogPolicyClears{}, g_catalogPolicySets{};
+    std::atomic<std::uint64_t> g_detailedPolicyClears{}, g_detailedPolicyAdds{};
+
+    [[nodiscard]] CaptureMetrics* MetricsFor(EventStream stream) noexcept
+    {
+        const auto index = std::to_underlying(stream);
+        return index < g_productionMetrics.size() && Configuration::LogEnabled()
+            ? &g_productionMetrics[index] : nullptr;
+    }
+
+    void CountMetric(CaptureMetrics* metrics, CaptureMetric metric) noexcept
+    {
+        if (metrics) (*metrics)[std::to_underlying(metric)].fetch_add(1, std::memory_order_relaxed);
+    }
+
+    constexpr std::size_t EnhancedVtableSurveyCapacity = 64;
+    constexpr std::size_t EnhancedVtableSurveyStepBytes = 8192;
+    constexpr std::size_t EnhancedVtableSurveyGroupCapacity = 1024;
+    constexpr std::size_t EnhancedVtableSurveyTopGroupCount = 24;
+    constexpr std::size_t EnhancedVtableSurveyTrueGroupCount = 48;
+    constexpr std::array<std::uint32_t, 4> EnhancedVtableLayoutTypeSlots{
+        0x38u, 0x40u, 0x48u, 0x50u};
+    constexpr std::array<std::uint32_t, 2> EnhancedVtableLayoutArgumentDeltas{
+        0x10u, 0x18u};
+
+    struct EnhancedVtableLayoutSurvey final
+    {
+        std::uint64_t Matches{};
+        std::array<std::uint64_t, 4> ArgumentsShapeMatches{};
+        std::array<std::uint64_t, 5> PredecessorKinds{};
+        std::uint64_t TaskEnumCollisions{};
+        std::uint32_t FirstVtableRva{};
+        std::uint32_t LastVtableRva{};
+        std::uint32_t FirstType{};
+        std::uint32_t FirstTrueVtableRva{};
+        std::uint32_t FirstTrueType{};
+        std::uint32_t FirstBoundaryVtableRva{};
+        std::uint32_t FirstBoundaryType{};
+    };
+
+    struct EnhancedVtableSurveyCandidate final
+    {
+        std::uint32_t VtableRva{};
+        std::uint32_t TypeGetterRva{};
+        std::uint32_t ArgumentsGetterRva{};
+        std::uint32_t EntityGetterRva{};
+        std::uint32_t TypeValue{};
+    };
+
+    struct EnhancedVtableSurveyGroup final
+    {
+        std::uint32_t ArgumentsGetterRva{};
+        std::uint32_t Count{};
+        std::uint32_t FirstVtableRva{};
+        std::uint32_t LastVtableRva{};
+        std::uint32_t FirstType{};
+        std::uint32_t MinType{};
+        std::uint32_t MaxType{};
+        std::uint32_t SameFirstTypeCount{};
+        std::uint32_t TaskEnumCollisions{};
+        std::uint32_t ArgumentsShape{};
+    };
+
+    constexpr std::array<std::uint32_t, 8> DynamicProbeTaskLikeTypes{
+        170u, 264u, 265u, 268u, 269u, 272u, 273u, 279u};
     constexpr wchar_t DiagnosticLogName[] = L"CEventGenerator.log";
-
-    enum class DynamicProbeRecordKind : std::uint32_t
-    {
-        WalkerEntry = 1,
-        VirtualCall = 2
-    };
-
-    struct DynamicProbeVirtualSite final
-    {
-        std::byte* Pre{};
-        std::byte* Post{};
-        std::uint8_t PreOriginal{};
-        std::uint8_t PostOriginal{};
-        std::uint32_t WalkerRva{};
-        std::uint32_t CallsiteRva{};
-        std::uint32_t SlotOffset{};
-        std::atomic<std::uint64_t> PreHits{};
-        std::atomic<std::uint64_t> PostHits{};
-    };
-
-    struct DynamicProbeWalkerSite final
-    {
-        std::byte* Pre{};
-        std::byte* Post{};
-        std::uint8_t PreOriginal{};
-        std::uint8_t PostOriginal{};
-        std::uint32_t WalkerRva{};
-        std::atomic<std::uint64_t> PreHits{};
-        std::atomic<std::uint64_t> PostHits{};
-    };
-
-    struct DynamicProbePage final
-    {
-        void* Base{};
-        std::size_t Size{};
-        DWORD OriginalProtect{};
-    };
-
-    struct DynamicProbePendingThread final
-    {
-        std::atomic<DWORD> ThreadId{};
-        std::atomic<std::uint32_t> VirtualSiteIndex{0xFFFFFFFFu};
-        std::atomic<std::uint64_t> Event{};
-        std::atomic<std::uint64_t> Vtable{};
-        std::atomic<std::uint64_t> Target{};
-        std::atomic<std::uint64_t> Rcx{};
-        std::atomic<std::uint64_t> Rdx{};
-        std::atomic<std::uint64_t> R8{};
-        std::atomic<std::uint64_t> R9{};
-        std::atomic<std::uint64_t> Rsp{};
-        std::atomic<std::uint64_t> ReturnAddress{};
-    };
-
-    struct DynamicProbeEventIdentity final
-    {
-        std::atomic<std::uint64_t> Event{};
-        std::atomic<std::uint32_t> EventType{DynamicProbeUnknownEventType};
-        std::atomic<std::uint32_t> ThreadId{};
-        std::atomic<std::uint64_t> Tick{};
-    };
-
-    struct DynamicProbeWalkerHistoryEntry final
-    {
-        std::atomic<std::uint64_t> Sequence{};
-        std::atomic<std::uint64_t> Tick{};
-        std::atomic<std::uint32_t> ThreadId{};
-        std::atomic<std::uint32_t> WalkerRva{};
-        std::atomic<std::uint64_t> Rcx{};
-        std::atomic<std::uint64_t> Rdx{};
-        std::atomic<std::uint64_t> R8{};
-        std::atomic<std::uint64_t> R9{};
-        std::atomic<std::uint64_t> Rsp{};
-        std::atomic<std::uint64_t> ReturnAddress{};
-    };
-
-    struct DynamicProbeRecord final
-    {
-        std::atomic<std::uint64_t> Sequence{};
-        std::atomic<std::uint64_t> Tick{};
-        std::atomic<std::uint32_t> ThreadId{};
-        std::atomic<std::uint32_t> Kind{};
-        std::atomic<std::uint32_t> WalkerRva{};
-        std::atomic<std::uint32_t> CallsiteRva{};
-        std::atomic<std::uint32_t> SlotOffset{};
-        std::atomic<std::uint32_t> EventType{DynamicProbeUnknownEventType};
-        std::atomic<std::uint32_t> EventArgumentMask{};
-        std::atomic<std::uint64_t> Event{};
-        std::atomic<std::uint64_t> Vtable{};
-        std::atomic<std::uint64_t> Target{};
-        std::atomic<std::uint64_t> Rcx{};
-        std::atomic<std::uint64_t> Rdx{};
-        std::atomic<std::uint64_t> R8{};
-        std::atomic<std::uint64_t> R9{};
-        std::atomic<std::uint64_t> Rsp{};
-        std::atomic<std::uint64_t> ReturnAddress{};
-        std::atomic<std::uint64_t> ReturnValue{};
-    };
-
-    std::atomic<bool> g_dynamicProbeArmed{};
-    std::atomic<bool> g_dynamicProbeActive{};
-    std::atomic<std::uint32_t> g_dynamicProbeVirtualSiteCount{};
-    std::atomic<std::uint32_t> g_dynamicProbeWalkerSiteCount{};
-    std::atomic<std::uint32_t> g_dynamicProbeSessionCount{};
-    std::atomic<std::uint64_t> g_dynamicProbeHitCount{};
-    std::atomic<std::uint64_t> g_dynamicProbeRecordSequence{};
-    std::atomic<std::uint64_t> g_dynamicProbeWalkerHistorySequence{};
-    std::atomic<std::uint64_t> g_dynamicProbeSessionStartTick{};
-    std::array<
-        DynamicProbeVirtualSite,
-        EnhancedVirtualSlotCallsiteDiagnosticCapacity> g_dynamicProbeVirtualSites{};
-    std::array<
-        DynamicProbeWalkerSite,
-        DynamicProbeWalkerSiteCapacity> g_dynamicProbeWalkerSites{};
-    std::array<DynamicProbePage, DynamicProbePageCapacity> g_dynamicProbePages{};
-    std::atomic<std::uint32_t> g_dynamicProbePageCount{};
-    std::array<
-        DynamicProbePendingThread,
-        DynamicProbePendingThreadCapacity> g_dynamicProbePendingThreads{};
-    std::array<
-        DynamicProbeEventIdentity,
-        DynamicProbeEventIdentityCapacity> g_dynamicProbeEventIdentities{};
-    std::array<DynamicProbeRecord, DynamicProbeRecordCapacity> g_dynamicProbeRecords{};
-    std::array<
-        DynamicProbeWalkerHistoryEntry,
-        DynamicProbeWalkerHistoryCapacity> g_dynamicProbeWalkerHistory{};
-    std::atomic<void*> g_dynamicProbeHandler{};
     std::array<wchar_t, MAX_PATH> g_dynamicProbeLogPath{};
-    std::uint64_t g_dynamicProbeNextSessionTick{};
-    std::atomic<std::uint32_t> g_dynamicProbeSelectedVirtualSite{};
-    std::uint32_t g_dynamicProbeNextVirtualSite{};
-    std::uint32_t g_dynamicProbeQuietSessions{};
 
     std::atomic<Status> g_status{Status::Uninitialized};
+    std::atomic<Status> g_compatibilityStatus{Status::Uninitialized};
+    std::once_flag g_compatibilityOnce;
+    std::atomic<EventLocatorResult*> g_compatibilityResult{};
+    std::array<std::array<std::uint8_t, 16>, 4> g_compatibilityPrefixes{};
     std::atomic<GameEdition> g_gameEdition{GameEdition::Unknown};
     std::atomic<std::uint32_t> g_gameBuild{};
     std::atomic<LocatorFailure> g_locatorFailure{LocatorFailure::None};
     std::atomic<std::uint32_t> g_pedMatchCount{};
+    std::array<std::atomic<std::uint32_t>, 4> g_focusedMatchCounts{};
+    std::array<std::atomic<std::uint32_t>, 4> g_focusedCandidateRvas{};
     std::atomic<std::uint32_t> g_globalMatchCount{};
     std::atomic<std::uint32_t> g_damageMatchCount{};
     std::atomic<std::uint32_t> g_cEventCountAnchorCount{};
@@ -777,15 +765,49 @@ namespace
     std::array<std::atomic<std::uint32_t>, DetailedEventIdCapacity> g_detailedEventIds{};
     std::array<std::atomic<std::uint8_t>, CaptureEventIdCapacity> g_captureStreamMasks{};
     std::array<std::atomic<std::uint8_t>, CatalogEventNames.size()> g_catalogCaptureStreamMasks{};
-    std::array<std::atomic<std::uintptr_t>, CatalogVtableCacheCapacity> g_catalogVtableKeys{};
-    std::array<std::atomic<std::uint32_t>, CatalogVtableCacheCapacity> g_catalogVtableIds{};
+    struct CatalogCacheSlot final
+    {
+        std::atomic_flag Gate{};
+        std::uintptr_t Key{};
+        std::uint32_t Id{CatalogEventCacheMiss};
+    };
+    static_assert(std::has_single_bit(CatalogVtableCacheCapacity));
+    std::array<CatalogCacheSlot, CatalogVtableCacheCapacity> g_catalogVtableCache{};
     std::atomic<bool> g_catalogCaptureEnabled{};
     std::array<void*, 3> g_targets{};
-    std::array<EventDispatch, 3> g_originals{};
+    std::array<std::atomic<EventDispatch>, 3> g_originals{};
+    std::array<void*, 5> g_ownedHooks{};
+    std::size_t g_ownedHookCount{};
+    bool g_ownsMinHook{};
+    bool g_hookPublicationAttempted{};
+    std::atomic<bool> g_optionalDamageEnabled{};
+    std::atomic<bool> g_stopRequested{};
+    std::atomic_flag g_shutdownFinalized{};
+    std::atomic<std::uintptr_t> g_enhancedCaptureImageBase{};
+    std::uint64_t g_productionNextSnapshotTick{};
+    std::array<EnhancedVtableSurveyCandidate,
+        EnhancedVtableSurveyCapacity> g_enhancedVtableSurveySamples{};
+    std::array<EnhancedVtableSurveyGroup,
+        EnhancedVtableSurveyGroupCapacity> g_enhancedVtableSurveyGroups{};
+    std::size_t g_enhancedVtableSurveyShown{};
+    std::size_t g_enhancedVtableSurveyGroupCount{};
+    std::uint64_t g_enhancedVtableSurveyUntrackedGroups{};
+    std::array<EnhancedVtableLayoutSurvey,
+        EnhancedVtableLayoutTypeSlots.size() *
+            EnhancedVtableLayoutArgumentDeltas.size()>
+        g_enhancedVtableLayoutSurveys{};
+    std::uintptr_t g_enhancedVtableSurveyImageBase{};
+    std::uintptr_t g_enhancedVtableSurveyDataBase{};
+    std::size_t g_enhancedVtableSurveyImageSize{};
+    std::size_t g_enhancedVtableSurveyDataSize{};
+    std::size_t g_enhancedVtableSurveyCursor{};
+    std::uint64_t g_enhancedVtableSurveyMatches{};
+    std::uint32_t g_enhancedVtableSurveyReadFailures{};
+    std::uint32_t g_enhancedVtableSurveyState{};
     void* g_damageTarget{};
-    DamageDispatch g_originalDamage{};
+    std::atomic<DamageDispatch> g_originalDamage{};
     void* g_damageProcessTarget{};
-    DamageProcessDispatch g_originalDamageProcess{};
+    std::atomic<DamageProcessDispatch> g_originalDamageProcess{};
     thread_local std::array<DamageContext, RecentDamageContextCapacity> g_recentDamageContexts{};
     thread_local std::size_t g_recentDamageContextCount{};
     std::atomic<std::uint64_t> g_damageObserved{};
@@ -808,6 +830,7 @@ namespace
 
     [[nodiscard]] bool IsDetailedEventId(std::uint32_t eventId) noexcept
     {
+        if (eventId == EmptyDetailedEventId) return false;
         for (const auto& value : g_detailedEventIds)
         {
             if (value.load(std::memory_order_relaxed) == eventId)
@@ -829,14 +852,6 @@ namespace
     void InitializeCatalogCaptureStreamMasks() noexcept
     {
         for (auto& value : g_catalogCaptureStreamMasks)
-        {
-            value.store(0, std::memory_order_relaxed);
-        }
-        for (auto& value : g_catalogVtableKeys)
-        {
-            value.store(0, std::memory_order_relaxed);
-        }
-        for (auto& value : g_catalogVtableIds)
         {
             value.store(0, std::memory_order_relaxed);
         }
@@ -876,42 +891,30 @@ namespace
                 return CatalogEventCacheMiss;
             }
 
-            const auto* imageBase =
-                reinterpret_cast<const std::byte*>(locator) - locator->SelfRva;
-            const auto* typeDescriptor =
-                imageBase + locator->TypeDescriptorRva;
-            const char* typeName = reinterpret_cast<const char*>(
-                typeDescriptor + sizeof(void*) * 2u);
-            if (typeName == nullptr)
-            {
+            const auto locatorAddress = reinterpret_cast<std::uintptr_t>(locator);
+            const auto selfRva = static_cast<std::uintptr_t>(locator->SelfRva);
+            const auto typeRva = static_cast<std::uintptr_t>(locator->TypeDescriptorRva);
+            constexpr std::size_t MaximumTypeNameBytes = 256;
+            constexpr auto maximumAddress = (std::numeric_limits<std::uintptr_t>::max)();
+            if (locatorAddress < selfRva) return CatalogEventCacheMiss;
+            const auto imageBase = locatorAddress - selfRva;
+            if (typeRva > maximumAddress - imageBase ||
+                maximumAddress - (imageBase + typeRva) < sizeof(void*) * 2u + MaximumTypeNameBytes)
                 return CatalogEventCacheMiss;
-            }
-
-            const char* eventName = std::strstr(typeName, "CEvent");
-            if (eventName == nullptr)
-            {
-                return CatalogEventCacheMiss;
-            }
-
-            const char* end = std::strchr(eventName, '@');
-            if (end == nullptr || end == eventName)
-            {
-                return CatalogEventCacheMiss;
-            }
-
-            const std::string_view candidate(
-                eventName,
-                static_cast<std::size_t>(end - eventName));
+            const auto* typeName = reinterpret_cast<const char*>(imageBase + typeRva + sizeof(void*) * 2u);
+            std::size_t length = 0;
+            while (length < MaximumTypeNameBytes && typeName[length] != '\0') ++length;
+            if (length == MaximumTypeNameBytes) return CatalogEventCacheMiss;
+            const std::string_view name(typeName, length);
+            const auto begin = name.find("CEvent");
+            if (begin == std::string_view::npos) return CatalogEventCacheMiss;
+            const auto end = name.find('@', begin);
+            if (end == std::string_view::npos) return CatalogEventCacheMiss;
+            const auto candidate = name.substr(begin, end - begin);
             const auto found = std::ranges::lower_bound(
-                CatalogEventNames,
-                candidate);
-            if (found == CatalogEventNames.end() || *found != candidate)
-            {
-                return CatalogEventCacheMiss;
-            }
-
-            return static_cast<std::uint32_t>(
-                std::ranges::distance(CatalogEventNames.begin(), found) + 1);
+                CatalogNameLookup, candidate, {}, &CatalogNameEntry::Name);
+            return found == CatalogNameLookup.end() || found->Name != candidate
+                ? CatalogEventCacheMiss : found->Id;
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -921,30 +924,27 @@ namespace
         return CatalogEventCacheMiss;
     }
 
-    [[nodiscard]] std::uint32_t ResolveCachedCatalogEventId(
-        void** vtable) noexcept
+    [[nodiscard]] std::uint32_t ResolveCachedCatalogEventId(void** vtable) noexcept
     {
-        if (vtable == nullptr)
+        if (!vtable) return CatalogEventCacheMiss;
+        const auto key = reinterpret_cast<std::uintptr_t>(vtable);
+        auto& slot = g_catalogVtableCache[(key >> 4u) & (CatalogVtableCacheCapacity - 1u)];
+        if (!slot.Gate.test_and_set(std::memory_order_acquire))
         {
-            return CatalogEventCacheMiss;
+            const bool hit = slot.Key == key;
+            const auto id = slot.Id;
+            slot.Gate.clear(std::memory_order_release);
+            if (hit) return id;
         }
-
-        const std::uintptr_t key = reinterpret_cast<std::uintptr_t>(vtable);
-        const std::size_t slot =
-            static_cast<std::size_t>((key >> 4u) & (CatalogVtableCacheCapacity - 1u));
-        const std::uintptr_t cachedKey =
-            g_catalogVtableKeys[slot].load(std::memory_order_acquire);
-        if (cachedKey == key)
+        const auto resolved = ResolveCatalogEventId(vtable);
+        if (!slot.Gate.test_and_set(std::memory_order_acquire))
         {
-            return g_catalogVtableIds[slot].load(std::memory_order_acquire);
+            slot.Key = key;
+            slot.Id = resolved;
+            slot.Gate.clear(std::memory_order_release);
         }
-
-        const std::uint32_t resolved = ResolveCatalogEventId(vtable);
-        g_catalogVtableIds[slot].store(resolved, std::memory_order_release);
-        g_catalogVtableKeys[slot].store(key, std::memory_order_release);
         return resolved;
     }
-
 
     [[nodiscard]] constexpr std::uint8_t StreamMask(EventStream stream) noexcept
     {
@@ -1094,17 +1094,6 @@ namespace
                     }
                 }
 
-                if (entity == nullptr)
-                {
-                    constexpr std::ptrdiff_t EntityOffset = 0x90;
-                    void* candidate =
-                        *reinterpret_cast<void**>(bytes + EntityOffset);
-                    if (reinterpret_cast<std::uintptr_t>(candidate) >= 0x10000)
-                    {
-                        entity = candidate;
-                    }
-                }
-
                 if (entity != nullptr)
                 {
                     record.DispatchEntityAddress =
@@ -1118,7 +1107,7 @@ namespace
 
             if (stream == EventStream::Group)
             {
-                constexpr std::ptrdiff_t EventCountOffset = 0x100;
+                constexpr std::ptrdiff_t EventCountOffset = 0x110;
                 constexpr std::uint32_t MaximumEventCount = 32;
                 auto* bytes = static_cast<std::byte*>(group);
                 const std::uint32_t count =
@@ -1248,10 +1237,47 @@ namespace
         }
     }
 
+    [[nodiscard]] bool IsEnhancedCaptureRegion(std::uintptr_t address, std::size_t length,
+        bool executable) noexcept
+    {
+        const auto base = g_enhancedCaptureImageBase.load(std::memory_order_relaxed);
+        if (!base || address < base || !length || length > (std::numeric_limits<std::uintptr_t>::max)() - address)
+            return false;
+        MEMORY_BASIC_INFORMATION region{};
+        if (VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) != sizeof(region) ||
+            region.State != MEM_COMMIT || region.AllocationBase != reinterpret_cast<const void*>(base) ||
+            (region.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
+        const auto start = reinterpret_cast<std::uintptr_t>(region.BaseAddress);
+        if (address < start || address - start >= region.RegionSize || length > region.RegionSize - (address - start))
+            return false;
+        const auto protection = region.Protect & 0xFFu;
+        if (executable)
+            return protection == PAGE_EXECUTE || protection == PAGE_EXECUTE_READ ||
+                protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
+        return protection == PAGE_READONLY || protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
+            protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
+    }
+
+    void QueueProductionRecord(const EventRecord& record, CaptureMetrics* metrics) noexcept
+    {
+        if (GetStatus() != Status::Ready)
+        {
+            CountMetric(metrics, CaptureMetric::StoppedBeforeQueue);
+            return;
+        }
+        const bool queued = EventQueue::Instance().TryPush(record);
+        CountMetric(metrics, queued ? CaptureMetric::Queued : CaptureMetric::QueueRejected);
+    }
+
     void CaptureEvent(EventStream stream, void* group, void* event) noexcept
     {
-        if (event == nullptr || GetStatus() != Status::Ready)
+        if (GetStatus() != Status::Ready) return;
+        const bool enhanced = g_gameEdition.load(std::memory_order_relaxed) == GameEdition::Enhanced;
+        auto* metrics = MetricsFor(stream);
+        CountMetric(metrics, CaptureMetric::Hits);
+        if (!event)
         {
+            CountMetric(metrics, CaptureMetric::NullEvent);
             return;
         }
 
@@ -1259,112 +1285,122 @@ namespace
         StampRecord(record, stream);
         record.GroupAddress = reinterpret_cast<std::uint64_t>(group);
         record.EventAddress = reinterpret_cast<std::uint64_t>(event);
-
         __try
         {
             auto** vtable = *reinterpret_cast<void***>(event);
-            if (vtable == nullptr)
+            if (!vtable)
             {
+                CountMetric(metrics, CaptureMetric::NullVtable);
                 return;
             }
-
-            const std::uint32_t idOffset =
-                g_eventIdVFuncOffset.load(std::memory_order_relaxed);
-            const std::uint32_t argumentsOffset =
-                g_eventArgumentsVFuncOffset.load(std::memory_order_relaxed);
-            const std::uint32_t entityOffset =
-                g_eventEntityVFuncOffset.load(std::memory_order_relaxed);
+            const auto idOffset = g_eventIdVFuncOffset.load(std::memory_order_relaxed);
+            const auto argumentsOffset = g_eventArgumentsVFuncOffset.load(std::memory_order_relaxed);
+            const auto entityOffset = g_eventEntityVFuncOffset.load(std::memory_order_relaxed);
             if (idOffset == 0 || argumentsOffset == 0 || entityOffset == 0 ||
-                idOffset % sizeof(void*) != 0 ||
-                argumentsOffset % sizeof(void*) != 0 ||
+                idOffset % sizeof(void*) != 0 || argumentsOffset % sizeof(void*) != 0 ||
                 entityOffset % sizeof(void*) != 0)
             {
+                CountMetric(metrics, CaptureMetric::InvalidLayout);
                 return;
             }
-
-            const auto getId = reinterpret_cast<GetEventId>(
-                vtable[idOffset / sizeof(void*)]);
-            const auto getArguments = reinterpret_cast<GetEventArguments>(
-                vtable[argumentsOffset / sizeof(void*)]);
-            const auto getEntity = reinterpret_cast<GetEventEntity>(
-                vtable[entityOffset / sizeof(void*)]);
-
-            if (getId == nullptr || getArguments == nullptr)
+            if (enhanced && !IsEnhancedCaptureRegion(reinterpret_cast<std::uintptr_t>(vtable),
+                    static_cast<std::size_t>((std::max)({idOffset, argumentsOffset, entityOffset})) + sizeof(void*), false))
             {
+                CountMetric(metrics, CaptureMetric::RegionRejected);
                 return;
             }
-
-            const std::uint32_t actualEventId =
-                static_cast<std::uint32_t>(getId(event));
-            record.EventId = actualEventId;
+            const auto getId = reinterpret_cast<GetEventId>(vtable[idOffset / sizeof(void*)]);
+            const auto getArguments = reinterpret_cast<GetEventArguments>(vtable[argumentsOffset / sizeof(void*)]);
+            const auto getEntity = reinterpret_cast<GetEventEntity>(vtable[entityOffset / sizeof(void*)]);
+            if (!getId || !getArguments)
+            {
+                CountMetric(metrics, CaptureMetric::NullMethods);
+                return;
+            }
+            if (enhanced && !IsEnhancedCaptureRegion(reinterpret_cast<std::uintptr_t>(getId), 1u, true))
+            {
+                CountMetric(metrics, CaptureMetric::RegionRejected);
+                return;
+            }
+            const auto actualEventId = static_cast<std::uint32_t>(getId(event));
+            CountMetric(metrics, CaptureMetric::IdRead);
+            if (actualEventId >= g_captureStreamMasks.size())
+                CountMetric(metrics, CaptureMetric::IdOutsideDirectRange);
             CountObserved(actualEventId);
 
             const bool directCapture = ShouldCaptureEvent(actualEventId, stream);
             std::uint32_t catalogEventId = 0;
-            const bool catalogCapture = ShouldCaptureCatalogEvent(
-                vtable,
-                stream,
-                catalogEventId);
+            const bool catalogCapture = ShouldCaptureCatalogEvent(vtable, stream, catalogEventId);
             if (!directCapture && !catalogCapture)
             {
+                CountMetric(metrics, CaptureMetric::Filtered);
                 return;
             }
-
+            CountMetric(metrics, CaptureMetric::Selected);
+            if (directCapture) CountMetric(metrics, CaptureMetric::DirectInterest);
+            if (catalogCapture) CountMetric(metrics, CaptureMetric::CatalogInterest);
             if (catalogEventId == 0 && directCapture)
             {
-                const std::uint32_t resolved = ResolveCachedCatalogEventId(vtable);
-                if (resolved != CatalogEventCacheMiss)
-                {
-                    catalogEventId = resolved;
-                }
+                const auto resolved = ResolveCachedCatalogEventId(vtable);
+                if (resolved != CatalogEventCacheMiss) catalogEventId = resolved;
             }
-
+            record.EventId = actualEventId;
             record.CatalogEventId = catalogEventId;
-
-            const bool detailedCapture =
-                IsDetailedEventId(actualEventId) || catalogCapture;
+            const bool detailedCapture = IsDetailedEventId(actualEventId) || catalogCapture;
             if (detailedCapture)
             {
+                CountMetric(metrics, CaptureMetric::Detailed);
                 CaptureDispatchContext(record, stream, group);
+                if (record.DispatchEntityAddress != 0) CountMetric(metrics, CaptureMetric::DispatchEntityPresent);
             }
-            if (getEntity != nullptr)
+            if (enhanced && ((getEntity && !IsEnhancedCaptureRegion(reinterpret_cast<std::uintptr_t>(getEntity), 1u, true)) ||
+                    (detailedCapture && !IsEnhancedCaptureRegion(reinterpret_cast<std::uintptr_t>(getArguments), 1u, true))))
             {
-                if (void* entity = getEntity(event); entity != nullptr)
+                CountMetric(metrics, CaptureMetric::RegionRejected);
+                return;
+            }
+            if (getEntity)
+            {
+                CountMetric(metrics, CaptureMetric::EntityAttempted);
+                if (void* entity = getEntity(event); entity)
                 {
-                    record.RelatedEntityAddress =
-                        reinterpret_cast<std::uint64_t>(entity);
-                    record.Flags =
-                        record.Flags | RecordFlags::RelatedEntityAddress;
+                    record.RelatedEntityAddress = reinterpret_cast<std::uint64_t>(entity);
+                    record.Flags = record.Flags | RecordFlags::RelatedEntityAddress;
+                    CountMetric(metrics, CaptureMetric::EntityPresent);
                 }
             }
-
             if (detailedCapture)
             {
+                CountMetric(metrics, CaptureMetric::ArgumentsAttempted);
+                bool captured = false;
                 for (std::uint32_t count = 0; count <= ArgumentCapacity; ++count)
                 {
-                    if (!getArguments(
-                            event,
-                            record.Arguments.data(),
-                            static_cast<std::size_t>(count) *
-                                sizeof(std::uint64_t)))
-                    {
+                    record.Arguments.fill(0);
+                    if (!getArguments(event, record.Arguments.data(), static_cast<std::size_t>(count) * sizeof(std::uint64_t)))
                         continue;
-                    }
-
+                    std::ranges::fill(std::span(record.Arguments).subspan(count), std::uint64_t{0});
                     record.ArgumentCount = count;
                     record.Flags = record.Flags | RecordFlags::Arguments;
+                    captured = true;
+                    CountMetric(metrics, CaptureMetric::ArgumentsPresent);
+                    if (count == 0) CountMetric(metrics, CaptureMetric::ArgumentsEmpty);
                     break;
                 }
+                if (!captured)
+                {
+                    record.Arguments.fill(0);
+                    CountMetric(metrics, CaptureMetric::ArgumentsUnavailable);
+                }
             }
-
             CaptureDetailedProbe(record, group, event);
+            if (record.ProbeSize != 0) CountMetric(metrics, CaptureMetric::ProbePresent);
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
+            CountMetric(metrics, CaptureMetric::Fault);
             return;
         }
-
-        static_cast<void>(EventQueue::Instance().TryPush(record));
+        QueueProductionRecord(record, metrics);
     }
 
     [[nodiscard]] bool TryCaptureDamageContext(
@@ -1451,9 +1487,7 @@ namespace
 
         if (g_recentDamageContextCount == g_recentDamageContexts.size())
         {
-            std::ranges::shift_left(
-                g_recentDamageContexts,
-                1);
+            std::shift_left(g_recentDamageContexts.begin(), g_recentDamageContexts.end(), 1);
             --g_recentDamageContextCount;
         }
 
@@ -1486,7 +1520,7 @@ namespace
                 context.BaseDamage,
                 DamageMagnitudeSource::DamageProcess
             };
-            std::ranges::shift_left(
+            std::shift_left(
                 g_recentDamageContexts.begin() + index,
                 g_recentDamageContexts.begin() + g_recentDamageContextCount,
                 1);
@@ -1532,22 +1566,13 @@ namespace
         return record;
     }
 
-    void* HookReaction(void* group, void* event)
+    template<EventStream Stream>
+    void* HookReceiver(void* group, void* event)
     {
-        CaptureEvent(EventStream::Reaction, group, event);
-        return g_originals[0](group, event);
-    }
-
-    void* HookGroup(void* group, void* event)
-    {
-        CaptureEvent(EventStream::Group, group, event);
-        return g_originals[1](group, event);
-    }
-
-    void* HookGlobal(void* group, void* event)
-    {
-        CaptureEvent(EventStream::Global, group, event);
-        return g_originals[2](group, event);
+        constexpr auto index = std::to_underlying(Stream);
+        static_assert(index < g_originals.size());
+        CaptureEvent(Stream, group, event);
+        return g_originals[index].load(std::memory_order_acquire)(group, event);
     }
 
     void HookDamage(
@@ -1557,11 +1582,16 @@ namespace
         std::uint32_t time,
         bool state)
     {
-        g_originalDamage(victim, culprit, weapon, time, state);
-        EventRecord record = CreateDamageRecord(victim, culprit, weapon, time, state);
+        g_originalDamage.load(std::memory_order_acquire)(victim, culprit, weapon, time, state);
         if (GetStatus() == Status::Ready)
         {
-            static_cast<void>(EventQueue::Instance().TryPush(record));
+            auto* metrics = MetricsFor(EventStream::Damage);
+            CountMetric(metrics, CaptureMetric::Hits);
+            const auto record = CreateDamageRecord(victim, culprit, weapon, time, state);
+            CountMetric(metrics, CaptureMetric::Selected);
+            CountMetric(metrics, CaptureMetric::ArgumentsPresent);
+            if (victim) CountMetric(metrics, CaptureMetric::EntityPresent);
+            QueueProductionRecord(record, metrics);
         }
     }
 
@@ -1573,7 +1603,7 @@ namespace
         std::uintptr_t a5,
         std::uintptr_t a6)
     {
-        const bool result = g_originalDamageProcess(
+        const bool result = g_originalDamageProcess.load(std::memory_order_acquire)(
             damage,
             victim,
             a3,
@@ -1582,7 +1612,8 @@ namespace
             a6);
 
         DamageContext context{};
-        if (TryCaptureDamageContext(damage, victim, context))
+        if (GetStatus() == Status::Ready &&
+            g_optionalDamageEnabled.load(std::memory_order_acquire) && TryCaptureDamageContext(damage, victim, context))
         {
             RememberRecentDamageContext(context);
         }
@@ -1591,61 +1622,57 @@ namespace
 
 
     constexpr std::array<EventDispatch, 3> Hooks{
-        &HookReaction,
-        &HookGroup,
-        &HookGlobal
+        &HookReceiver<EventStream::Reaction>,
+        &HookReceiver<EventStream::Group>,
+        &HookReceiver<EventStream::Global>
     };
 
-    void RemoveCreatedHooks() noexcept
+    void AppendDynamicProbeControlEvent(const char* phase, std::uint32_t reason) noexcept;
+
+    template<class Dispatch>
+    [[nodiscard]] MH_STATUS CreateOwnedHook(void* target, Dispatch detour,
+        std::atomic<Dispatch>& original) noexcept
     {
-        for (void* target : g_targets)
+        if (!g_ownsMinHook || target == nullptr || g_ownedHookCount == g_ownedHooks.size() ||
+            std::ranges::contains(std::span(g_ownedHooks).first(g_ownedHookCount), target))
+            return MH_ERROR_UNSUPPORTED_FUNCTION;
+        void* trampoline{};
+        const auto status = MH_CreateHook(target, reinterpret_cast<void*>(detour), &trampoline);
+        if (status != MH_OK) return status;
+        g_ownedHooks[g_ownedHookCount++] = target;
+        if (trampoline == nullptr) return MH_ERROR_UNSUPPORTED_FUNCTION;
+        original.store(reinterpret_cast<Dispatch>(trampoline), std::memory_order_release);
+        return MH_OK;
+    }
+
+    void RollbackBeforePublication() noexcept
+    {
+        if (!g_ownsMinHook || g_hookPublicationAttempted) return;
+        for (auto& target : std::span(g_ownedHooks).first(g_ownedHookCount))
         {
-            if (target == nullptr)
-            {
-                continue;
-            }
-
-            static_cast<void>(MH_DisableHook(target));
-            static_cast<void>(MH_RemoveHook(target));
+            if (target == nullptr) continue;
+            const auto status = MH_RemoveHook(target);
+            AppendDynamicProbeControlEvent("rollback-disabled-hook", static_cast<std::uint32_t>(status));
+            if (status == MH_OK || status == MH_ERROR_NOT_CREATED) target = nullptr;
         }
-
-        if (g_damageTarget != nullptr)
-        {
-            static_cast<void>(MH_DisableHook(g_damageTarget));
-            static_cast<void>(MH_RemoveHook(g_damageTarget));
-        }
-
-        if (g_damageProcessTarget != nullptr)
-        {
-            static_cast<void>(MH_DisableHook(g_damageProcessTarget));
-            static_cast<void>(MH_RemoveHook(g_damageProcessTarget));
-        }
-
+        if (std::ranges::any_of(std::span(g_ownedHooks).first(g_ownedHookCount),
+                [](void* target) { return target != nullptr; })) return;
+        g_ownedHookCount = 0;
+        const auto status = MH_Uninitialize();
+        AppendDynamicProbeControlEvent("minhook-uninitialize-before-publication", static_cast<std::uint32_t>(status));
+        if (status == MH_OK) g_ownsMinHook = false;
     }
 
     void InstallOptionalDamageProcessHook() noexcept
     {
-        if (g_damageProcessTarget == nullptr)
-        {
-            return;
-        }
-
-        if (MH_CreateHook(
-                g_damageProcessTarget,
-                reinterpret_cast<void*>(&HookDamageProcess),
-                reinterpret_cast<void**>(&g_originalDamageProcess)) != MH_OK)
-        {
-            g_damageProcessTarget = nullptr;
-            g_originalDamageProcess = nullptr;
-            return;
-        }
-
-        if (MH_EnableHook(g_damageProcessTarget) != MH_OK)
-        {
-            static_cast<void>(MH_RemoveHook(g_damageProcessTarget));
-            g_damageProcessTarget = nullptr;
-            g_originalDamageProcess = nullptr;
-        }
+        if (g_damageProcessTarget == nullptr) return;
+        const auto created = CreateOwnedHook(g_damageProcessTarget,
+            &HookDamageProcess, g_originalDamageProcess);
+        AppendDynamicProbeControlEvent("optional-damage-create", static_cast<std::uint32_t>(created));
+        if (created != MH_OK) return;
+        const auto enabled = MH_EnableHook(g_damageProcessTarget);
+        g_optionalDamageEnabled.store(enabled == MH_OK, std::memory_order_release);
+        AppendDynamicProbeControlEvent("optional-damage-enable", static_cast<std::uint32_t>(enabled));
     }
 
     [[nodiscard]] bool ReadDynamicProbePointer(
@@ -1664,783 +1691,201 @@ namespace
             read == sizeof(value);
     }
 
-    void WriteDynamicProbeByte(std::byte* address, std::uint8_t value) noexcept
+    [[nodiscard]] bool ReadDynamicProbeImageBytes(
+        std::uintptr_t address, std::uintptr_t imageBase,
+        void* bytes, std::size_t size, bool executable) noexcept
     {
-        if (address == nullptr)
+        if (imageBase == 0 || address < imageBase || size == 0 ||
+            size > (std::numeric_limits<std::uintptr_t>::max)() - address)
+            return false;
+        for (auto cursor = address; cursor - address < size;)
         {
-            return;
+            MEMORY_BASIC_INFORMATION memory{};
+            if (VirtualQuery(reinterpret_cast<const void*>(cursor),
+                    &memory, sizeof(memory)) != sizeof(memory) ||
+                memory.AllocationBase != reinterpret_cast<void*>(imageBase) ||
+                memory.State != MEM_COMMIT ||
+                (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
+                return false;
+            const DWORD protection = memory.Protect & 0xFFu;
+            if (executable && protection != PAGE_EXECUTE &&
+                protection != PAGE_EXECUTE_READ &&
+                protection != PAGE_EXECUTE_READWRITE &&
+                protection != PAGE_EXECUTE_WRITECOPY)
+                return false;
+            const auto region = reinterpret_cast<std::uintptr_t>(memory.BaseAddress);
+            if (cursor < region || cursor - region >= memory.RegionSize)
+                return false;
+            cursor += std::min<std::size_t>(memory.RegionSize - (cursor - region),
+                size - (cursor - address));
         }
-        *reinterpret_cast<volatile std::uint8_t*>(address) = value;
-        static_cast<void>(FlushInstructionCache(GetCurrentProcess(), address, 1));
+        SIZE_T read{};
+        return ReadProcessMemory(GetCurrentProcess(),
+            reinterpret_cast<const void*>(address), bytes, size, &read) != FALSE &&
+            read == size;
     }
 
-    [[nodiscard]] DynamicProbePendingThread* FindDynamicProbePendingThread(
-        DWORD threadId,
-        bool claim) noexcept
+    [[nodiscard]] bool ReadDynamicProbeCodeBytes(
+        std::uintptr_t address, std::uintptr_t imageBase,
+        std::array<std::uint8_t, 16>& bytes) noexcept
     {
-        for (auto& pending : g_dynamicProbePendingThreads)
-        {
-            DWORD current = pending.ThreadId.load(std::memory_order_acquire);
-            if (current == threadId)
-            {
-                return &pending;
-            }
-            if (claim && current == 0)
-            {
-                DWORD expected{};
-                if (pending.ThreadId.compare_exchange_strong(
-                        expected,
-                        threadId,
-                        std::memory_order_acq_rel))
-                {
-                    return &pending;
-                }
-            }
-        }
-        return nullptr;
+        return ReadDynamicProbeImageBytes(address, imageBase,
+            bytes.data(), bytes.size(), true);
     }
 
-    void ResetDynamicProbeSessionData() noexcept
+    [[nodiscard]] MethodTrace::Result TraceDynamicProbeMethod(
+        std::uintptr_t address, std::uintptr_t imageBase) noexcept
     {
-        g_dynamicProbeHitCount.store(0, std::memory_order_release);
-        g_dynamicProbeRecordSequence.store(0, std::memory_order_release);
-        g_dynamicProbeWalkerHistorySequence.store(0, std::memory_order_release);
-        for (auto& site : g_dynamicProbeVirtualSites)
-        {
-            site.PreHits.store(0, std::memory_order_release);
-            site.PostHits.store(0, std::memory_order_release);
-        }
-        for (auto& site : g_dynamicProbeWalkerSites)
-        {
-            site.PreHits.store(0, std::memory_order_release);
-            site.PostHits.store(0, std::memory_order_release);
-        }
-        for (auto& pending : g_dynamicProbePendingThreads)
-        {
-            pending.ThreadId.store(0, std::memory_order_release);
-            pending.VirtualSiteIndex.store(0xFFFFFFFFu, std::memory_order_release);
-            pending.Event.store(0, std::memory_order_release);
-            pending.Vtable.store(0, std::memory_order_release);
-            pending.Target.store(0, std::memory_order_release);
-            pending.Rcx.store(0, std::memory_order_release);
-            pending.Rdx.store(0, std::memory_order_release);
-            pending.R8.store(0, std::memory_order_release);
-            pending.R9.store(0, std::memory_order_release);
-            pending.Rsp.store(0, std::memory_order_release);
-            pending.ReturnAddress.store(0, std::memory_order_release);
-        }
-        for (auto& identity : g_dynamicProbeEventIdentities)
-        {
-            identity.Event.store(0, std::memory_order_release);
-            identity.EventType.store(
-                DynamicProbeUnknownEventType,
-                std::memory_order_release);
-            identity.ThreadId.store(0, std::memory_order_release);
-            identity.Tick.store(0, std::memory_order_release);
-        }
-        for (auto& record : g_dynamicProbeRecords)
-        {
-            record.Sequence.store(0, std::memory_order_release);
-        }
-        for (auto& entry : g_dynamicProbeWalkerHistory)
-        {
-            entry.Sequence.store(0, std::memory_order_release);
-        }
-        g_dynamicProbeSessionStartTick.store(
-            GetTickCount64(),
-            std::memory_order_release);
+        return MethodTrace::Resolve(address,
+            [imageBase](std::uintptr_t at, void* bytes, std::size_t size) noexcept
+            { return ReadDynamicProbeImageBytes(at, imageBase, bytes, size, true); },
+            [imageBase](std::uintptr_t at, std::uintptr_t& value) noexcept
+            { return ReadDynamicProbeImageBytes(at, imageBase, &value, sizeof(value), false); });
     }
 
-    [[nodiscard]] bool AddDynamicProbeWritablePage(std::byte* address) noexcept
+    [[nodiscard]] std::array<char, 33> MethodBytesHex(
+        const std::array<std::uint8_t, 16>& bytes) noexcept
     {
-        SYSTEM_INFO info{};
-        GetSystemInfo(&info);
-        if (address == nullptr || info.dwPageSize == 0)
+        std::array<char, 33> hex{};
+        constexpr char digits[] = "0123456789ABCDEF";
+        for (std::size_t i = 0; i < bytes.size(); ++i)
         {
-            return false;
+            hex[i * 2] = digits[bytes[i] >> 4];
+            hex[i * 2 + 1] = digits[bytes[i] & 0x0Fu];
         }
-        const auto raw = reinterpret_cast<std::uintptr_t>(address);
-        const auto mask = static_cast<std::uintptr_t>(info.dwPageSize - 1);
-        void* page = reinterpret_cast<void*>(raw & ~mask);
-        const std::uint32_t count =
-            g_dynamicProbePageCount.load(std::memory_order_acquire);
-        for (std::uint32_t index = 0; index < count; ++index)
+        return hex;
+    }
+
+    void AppendMethodTrace(CEventGenerator::Configuration::DiagnosticWriter* file, const char* evidence,
+        std::uint64_t witness, std::uint32_t slot, std::uintptr_t target,
+        std::uintptr_t imageBase, const MethodTrace::Result& trace) noexcept
+    {
+        const auto rva = [imageBase](std::uintptr_t address) noexcept
         {
-            if (g_dynamicProbePages[index].Base == page)
-            {
-                return true;
-            }
-        }
-        if (count >= g_dynamicProbePages.size())
-        {
-            return false;
-        }
-        DWORD original{};
-        if (VirtualProtect(
-                page,
-                info.dwPageSize,
-                PAGE_EXECUTE_READWRITE,
-                &original) == FALSE)
-        {
-            return false;
-        }
-        g_dynamicProbePages[count] = DynamicProbePage{
-            page,
-            static_cast<std::size_t>(info.dwPageSize),
-            original
+            MEMORY_BASIC_INFORMATION info{};
+            return imageBase != 0 && address >= imageBase &&
+                VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == sizeof(info) &&
+                info.AllocationBase == reinterpret_cast<void*>(imageBase)
+                ? static_cast<unsigned long long>(address - imageBase) : 0ull;
         };
-        g_dynamicProbePageCount.store(count + 1, std::memory_order_release);
-        return true;
-    }
-
-    void RestoreDynamicProbePages() noexcept
-    {
-        const std::uint32_t count = g_dynamicProbePageCount.exchange(
-            0,
-            std::memory_order_acq_rel);
-        for (std::uint32_t index = 0; index < count; ++index)
+        const auto constant = MethodTrace::AnalyzeConstantReturn(trace);
+        CEventGenerator::Configuration::DiagnosticPrint(file,
+            "MethodResolution=1;Evidence=%s;Witness=%llu;Slot=0x%X;EntryRva=0x%llX;Stop=%u;BodyRva=0x%llX;Steps=%zu;BodyBytes=%s;ConstantKnown=%u;ConstantValue=%u;ReturnWidth=%u;ReturnTail=%u;CEventIdentity=unverified;HookAdmission=no\n",
+            evidence, static_cast<unsigned long long>(witness), slot, rva(target),
+            static_cast<unsigned>(trace.Reason), rva(trace.Body), trace.Count,
+            trace.Reason == MethodTrace::Stop::Body ? MethodBytesHex(trace.Bytes).data() : "",
+            constant ? 1u : 0u, constant ? constant->Value : 0u,
+            constant ? static_cast<unsigned>(constant->Width) : 0u,
+            constant ? static_cast<unsigned>(constant->Tail) : 0u);
+        for (std::size_t i = 0; i < trace.Count; ++i)
         {
-            DWORD ignored{};
-            static_cast<void>(VirtualProtect(
-                g_dynamicProbePages[index].Base,
-                g_dynamicProbePages[index].Size,
-                g_dynamicProbePages[index].OriginalProtect,
-                &ignored));
-            g_dynamicProbePages[index] = {};
+            const auto& step = trace.Steps[i];
+            CEventGenerator::Configuration::DiagnosticPrint(file,
+                "MethodResolutionStep=1;Evidence=%s;Witness=%llu;Slot=0x%X;Index=%zu;Rva=0x%llX;NextRva=0x%llX;Transfer=%u;Bytes=%s;CEventIdentity=unverified\n",
+                evidence, static_cast<unsigned long long>(witness), slot, i,
+                rva(step.Address), rva(step.Next), static_cast<unsigned>(step.Kind),
+                MethodBytesHex(step.Bytes).data());
         }
     }
 
-    [[nodiscard]] int FindDynamicProbeVirtualPreSite(
-        std::byte* address) noexcept
+    void LookupMainImageFunctionRange(
+        std::uintptr_t instruction,
+        std::uintptr_t imageBase,
+        std::uint32_t& beginRva,
+        std::uint32_t& endRva) noexcept
     {
-        const std::uint32_t count =
-            g_dynamicProbeVirtualSiteCount.load(std::memory_order_acquire);
-        for (std::uint32_t index = 0; index < count; ++index)
-        {
-            if (g_dynamicProbeVirtualSites[index].Pre == address)
-            {
-                return static_cast<int>(index);
-            }
-        }
-        return -1;
-    }
-
-    [[nodiscard]] int FindDynamicProbeVirtualPostSite(
-        std::byte* address) noexcept
-    {
-        const std::uint32_t count =
-            g_dynamicProbeVirtualSiteCount.load(std::memory_order_acquire);
-        for (std::uint32_t index = 0; index < count; ++index)
-        {
-            if (g_dynamicProbeVirtualSites[index].Post == address)
-            {
-                return static_cast<int>(index);
-            }
-        }
-        return -1;
-    }
-
-    [[nodiscard]] int FindDynamicProbeWalkerPreSite(
-        std::byte* address) noexcept
-    {
-        const std::uint32_t count =
-            g_dynamicProbeWalkerSiteCount.load(std::memory_order_acquire);
-        for (std::uint32_t index = 0; index < count; ++index)
-        {
-            if (g_dynamicProbeWalkerSites[index].Pre == address)
-            {
-                return static_cast<int>(index);
-            }
-        }
-        return -1;
-    }
-
-    [[nodiscard]] int FindDynamicProbeWalkerPostSite(
-        std::byte* address) noexcept
-    {
-        const std::uint32_t count =
-            g_dynamicProbeWalkerSiteCount.load(std::memory_order_acquire);
-        for (std::uint32_t index = 0; index < count; ++index)
-        {
-            if (g_dynamicProbeWalkerSites[index].Post == address)
-            {
-                return static_cast<int>(index);
-            }
-        }
-        return -1;
-    }
-
-    [[nodiscard]] bool DynamicProbeEndpointInUse(
-        std::byte* address,
-        std::uint32_t virtualCount,
-        std::uint32_t walkerCount) noexcept
-    {
-        if (address == nullptr)
-        {
-            return true;
-        }
-        for (std::uint32_t index = 0; index < virtualCount; ++index)
-        {
-            if (g_dynamicProbeVirtualSites[index].Pre == address ||
-                g_dynamicProbeVirtualSites[index].Post == address)
-            {
-                return true;
-            }
-        }
-        for (std::uint32_t index = 0; index < walkerCount; ++index)
-        {
-            if (g_dynamicProbeWalkerSites[index].Pre == address ||
-                g_dynamicProbeWalkerSites[index].Post == address)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    [[nodiscard]] std::uint32_t DynamicProbeArgumentMask(
-        std::uint64_t event,
-        std::uint64_t rcx,
-        std::uint64_t rdx,
-        std::uint64_t r8,
-        std::uint64_t r9) noexcept
-    {
-        if (event == 0)
-        {
-            return 0;
-        }
-        std::uint32_t mask{};
-        if (rcx == event)
-        {
-            mask |= 1u << 0;
-        }
-        if (rdx == event)
-        {
-            mask |= 1u << 1;
-        }
-        if (r8 == event)
-        {
-            mask |= 1u << 2;
-        }
-        if (r9 == event)
-        {
-            mask |= 1u << 3;
-        }
-        return mask;
-    }
-
-    void RememberDynamicProbeEvent(
-        std::uint64_t event,
-        std::uint32_t eventType,
-        DWORD threadId,
-        std::uint64_t tick) noexcept
-    {
-        if (event == 0 || eventType == DynamicProbeUnknownEventType)
+        beginRva = 0u;
+        endRva = 0u;
+        if (imageBase == 0u || instruction < imageBase ||
+            instruction - imageBase >
+                std::numeric_limits<std::uint32_t>::max())
         {
             return;
         }
-        const std::size_t index =
-            static_cast<std::size_t>((event >> 4u) %
-                DynamicProbeEventIdentityCapacity);
-        auto& identity = g_dynamicProbeEventIdentities[index];
-        identity.EventType.store(eventType, std::memory_order_relaxed);
-        identity.ThreadId.store(threadId, std::memory_order_relaxed);
-        identity.Tick.store(tick, std::memory_order_relaxed);
-        identity.Event.store(event, std::memory_order_release);
-    }
-
-    [[nodiscard]] std::uint32_t ResolveDynamicProbeEventType(
-        std::uint64_t event) noexcept
-    {
-        if (event == 0)
+        DWORD64 functionImageBase{};
+        const auto function = RtlLookupFunctionEntry(
+            static_cast<DWORD64>(instruction), &functionImageBase, nullptr);
+        if (function != nullptr && functionImageBase == imageBase &&
+            function->BeginAddress <= instruction - imageBase &&
+            instruction - imageBase < function->EndAddress)
         {
-            return DynamicProbeUnknownEventType;
-        }
-        const std::size_t index =
-            static_cast<std::size_t>((event >> 4u) %
-                DynamicProbeEventIdentityCapacity);
-        const auto& identity = g_dynamicProbeEventIdentities[index];
-        if (identity.Event.load(std::memory_order_acquire) != event)
-        {
-            return DynamicProbeUnknownEventType;
-        }
-        return identity.EventType.load(std::memory_order_acquire);
-    }
-
-    void RememberDynamicProbeWalkerHistory(
-        std::uint32_t walkerIndex,
-        DWORD threadId,
-        const CONTEXT& context,
-        std::uint64_t returnAddress) noexcept
-    {
-        const std::uint64_t sequence =
-            g_dynamicProbeWalkerHistorySequence.fetch_add(
-                1,
-                std::memory_order_acq_rel) + 1;
-        auto& entry = g_dynamicProbeWalkerHistory[
-            static_cast<std::size_t>(
-                (sequence - 1) % DynamicProbeWalkerHistoryCapacity)];
-        entry.Sequence.store(0, std::memory_order_release);
-        entry.Tick.store(GetTickCount64(), std::memory_order_relaxed);
-        entry.ThreadId.store(threadId, std::memory_order_relaxed);
-        entry.WalkerRva.store(
-            g_dynamicProbeWalkerSites[walkerIndex].WalkerRva,
-            std::memory_order_relaxed);
-        entry.Rcx.store(context.Rcx, std::memory_order_relaxed);
-        entry.Rdx.store(context.Rdx, std::memory_order_relaxed);
-        entry.R8.store(context.R8, std::memory_order_relaxed);
-        entry.R9.store(context.R9, std::memory_order_relaxed);
-        entry.Rsp.store(context.Rsp, std::memory_order_relaxed);
-        entry.ReturnAddress.store(returnAddress, std::memory_order_relaxed);
-        entry.Sequence.store(sequence, std::memory_order_release);
-        g_dynamicProbeHitCount.fetch_add(1, std::memory_order_acq_rel);
-    }
-
-    void PublishDynamicProbeCorrelatedWalkerRecord(
-        const DynamicProbeWalkerHistoryEntry& entry,
-        std::uint64_t event,
-        std::uint32_t eventType,
-        std::uint32_t eventArgumentMask) noexcept
-    {
-        const std::uint64_t sequence =
-            g_dynamicProbeRecordSequence.fetch_add(
-                1,
-                std::memory_order_acq_rel) + 1;
-        auto& record = g_dynamicProbeRecords[
-            static_cast<std::size_t>(
-                (sequence - 1) % DynamicProbeRecordCapacity)];
-        record.Sequence.store(0, std::memory_order_release);
-        record.Tick.store(
-            entry.Tick.load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-        record.ThreadId.store(
-            entry.ThreadId.load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-        record.Kind.store(
-            static_cast<std::uint32_t>(DynamicProbeRecordKind::WalkerEntry),
-            std::memory_order_relaxed);
-        record.WalkerRva.store(
-            entry.WalkerRva.load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-        record.CallsiteRva.store(0, std::memory_order_relaxed);
-        record.SlotOffset.store(0, std::memory_order_relaxed);
-        record.EventType.store(eventType, std::memory_order_relaxed);
-        record.EventArgumentMask.store(
-            eventArgumentMask,
-            std::memory_order_relaxed);
-        record.Event.store(event, std::memory_order_relaxed);
-        record.Vtable.store(0, std::memory_order_relaxed);
-        record.Target.store(0, std::memory_order_relaxed);
-        record.Rcx.store(
-            entry.Rcx.load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-        record.Rdx.store(
-            entry.Rdx.load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-        record.R8.store(
-            entry.R8.load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-        record.R9.store(
-            entry.R9.load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-        record.Rsp.store(
-            entry.Rsp.load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-        record.ReturnAddress.store(
-            entry.ReturnAddress.load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-        record.ReturnValue.store(0, std::memory_order_relaxed);
-        record.Sequence.store(sequence, std::memory_order_release);
-    }
-
-    void CorrelateDynamicProbeWalkerHistory(
-        std::uint64_t event,
-        std::uint32_t eventType,
-        DWORD threadId,
-        std::uint64_t tick) noexcept
-    {
-        if (event == 0 || eventType == DynamicProbeUnknownEventType)
-        {
-            return;
-        }
-        const std::uint64_t total =
-            g_dynamicProbeWalkerHistorySequence.load(
-                std::memory_order_acquire);
-        if (total == 0)
-        {
-            return;
-        }
-        const std::uint64_t lower =
-            total > DynamicProbeCorrelationHistoryLimit
-                ? total - DynamicProbeCorrelationHistoryLimit + 1
-                : 1;
-        std::array<
-            std::uint64_t,
-            DynamicProbeCorrelationMatchCapacity> matches{};
-        std::size_t matchCount{};
-        for (std::uint64_t sequence = total;
-             sequence >= lower;
-             --sequence)
-        {
-            const auto& entry = g_dynamicProbeWalkerHistory[
-                static_cast<std::size_t>(
-                    (sequence - 1) % DynamicProbeWalkerHistoryCapacity)];
-            if (entry.Sequence.load(std::memory_order_acquire) != sequence)
-            {
-                if (sequence == lower)
-                {
-                    break;
-                }
-                continue;
-            }
-            if (entry.ThreadId.load(std::memory_order_relaxed) != threadId)
-            {
-                if (sequence == lower)
-                {
-                    break;
-                }
-                continue;
-            }
-            const std::uint64_t entryTick =
-                entry.Tick.load(std::memory_order_relaxed);
-            if (entryTick > tick)
-            {
-                if (sequence == lower)
-                {
-                    break;
-                }
-                continue;
-            }
-            if (tick - entryTick > DynamicProbeCorrelationWindowMs)
-            {
-                break;
-            }
-            const std::uint32_t mask = DynamicProbeArgumentMask(
-                event,
-                entry.Rcx.load(std::memory_order_relaxed),
-                entry.Rdx.load(std::memory_order_relaxed),
-                entry.R8.load(std::memory_order_relaxed),
-                entry.R9.load(std::memory_order_relaxed));
-            if (mask != 0 && matchCount < matches.size())
-            {
-                matches[matchCount++] = sequence;
-            }
-            if (sequence == lower)
-            {
-                break;
-            }
-        }
-        while (matchCount > 0)
-        {
-            const std::uint64_t sequence = matches[--matchCount];
-            const auto& entry = g_dynamicProbeWalkerHistory[
-                static_cast<std::size_t>(
-                    (sequence - 1) % DynamicProbeWalkerHistoryCapacity)];
-            if (entry.Sequence.load(std::memory_order_acquire) != sequence)
-            {
-                continue;
-            }
-            const std::uint32_t mask = DynamicProbeArgumentMask(
-                event,
-                entry.Rcx.load(std::memory_order_relaxed),
-                entry.Rdx.load(std::memory_order_relaxed),
-                entry.R8.load(std::memory_order_relaxed),
-                entry.R9.load(std::memory_order_relaxed));
-            if (mask != 0)
-            {
-                PublishDynamicProbeCorrelatedWalkerRecord(
-                    entry,
-                    event,
-                    eventType,
-                    mask);
-            }
+            beginRva = function->BeginAddress;
+            endRva = function->EndAddress;
         }
     }
 
-    void PublishDynamicProbeVirtualRecord(
-        std::uint32_t siteIndex,
-        DWORD threadId,
-        std::uint32_t eventType,
-        std::uint64_t returnValue,
-        const DynamicProbePendingThread* pending) noexcept
+    [[nodiscard]] std::uint32_t ClassifyVtablePredecessor(
+        std::uintptr_t vtable,
+        std::uintptr_t imageBase,
+        std::uint32_t& predecessorRva) noexcept
     {
-        const std::uint64_t sequence =
-            g_dynamicProbeRecordSequence.fetch_add(
-                1,
-                std::memory_order_acq_rel) + 1;
-        auto& record = g_dynamicProbeRecords[
-            static_cast<std::size_t>(
-                (sequence - 1) % DynamicProbeRecordCapacity)];
-        record.Sequence.store(0, std::memory_order_release);
-        const std::uint64_t tick = GetTickCount64();
-        record.Tick.store(tick, std::memory_order_relaxed);
-        record.ThreadId.store(threadId, std::memory_order_relaxed);
-        record.Kind.store(
-            static_cast<std::uint32_t>(DynamicProbeRecordKind::VirtualCall),
-            std::memory_order_relaxed);
-        record.WalkerRva.store(
-            g_dynamicProbeVirtualSites[siteIndex].WalkerRva,
-            std::memory_order_relaxed);
-        record.CallsiteRva.store(
-            g_dynamicProbeVirtualSites[siteIndex].CallsiteRva,
-            std::memory_order_relaxed);
-        record.SlotOffset.store(
-            g_dynamicProbeVirtualSites[siteIndex].SlotOffset,
-            std::memory_order_relaxed);
-        record.EventType.store(eventType, std::memory_order_relaxed);
-        record.ReturnValue.store(returnValue, std::memory_order_relaxed);
-        if (pending != nullptr)
+        predecessorRva = 0u;
+        std::uintptr_t predecessor{};
+        if (vtable < sizeof(std::uintptr_t) ||
+            !ReadDynamicProbePointer(
+                vtable - sizeof(std::uintptr_t), predecessor))
         {
-            const std::uint64_t event =
-                pending->Event.load(std::memory_order_relaxed);
-            record.Event.store(event, std::memory_order_relaxed);
-            record.Vtable.store(
-                pending->Vtable.load(std::memory_order_relaxed),
-                std::memory_order_relaxed);
-            record.Target.store(
-                pending->Target.load(std::memory_order_relaxed),
-                std::memory_order_relaxed);
-            record.Rcx.store(
-                pending->Rcx.load(std::memory_order_relaxed),
-                std::memory_order_relaxed);
-            record.Rdx.store(
-                pending->Rdx.load(std::memory_order_relaxed),
-                std::memory_order_relaxed);
-            record.R8.store(
-                pending->R8.load(std::memory_order_relaxed),
-                std::memory_order_relaxed);
-            record.R9.store(
-                pending->R9.load(std::memory_order_relaxed),
-                std::memory_order_relaxed);
-            record.Rsp.store(
-                pending->Rsp.load(std::memory_order_relaxed),
-                std::memory_order_relaxed);
-            record.ReturnAddress.store(
-                pending->ReturnAddress.load(std::memory_order_relaxed),
-                std::memory_order_relaxed);
-            record.EventArgumentMask.store(
-                DynamicProbeArgumentMask(
-                    event,
-                    pending->Rcx.load(std::memory_order_relaxed),
-                    pending->Rdx.load(std::memory_order_relaxed),
-                    pending->R8.load(std::memory_order_relaxed),
-                    pending->R9.load(std::memory_order_relaxed)),
-                std::memory_order_relaxed);
+            return 0u;
         }
-        else
+        if (predecessor == 0u)
         {
-            record.Event.store(0, std::memory_order_relaxed);
-            record.Vtable.store(0, std::memory_order_relaxed);
-            record.Target.store(0, std::memory_order_relaxed);
-            record.Rcx.store(0, std::memory_order_relaxed);
-            record.Rdx.store(0, std::memory_order_relaxed);
-            record.R8.store(0, std::memory_order_relaxed);
-            record.R9.store(0, std::memory_order_relaxed);
-            record.Rsp.store(0, std::memory_order_relaxed);
-            record.ReturnAddress.store(0, std::memory_order_relaxed);
-            record.EventArgumentMask.store(0, std::memory_order_relaxed);
+            return 1u;
         }
-        record.Sequence.store(sequence, std::memory_order_release);
-        g_dynamicProbeHitCount.fetch_add(1, std::memory_order_acq_rel);
+        MEMORY_BASIC_INFORMATION memory{};
+        if (VirtualQuery(reinterpret_cast<const void*>(predecessor),
+                &memory, sizeof(memory)) != sizeof(memory) ||
+            memory.AllocationBase != reinterpret_cast<void*>(imageBase))
+        {
+            return 4u;
+        }
+        if (predecessor >= imageBase &&
+            predecessor - imageBase <=
+                std::numeric_limits<std::uint32_t>::max())
+        {
+            predecessorRva = static_cast<std::uint32_t>(
+                predecessor - imageBase);
+        }
+        std::array<std::uint8_t, 16> bytes{};
+        return ReadDynamicProbeCodeBytes(predecessor, imageBase, bytes)
+            ? 2u : 3u;
     }
 
-    LONG CALLBACK DynamicProbeExceptionHandler(
-        EXCEPTION_POINTERS* exceptionInfo) noexcept
+    void RememberEnhancedVtableLayout(
+        EnhancedVtableLayoutSurvey& layout,
+        std::uint32_t vtableRva,
+        std::uint32_t typeValue,
+        std::uint32_t argumentsShape,
+        std::uintptr_t imageBase) noexcept
     {
-#if defined(_M_X64) || defined(__x86_64__)
-        if (exceptionInfo == nullptr ||
-            exceptionInfo->ExceptionRecord == nullptr ||
-            exceptionInfo->ContextRecord == nullptr ||
-            !g_dynamicProbeActive.load(std::memory_order_acquire))
+        if (layout.Matches == 0u)
         {
-            return EXCEPTION_CONTINUE_SEARCH;
+            layout.FirstVtableRva = vtableRva;
+            layout.FirstType = typeValue;
         }
-        CONTEXT* context = exceptionInfo->ContextRecord;
-        if (exceptionInfo->ExceptionRecord->ExceptionCode !=
-            EXCEPTION_BREAKPOINT)
+        ++layout.Matches;
+        layout.LastVtableRva = vtableRva;
+        ++layout.ArgumentsShapeMatches[argumentsShape];
+        if (argumentsShape == 1u &&
+            layout.FirstTrueVtableRva == 0u)
         {
-            return EXCEPTION_CONTINUE_SEARCH;
+            layout.FirstTrueVtableRva = vtableRva;
+            layout.FirstTrueType = typeValue;
         }
-        auto* address = reinterpret_cast<std::byte*>(
-            exceptionInfo->ExceptionRecord->ExceptionAddress);
-        const DWORD threadId = GetCurrentThreadId();
-
-        const int virtualPreIndex =
-            FindDynamicProbeVirtualPreSite(address);
-        if (virtualPreIndex >= 0)
+        if (std::binary_search(DynamicProbeTaskLikeTypes.begin(),
+                DynamicProbeTaskLikeTypes.end(), typeValue))
         {
-            const auto index =
-                static_cast<std::uint32_t>(virtualPreIndex);
-            auto& site = g_dynamicProbeVirtualSites[index];
-            site.PreHits.fetch_add(1, std::memory_order_acq_rel);
-            DynamicProbePendingThread* pending =
-                FindDynamicProbePendingThread(threadId, true);
-            if (pending != nullptr)
-            {
-                std::uintptr_t vtable{};
-                std::uintptr_t target{};
-                std::uintptr_t returnAddress{};
-                static_cast<void>(ReadDynamicProbePointer(
-                    static_cast<std::uintptr_t>(context->Rcx),
-                    vtable));
-                if (vtable != 0)
-                {
-                    static_cast<void>(ReadDynamicProbePointer(
-                        vtable + site.SlotOffset,
-                        target));
-                }
-                static_cast<void>(ReadDynamicProbePointer(
-                    static_cast<std::uintptr_t>(context->Rsp),
-                    returnAddress));
-                pending->Event.store(
-                    context->Rcx,
-                    std::memory_order_relaxed);
-                pending->Vtable.store(
-                    vtable,
-                    std::memory_order_relaxed);
-                pending->Target.store(
-                    target,
-                    std::memory_order_relaxed);
-                pending->Rcx.store(
-                    context->Rcx,
-                    std::memory_order_relaxed);
-                pending->Rdx.store(
-                    context->Rdx,
-                    std::memory_order_relaxed);
-                pending->R8.store(
-                    context->R8,
-                    std::memory_order_relaxed);
-                pending->R9.store(
-                    context->R9,
-                    std::memory_order_relaxed);
-                pending->Rsp.store(
-                    context->Rsp,
-                    std::memory_order_relaxed);
-                pending->ReturnAddress.store(
-                    returnAddress,
-                    std::memory_order_relaxed);
-                pending->VirtualSiteIndex.store(
-                    index,
-                    std::memory_order_release);
-            }
-            WriteDynamicProbeByte(site.Post, DynamicProbeBreakpoint);
-            WriteDynamicProbeByte(site.Pre, site.PreOriginal);
-            context->Rip = reinterpret_cast<DWORD64>(site.Pre);
-            return EXCEPTION_CONTINUE_EXECUTION;
+            ++layout.TaskEnumCollisions;
         }
-
-        const int virtualPostIndex =
-            FindDynamicProbeVirtualPostSite(address);
-        if (virtualPostIndex >= 0)
+        std::uint32_t predecessorRva{};
+        const auto predecessorKind = ClassifyVtablePredecessor(
+            imageBase + vtableRva, imageBase, predecessorRva);
+        ++layout.PredecessorKinds[predecessorKind];
+        if ((predecessorKind == 1u || predecessorKind == 3u) &&
+            layout.FirstBoundaryVtableRva == 0u)
         {
-            const auto index =
-                static_cast<std::uint32_t>(virtualPostIndex);
-            auto& site = g_dynamicProbeVirtualSites[index];
-            site.PostHits.fetch_add(1, std::memory_order_acq_rel);
-            DynamicProbePendingThread* pending =
-                FindDynamicProbePendingThread(threadId, true);
-            const DynamicProbePendingThread* recordPending =
-                pending != nullptr &&
-                pending->VirtualSiteIndex.load(std::memory_order_acquire) ==
-                    index
-                    ? pending
-                    : nullptr;
-            std::uint32_t eventType = DynamicProbeUnknownEventType;
-            bool publish{};
-            if (site.SlotOffset == DynamicProbeEventTypeSlotOffset)
-            {
-                eventType = static_cast<std::uint32_t>(context->Rax);
-                publish = recordPending != nullptr;
-                if (publish && eventType != DynamicProbeUnknownEventType)
-                {
-                    const std::uint64_t event =
-                        recordPending->Event.load(std::memory_order_relaxed);
-                    const std::uint64_t tick = GetTickCount64();
-                    RememberDynamicProbeEvent(
-                        event,
-                        eventType,
-                        threadId,
-                        tick);
-                    CorrelateDynamicProbeWalkerHistory(
-                        event,
-                        eventType,
-                        threadId,
-                        tick);
-                }
-            }
-            else if (recordPending != nullptr)
-            {
-                eventType = ResolveDynamicProbeEventType(
-                    recordPending->Event.load(std::memory_order_relaxed));
-                publish = eventType != DynamicProbeUnknownEventType;
-            }
-            if (publish)
-            {
-                PublishDynamicProbeVirtualRecord(
-                    index,
-                    threadId,
-                    eventType,
-                    context->Rax,
-                    recordPending);
-            }
-            else
-            {
-                g_dynamicProbeHitCount.fetch_add(
-                    1,
-                    std::memory_order_acq_rel);
-            }
-            if (pending != nullptr)
-            {
-                pending->VirtualSiteIndex.store(
-                    0xFFFFFFFFu,
-                    std::memory_order_release);
-            }
-            WriteDynamicProbeByte(site.Pre, DynamicProbeBreakpoint);
-            WriteDynamicProbeByte(site.Post, site.PostOriginal);
-            context->Rip = reinterpret_cast<DWORD64>(site.Post);
-            return EXCEPTION_CONTINUE_EXECUTION;
+            layout.FirstBoundaryVtableRva = vtableRva;
+            layout.FirstBoundaryType = typeValue;
         }
-
-        const int walkerPreIndex =
-            FindDynamicProbeWalkerPreSite(address);
-        if (walkerPreIndex >= 0)
-        {
-            const auto index =
-                static_cast<std::uint32_t>(walkerPreIndex);
-            auto& site = g_dynamicProbeWalkerSites[index];
-            site.PreHits.fetch_add(1, std::memory_order_acq_rel);
-            std::uintptr_t returnAddress{};
-            static_cast<void>(ReadDynamicProbePointer(
-                static_cast<std::uintptr_t>(context->Rsp),
-                returnAddress));
-            RememberDynamicProbeWalkerHistory(
-                index,
-                threadId,
-                *context,
-                returnAddress);
-            WriteDynamicProbeByte(site.Post, DynamicProbeBreakpoint);
-            WriteDynamicProbeByte(site.Pre, site.PreOriginal);
-            context->Rip = reinterpret_cast<DWORD64>(site.Pre);
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-
-        const int walkerPostIndex =
-            FindDynamicProbeWalkerPostSite(address);
-        if (walkerPostIndex >= 0)
-        {
-            const auto index =
-                static_cast<std::uint32_t>(walkerPostIndex);
-            auto& site = g_dynamicProbeWalkerSites[index];
-            site.PostHits.fetch_add(1, std::memory_order_acq_rel);
-            WriteDynamicProbeByte(site.Pre, DynamicProbeBreakpoint);
-            WriteDynamicProbeByte(site.Post, site.PostOriginal);
-            context->Rip = reinterpret_cast<DWORD64>(site.Post);
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-#else
-        static_cast<void>(exceptionInfo);
-#endif
-        return EXCEPTION_CONTINUE_SEARCH;
     }
 
     void WriteLocatorSnapshot(const EventLocatorResult& located) noexcept
@@ -2457,6 +1902,7 @@ namespace
         {
             return;
         }
+        const auto executablePath = path;
         wchar_t* slash = wcsrchr(path.data(), L'\\');
         wchar_t* slash2 = wcsrchr(path.data(), L'/');
         if (slash2 != nullptr && (slash == nullptr || slash2 > slash))
@@ -2475,17 +1921,16 @@ namespace
             return;
         }
 
-        std::FILE* file{};
-        if (_wfopen_s(&file, path.data(), L"wb") != 0 || file == nullptr)
+        CEventGenerator::Configuration::DiagnosticWriter* file{};
+        if ((file = CEventGenerator::Configuration::OpenDiagnostic()) == nullptr)
         {
             return;
         }
         const auto& d = located.Diagnostics;
         SYSTEMTIME localTime{};
         GetLocalTime(&localTime);
-        std::fprintf(file,
-            "CEventGenerator v6r11 - locator snapshot "
-            "started=%04u-%02u-%02uT%02u:%02u:%02u.%03u (local)\n",
+        CEventGenerator::Configuration::DiagnosticPrint(file,
+            "%04u-%02u-%02uT%02u:%02u:%02u.%03u (local) - CEventGenerator locator snapshot\n",
             static_cast<unsigned int>(localTime.wYear),
             static_cast<unsigned int>(localTime.wMonth),
             static_cast<unsigned int>(localTime.wDay),
@@ -2493,19 +1938,353 @@ namespace
             static_cast<unsigned int>(localTime.wMinute),
             static_cast<unsigned int>(localTime.wSecond),
             static_cast<unsigned int>(localTime.wMilliseconds));
-        std::fprintf(file, "edition=%u build=%u state=%u failure=%u\n",
+        DWORD versionHandle{};
+        const DWORD versionSize =
+            GetFileVersionInfoSizeW(executablePath.data(), &versionHandle);
+        if (versionSize != 0)
+        {
+            std::unique_ptr<std::byte[]> versionData{
+                new (std::nothrow) std::byte[versionSize]};
+            if (versionData != nullptr && GetFileVersionInfoW(
+                    executablePath.data(), 0, versionSize,
+                    versionData.get()) != FALSE)
+            {
+                VS_FIXEDFILEINFO* fixed{};
+                UINT fixedSize{};
+                if (VerQueryValueW(
+                        versionData.get(), L"\\",
+                        reinterpret_cast<void**>(&fixed), &fixedSize) != FALSE &&
+                    fixed != nullptr && fixedSize >= sizeof(VS_FIXEDFILEINFO))
+                {
+                    CEventGenerator::Configuration::DiagnosticPrint(file,
+                        "executable-version=%u.%u.%u.%u\n",
+                        static_cast<unsigned int>(
+                            HIWORD(fixed->dwFileVersionMS)),
+                        static_cast<unsigned int>(
+                            LOWORD(fixed->dwFileVersionMS)),
+                        static_cast<unsigned int>(
+                            HIWORD(fixed->dwFileVersionLS)),
+                        static_cast<unsigned int>(
+                            LOWORD(fixed->dwFileVersionLS)));
+                }
+            }
+        }
+        CEventGenerator::Configuration::DiagnosticPrint(file, "locator-revision=%u\n", LocatorRevision);
+        CEventGenerator::Configuration::DiagnosticPrint(file, "edition=%u build=%u state=%u failure=%u\n",
             std::to_underlying(located.Targets.Edition),
             located.Targets.GameBuild, std::to_underlying(located.State),
             std::to_underlying(d.Failure));
-        std::fprintf(file, "receiver-shapes: ped=%u global=%u damage-pattern=%u\n",
+        if (d.FocusedAttempted)
+        {
+            CEventGenerator::Configuration::DiagnosticPrint(file, "focused-resolution: admitted=%u blockers=0x%X coverage-limited=%u family-mask=0x%X receiver-matches=%u,%u,%u receiver-rvas=0x%X,0x%X,0x%X helpers=0x%X,0x%X damage-profiles=%u (blockers:1=receiver-profile 2=helper-profile-or-target 4=receiver-semantics 8=family 16=damage-profile 32=type-anchor 64=coverage 128=live-recheck)\n",
+                d.FocusedAdmitted ? 1u : 0u, d.FocusedBlockers, d.FocusedCoverageLimited ? 1u : 0u,
+                d.FocusedFamilyMask, d.FocusedReceiverMatches[0], d.FocusedReceiverMatches[1], d.FocusedReceiverMatches[2],
+                d.FocusedReceivers[0], d.FocusedReceivers[1], d.FocusedReceivers[2],
+                d.FocusedHelpers[0], d.FocusedHelpers[1], d.FocusedDamageProfiles);
+            CEventGenerator::Configuration::DiagnosticPrint(file, "focused-coverage: reasons=0x%X unreadable-profile-frames=%u diagnostic-limited=%u live-recheck-attempted=%u live-recheck-passed=%u (reasons:1=runtime-table 2=snapshot 4=profile-frame-unreadable)\n",
+                d.FocusedCoverageReasons, d.FocusedUnreadableProfileFrames, d.FocusedDiagnosticLimited ? 1u : 0u,
+                d.FocusedLiveRecheckAttempted ? 1u : 0u, d.FocusedLiveRecheckPassed ? 1u : 0u);
+            CEventGenerator::Configuration::DiagnosticPrint(file, "focused-damage-contract: raw-matches=%u entry=0x%X record-callee=0x%X reference-helper=0x%X direct-mask=0x%X forwarded-mask=0x%X evidence=0x%X (evidence:1=wrapper-abi 2=shared-reference-edges 4=record-profile 8=dependency-coverage)\n",
+                d.FocusedDamageRawMatches, d.FocusedDamageEntry, d.FocusedDamageRecord,
+                d.FocusedReferenceHelper, d.FocusedDamageDirectMask, d.FocusedDamageForwardMask, d.FocusedDamageEvidenceMask);
+            CEventGenerator::Configuration::DiagnosticPrint(file, "focused-damage-dependencies: missing=0x%X targets=0x%X,0x%X,0x%X,0x%X,0x%X,0x%X (bit indexes correspond to targets)\n",
+                d.FocusedMissingDependencies, d.FocusedDamageCallTargets[0], d.FocusedDamageCallTargets[1],
+                d.FocusedDamageCallTargets[2], d.FocusedDamageCallTargets[3], d.FocusedDamageCallTargets[4], d.FocusedDamageCallTargets[5]);
+            CEventGenerator::Configuration::DiagnosticPrint(file, "focused-leaf-recheck: failure-mask=0x%X\n", d.FocusedLeafLiveFailureMask);
+            for (std::size_t i = 0; i < d.FocusedDependencies.size(); ++i)
+            {
+                const auto& dependency = d.FocusedDependencies[i];
+                if (!dependency.EntryRva) continue;
+                CEventGenerator::Configuration::DiagnosticPrint(file, "focused-dependency: index=%zu entry=0x%X end=0x%X kind=%u failure=%u recheck-failure=%u slot=0x%X target=0x%llX allocation=0x%llX protection=0x%X memory-type=0x%X memory-state=0x%X target-prefix-length=%u target-prefix=",
+                    i, dependency.EntryRva, dependency.EndRva, std::to_underlying(dependency.Kind),
+                    std::to_underlying(dependency.Failure), std::to_underlying(dependency.RecheckFailure),
+                    dependency.SlotRva, static_cast<unsigned long long>(dependency.Target),
+                    static_cast<unsigned long long>(dependency.TargetAllocation), dependency.TargetProtection,
+                    dependency.TargetMemoryType, dependency.TargetMemoryState, dependency.TargetBytesRead);
+                for (const auto byte : std::span(dependency.TargetPrefix).first(
+                    std::min<std::size_t>(dependency.TargetBytesRead, dependency.TargetPrefix.size())))
+                    CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", static_cast<unsigned>(byte));
+                CEventGenerator::Configuration::DiagnosticPrint(file, " (kind:0=unknown 1=runtime-frame 2=conditional-tail; failure:0=none 1=invalid-entry 2=invalid-frame 3=unreadable-code 4=missing-metadata 5=metadata-conflict 6=tail-shape 7=slot-range 8=slot-unreadable 9=target-not-executable-image 10=target-unreadable 11=slot-changed 12=code-changed 13=target-changed 14=tail-cycle 15=pair-conflict)\n");
+            }
+            CEventGenerator::Configuration::DiagnosticPrint(file, "focused-reverse: frames=%u single=%u both=%u analyzed=%u shown=%u scope=raw-E8-seeds-then-CFG;damage-profile=normalized-known-Enhanced-wrapper;diagnostic-only\n",
+                d.FocusedReverseFrames, d.FocusedReverseSingle, d.FocusedReverseBoth,
+                d.FocusedReverseAnalyzed, d.FocusedDamageShown);
+            for (const auto& candidate : std::span(d.FocusedDamage).first(
+                std::min<std::size_t>(d.FocusedDamageShown, d.FocusedDamage.size())))
+            {
+                const auto& e = candidate.Endpoint;
+                CEventGenerator::Configuration::DiagnosticPrint(file, "focused-damage: entry=0x%X helper-a=%u helper-b=%u profile=%u score=%u instructions=%u unknown-exits=%u cross-edges=%u returns=%u argument-mask=0x%X wide-mask=0x%X narrow-mask=0x%X scalar-dereference-mask=0x%X higher-stack-loads=%u calls=%u resolved=%u budget=%u identity=unverified\n",
+                    e.EntryRva, candidate.HelperACalls, candidate.HelperBCalls, candidate.ProfileMatch ? 1u : 0u,
+                    e.Score, e.Instructions, e.UnknownExits, e.CrossEdges, e.Returns,
+                    e.ArgumentMask, e.WideArgumentMask, e.NarrowArgumentMask, e.ScalarDereferenceMask,
+                    e.HigherStackLoads, e.DirectCalls, e.ResolvedCalls, e.BudgetExceeded ? 1u : 0u);
+            }
+        }
+        CEventGenerator::Configuration::DiagnosticPrint(file, "semantic-audit: attempted=%u failed=%u snapshot-bytes=%llu snapshot-failures=%u runtime-table=%u runtime-entries=%u invalid-entries=%u oversize-entries=%u instruction-visits=%u budget-limited=%u shown=%u mode=read-only-analysis roles=0:Reaction,1:Group,2:Global,3:Damage generic-ranking-admission=no\n",
+            d.SemanticAuditAttempted ? 1u : 0u, d.SemanticAuditFailed ? 1u : 0u,
+            static_cast<unsigned long long>(d.SemanticSnapshotBytes), d.SemanticSnapshotFailures,
+            d.SemanticRuntimeTableValid ? 1u : 0u, d.SemanticRuntimeEntries, d.SemanticInvalidEntries,
+            d.SemanticOversizeEntries, d.SemanticInstructionCount, d.SemanticBudgetExceeded ? 1u : 0u,
+            d.SemanticShown);
+        for (std::size_t role = 0; role < d.SemanticSeeds.size(); ++role)
+            CEventGenerator::Configuration::DiagnosticPrint(file, "semantic-role: role=%zu seeds=%u analyzed=%u candidates=%u pair-limit=24 sample-limit=8\n",
+                role, d.SemanticSeeds[role], d.SemanticAnalyzed[role], d.SemanticCandidates[role]);
+        for (const auto& e : std::span(d.SemanticEndpoints).first(
+                std::min<std::size_t>(d.SemanticShown, d.SemanticEndpoints.size())))
+        {
+            CEventGenerator::Configuration::DiagnosticPrint(file, "semantic-endpoint: role=%u entry=0x%X score=%u instructions=%u unknown-exits=%u outside-root-instructions=%u returns=%u cmp=%u cmp-from-rcx=%u cmp-field=0x%X slots=%u,%u,%u origin-slots=%u,%u,%u argument-mask=0x%X wide-mask=0x%X narrow-mask=0x%X scalar-dereference-mask=0x%X higher-stack-loads=%u direct-calls=%u resolved-calls=%u constructor-calls=%u budget=%u calls-omitted=%u calls=",
+                e.Role, e.EntryRva, e.Score, e.Instructions, e.UnknownExits, e.CrossEdges, e.Returns,
+                e.ComparisonCount, e.ReceiverComparisons, e.ComparisonField,
+                e.VirtualCounts[0], e.VirtualCounts[1], e.VirtualCounts[2],
+                e.OriginVirtualCounts[0], e.OriginVirtualCounts[1], e.OriginVirtualCounts[2],
+                e.ArgumentMask, e.WideArgumentMask, e.NarrowArgumentMask, e.ScalarDereferenceMask, e.HigherStackLoads,
+                e.DirectCalls, e.ResolvedCalls, e.ConstructorCalls,
+                e.BudgetExceeded ? 1u : 0u, e.CallsOmitted);
+            for (std::size_t i = 0; i < e.CallRvas.size() && e.CallCounts[i]; ++i)
+                CEventGenerator::Configuration::DiagnosticPrint(file, "0x%X:%u,", e.CallRvas[i], e.CallCounts[i]);
+            CEventGenerator::Configuration::DiagnosticPrint(file, " scope=decoded-possible-paths-not-runtime-identity\n");
+        }
+        CEventGenerator::Configuration::DiagnosticPrint(file, "semantic-helper-summary: pairs=%u four-role-pairs=%u shown=%u scope=top-ranked-partial-or-complete-cfg-candidates identity=unverified abi=unverified hook-admission=no\n",
+            d.SemanticHelperPairs, d.SemanticFullHelperPairs, d.SemanticHelperShown);
+        for (const auto& e : std::span(d.SemanticHelpers).first(
+                std::min<std::size_t>(d.SemanticHelperShown, d.SemanticHelpers.size())))
+            CEventGenerator::Configuration::DiagnosticPrint(file, "semantic-helper-pair: a=0x%X b=0x%X role-mask=0x%X complete-role-mask=0x%X distinct-example-entries=%u counts=%u,%u,%u,%u example-entries=0x%X,0x%X,0x%X,0x%X evidence=shared-static-call-multiplicity\n",
+                e.HelperA, e.HelperB, e.RoleMask, e.CompleteRoleMask, e.DistinctExampleEntries, e.Counts[0], e.Counts[1], e.Counts[2], e.Counts[3],
+                e.Entries[0], e.Entries[1], e.Entries[2], e.Entries[3]);
+        if (located.Targets.Edition == GameEdition::Enhanced && d.SemanticAuditAttempted && !d.FocusedAdmitted)
+            CEventGenerator::Configuration::DiagnosticPrint(file, "semantic-admission: four-role-pairs=%u coverage-limited=%u reason=%s identity=unverified abi=unverified hook-admission=no\n",
+                d.SemanticFullHelperPairs,
+                (d.SemanticBudgetExceeded || d.SemanticSnapshotFailures || d.SemanticAuditFailed ||
+                    !d.SemanticRuntimeTableValid) ? 1u : 0u,
+                d.SemanticFullHelperPairs == 0 ? "no-four-role-pair-in-ranked-sample" :
+                d.SemanticFullHelperPairs > 1 ? "multiple-four-role-pairs-in-ranked-sample" : "requires-independent-identity-and-abi");
+        if (located.Targets.Edition == GameEdition::Enhanced && (d.SemanticShown != 0 || d.FocusedAttempted))
+        {
+            const auto imageBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+            std::array<std::uint32_t, 80> seen{};
+            std::size_t seenCount{};
+            const auto writeBody = [&](std::uint32_t rva, const char* source) noexcept
+            {
+                if (!rva || seenCount == seen.size() || !imageBase ||
+                    rva > (std::numeric_limits<std::uintptr_t>::max)() - imageBase ||
+                    std::ranges::contains(std::span(seen).first(seenCount), rva)) return;
+                seen[seenCount++] = rva;
+                const auto address = imageBase + rva;
+                std::uint32_t begin{}, end{};
+                LookupMainImageFunctionRange(address, imageBase, begin, end);
+                std::array<std::uint8_t, 2048> bytes{};
+                const auto extent = end > rva && begin == rva
+                    ? static_cast<std::size_t>(end) - static_cast<std::size_t>(rva)
+                    : std::size_t{0};
+                const auto length = extent ? std::min(extent, bytes.size()) : std::size_t{32};
+                const bool readable = ReadDynamicProbeImageBytes(address, imageBase, bytes.data(), length, true);
+                CEventGenerator::Configuration::DiagnosticPrint(file, "semantic-body: source=%s entry=0x%X runtime-begin=0x%X runtime-end=0x%X entry-boundary=%u bytes-read=%zu truncated=%u bytes=",
+                    source, rva, begin, end, extent ? 1u : 0u,
+                    readable ? length : std::size_t{0}, extent > bytes.size() ? 1u : 0u);
+                if (readable)
+                    for (const auto byte : std::span(bytes).first(length))
+                        CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", static_cast<unsigned>(byte));
+                CEventGenerator::Configuration::DiagnosticPrint(file, " identity=unverified\n");
+            };
+            for (const auto rva : d.FocusedReceivers) writeBody(rva, "focused-receiver");
+            for (const auto rva : d.FocusedHelpers) writeBody(rva, "focused-helper");
+            for (const auto rva : d.FocusedCallers) writeBody(rva, "focused-auxiliary");
+            writeBody(d.FocusedDamageRecord, "focused-damage-record");
+            writeBody(d.FocusedReferenceHelper, "focused-reference-helper");
+            for (const auto rva : d.FocusedDamageCallTargets) writeBody(rva, "focused-damage-dependency");
+            for (const auto& e : std::span(d.FocusedDamage).first(
+                    std::min<std::size_t>(d.FocusedDamageShown, d.FocusedDamage.size())))
+                writeBody(e.Endpoint.EntryRva, "focused-damage");
+            for (const auto& e : std::span(d.SemanticEndpoints).first(
+                    std::min<std::size_t>(d.SemanticShown, d.SemanticEndpoints.size())))
+                writeBody(e.EntryRva, "ranked-endpoint");
+            for (const auto& e : std::span(d.SemanticHelpers).first(
+                    std::min<std::size_t>(d.SemanticHelperShown, std::size_t{4})))
+            {
+                writeBody(e.HelperA, "helper-a");
+                writeBody(e.HelperB, "helper-b");
+            }
+        }
+        if (located.State == Status::Ready)
+        {
+            const auto imageBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+            const std::array<void*, 5> targets{located.Targets.Functions[0],
+                located.Targets.Functions[1], located.Targets.Functions[2],
+                located.Targets.DamageFunction, located.Targets.DamageProcessFunction};
+            constexpr std::array<const char*, 5> names{
+                "Reaction", "Group", "Global", "Damage", "DamageProcess"};
+            for (std::size_t i = 0; i < targets.size(); ++i)
+            {
+                const auto address = reinterpret_cast<std::uintptr_t>(targets[i]);
+                std::array<std::uint8_t, 16> bytes{};
+                const bool readable = ReadDynamicProbeCodeBytes(address, imageBase, bytes);
+                CEventGenerator::Configuration::DiagnosticPrint(file,
+                    "LocatorTarget=%s;Rva=0x%llX;CodeKnown=%u;Bytes=%s;Required=%u;Stage=before-install\n",
+                    names[i], readable ? static_cast<unsigned long long>(address - imageBase) : 0ull,
+                    readable ? 1u : 0u, readable ? MethodBytesHex(bytes).data() : "", i < 4 ? 1u : 0u);
+                if (!readable) continue;
+                std::uint32_t begin{}, end{};
+                LookupMainImageFunctionRange(address, imageBase, begin, end);
+                std::array<std::uint8_t, 512> body{};
+                const auto extent = end > begin
+                    ? static_cast<std::size_t>(end) - static_cast<std::size_t>(begin)
+                    : std::size_t{0};
+                const auto length = address >= imageBase && address - imageBase == begin
+                    ? std::min(extent, body.size()) : std::size_t{0};
+                const bool bodyKnown = length != 0 && ReadDynamicProbeImageBytes(
+                    address, imageBase, body.data(), length, true);
+                CEventGenerator::Configuration::DiagnosticPrint(file, "LocatorTargetBody=%s;BeginRva=0x%X;EndRva=0x%X;BytesRead=%zu;Truncated=%u;Stage=before-install;Bytes=",
+                    names[i], begin, end, bodyKnown ? length : std::size_t{0},
+                    extent > body.size() ? 1u : 0u);
+                if (bodyKnown)
+                    for (const auto byte : std::span(body).first(length))
+                        CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", static_cast<unsigned>(byte));
+                CEventGenerator::Configuration::DiagnosticPrint(file, "\n");
+            }
+        }
+        if (located.Targets.Edition == GameEdition::Enhanced)
+        {
+            CEventGenerator::Configuration::DiagnosticPrint(file,
+                "enhanced-pe-fingerprint: timestamp=0x%X checksum=0x%X "
+                "image-size=0x%X sections=%u "
+                "text-rva=0x%X text-size=0x%X "
+                "rdata-rva=0x%X rdata-size=0x%X "
+                "text-sample-fnv64=0x%llX rdata-sample-fnv64=0x%llX "
+                "sample=first-and-last-4096-bytes loaded-image-only\n",
+                d.EnhancedPeTimeDateStamp, d.EnhancedPeCheckSum,
+                d.EnhancedPeSizeOfImage, d.EnhancedPeSectionCount,
+                d.EnhancedTextSectionRva, d.EnhancedTextSectionSize,
+                d.EnhancedRdataSectionRva, d.EnhancedRdataSectionSize,
+                static_cast<unsigned long long>(d.EnhancedTextSampleHash),
+                static_cast<unsigned long long>(d.EnhancedRdataSampleHash));
+            CEventGenerator::Configuration::DiagnosticPrint(file,
+                "executable-coverage: pe-executable-sections=%u page-ranges=%u page-bytes=%llu scope=committed-readable-executable-main-image code-ranges=%u code-bytes=%llu receiver-and-anchor-scan=pe-executable-intersect-page-ranges\n",
+                d.EnhancedExecutableSectionCount, d.EnhancedExecutablePageRangeCount,
+                static_cast<unsigned long long>(d.EnhancedExecutablePageBytes),
+                d.EnhancedCodeScanRangeCount, static_cast<unsigned long long>(d.EnhancedCodeScanBytes));
+            for (std::uint32_t i = 0; i < d.EnhancedExecutableSectionCount &&
+                    i < d.EnhancedExecutableSections.size(); ++i)
+            {
+                const auto& section = d.EnhancedExecutableSections[i];
+                CEventGenerator::Configuration::DiagnosticPrint(file,
+                    "executable-section[%u]: name=%s rva=0x%X size=0x%X characteristics=0x%X sample-fnv64=0x%llX\n",
+                    i, section.Name.data(), section.Rva, section.Size,
+                    section.Characteristics, static_cast<unsigned long long>(section.SampleHash));
+            }
+            CEventGenerator::Configuration::DiagnosticPrint(file,
+                "method-resolution-status: 0=unreadable 1=body 2=cycle 3=depth-limit 4=unresolved-transfer; body-is-not-identity\n");
+            constexpr std::array<const char*, 4> splitNames{"Ped", "Global", "Damage", "TypeAnchor"};
+            if (located.State != Status::Ready)
+                for (std::size_t i = 0; i < splitNames.size(); ++i)
+                {
+                    const auto& split = d.EnhancedSplitSignatures[i];
+                    CEventGenerator::Configuration::DiagnosticPrint(file,
+                        "split-signature: name=%s first-fragment=%u complete=%u split=%u with-runtime-function=%u truncated=%u evidence=fragment-candidates-only hook-admission=no\n",
+                        splitNames[i], split.FirstFragmentHits, split.CompleteMatches, split.SplitMatches,
+                        split.RuntimeFunctionMatches, split.Truncated);
+                    for (std::uint32_t j = 0; j < split.SampleCount && j < split.SampleRvas.size(); ++j)
+                        CEventGenerator::Configuration::DiagnosticPrint(file,
+                            "split-signature-sample: name=%s rva=0x%X function-rva=0x%X transfers=%u identity=unverified\n",
+                            splitNames[i], split.SampleRvas[j], split.SampleEntryRvas[j], split.SampleTransferCounts[j]);
+                    CEventGenerator::Configuration::DiagnosticPrint(file, "split-partial-count: name=%s count=%u\n", splitNames[i], split.PartialCount);
+                    for (const auto& sample : split.PartialSamples)
+                    {
+                        if (sample.Rva == 0) continue;
+                        CEventGenerator::Configuration::DiagnosticPrint(file, "split-partial: name=%s rva=0x%X function=0x%X failure-rva=0x%X matched-bytes=%u stop=%u bytes=",
+                            splitNames[i], sample.Rva, sample.EntryRva, sample.FailureRva, sample.MatchedBytes, sample.TransferStop);
+                        for (const auto value : std::span(sample.Bytes).first(std::min<std::size_t>(sample.ByteCount, sample.Bytes.size())))
+                            CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", static_cast<unsigned>(value));
+                        CEventGenerator::Configuration::DiagnosticPrint(file, " identity=unverified\n");
+                    }
+                }
+            CEventGenerator::Configuration::DiagnosticPrint(file, "constructor-evidence: tested=%u truncated=%u matches=%u shown=%u unique-vtables=%u family-groups=%u scope=adjacent-rip-lea-vfptr-store identity=unverified\n",
+                d.ConstructorEvidenceProbeCount, d.ConstructorEvidenceTruncated ? 1u : 0u,
+                d.ConstructorEvidenceCount, d.ConstructorEvidenceShown,
+                d.ConstructorUniqueVtables, d.ConstructorFamilyGroupCount);
+            CEventGenerator::Configuration::DiagnosticPrint(file, "constructor-family-reference: build=3889 revision=2002 source=legacy-hook-observed-type-and-shared-method-partition; groups=8,26,29,124,125,126,128|19,48,75,133|17|84,90,91,93,95,104,108,115,116,121,123|79,103|14,73; evidence=static-crosswalk-only\n");
+            for (const auto& family : std::span(d.ConstructorFamilies).first(
+                    std::min<std::size_t>(d.ConstructorFamilyShown, d.ConstructorFamilies.size())))
+            {
+                CEventGenerator::Configuration::DiagnosticPrint(file, "constructor-family: reference=%u matched=%u/%u other-reference-types=%u distinct-types=%u vtables=%u arguments-terminal=0x%X entity-terminal=0x%X matched-ids=",
+                    family.ReferenceGroup, family.MatchedTypes, family.ReferenceTypeCount,
+                    family.OtherReferenceTypes, family.DistinctTypes, family.CandidateVtables,
+                    family.ArgumentsTerminalRva, family.EntityTerminalRva);
+                for (const auto id : std::span(family.MatchedTypeIds).first(
+                    std::min<std::size_t>(family.MatchedTypes, family.MatchedTypeIds.size())))
+                    CEventGenerator::Configuration::DiagnosticPrint(file, "%u,", id);
+                CEventGenerator::Configuration::DiagnosticPrint(file, " identity=unverified hook-admission=no\n");
+            }
+            for (const auto& candidate : std::span(d.ConstructorEvidenceSamples).first(
+                    std::min<std::size_t>(d.ConstructorEvidenceShown, d.ConstructorEvidenceSamples.size())))
+            {
+                CEventGenerator::Configuration::DiagnosticPrint(file, "constructor-candidate: lea=0x%X store=0x%X function=0x%X vtable=0x%X type-like=%u arguments-shape=%u",
+                    candidate.LeaRva, candidate.StoreRva, candidate.FunctionRva, candidate.VtableRva, candidate.TypeValue, candidate.ArgumentsShape);
+                for (std::size_t slot = 0; slot < candidate.MethodRvas.size(); ++slot)
+                    CEventGenerator::Configuration::DiagnosticPrint(file, " method[%zu]=0x%X terminal[%zu]=0x%X stop[%zu]=%u", slot,
+                        candidate.MethodRvas[slot], slot, candidate.TerminalRvas[slot], slot, candidate.Stops[slot]);
+                CEventGenerator::Configuration::DiagnosticPrint(file, " object-base-register=%u type-return-tail=%u arguments-return-tail=%u identity=unverified hook-admission=no\n",
+                    candidate.ObjectBaseRegister, candidate.TypeReturnTail, candidate.ArgumentsReturnTail);
+            }
+            CEventGenerator::Configuration::DiagnosticPrint(file, "constructor-caller-summary: byte-hits=%u linear-boundaries=%u cfg-boundaries=%u shown=%u omitted=%u read-failures=%u truncated=%u scope=all-selected-shared-method-families identity=unverified\n",
+                d.ConstructorCallerHits, d.ConstructorCallerBoundaries, d.ConstructorCallerCfgBoundaries, d.ConstructorCallerShown,
+                d.ConstructorCallerOmitted, d.ConstructorCallerReadFailures, d.ConstructorCallerTruncated ? 1u : 0u);
+            for (const auto& caller : std::span(d.ConstructorCallers).first(
+                    std::min<std::size_t>(d.ConstructorCallerShown, d.ConstructorCallers.size())))
+                CEventGenerator::Configuration::DiagnosticPrint(file, "constructor-caller: constructor=0x%X caller=0x%X callsite=0x%X caller-end=0x%X linear-boundary=%u cfg-local-path=%u cfg-unknown-exits=%u identity=unverified hook-admission=no\n",
+                    caller.ConstructorRva, caller.CallerRva, caller.CallsiteRva, caller.CallerEndRva,
+                    caller.LinearBoundary ? 1u : 0u, caller.CfgBoundary ? 1u : 0u, caller.CfgUnknownExits);
+            constexpr const char* ExternalModules[]{
+                "amd_ags_x64.dll", "amd_fidelityfx_dx12.dll",
+                "bink2w64.dll", "bink2w64_mod.dll",
+                "dstorage.dll", "dstoragecore.dll", "fvad.dll",
+                "GFSDK_Aftermath_Lib.x64.dll", "libcurl.dll",
+                "libtox.dll", "nvngx_dlss.dll", "nvngx_dlssg.dll",
+                "oo2core_5_win64.dll", "opus.dll", "opusenc.dll",
+                "sl.common.dll", "sl.dlss.dll", "sl.dlss_g.dll",
+                "sl.interposer.dll", "sl.pcl.dll", "sl.reflex.dll",
+                "steam_api64.dll", "XCurl.dll", "zlib1.dll"
+            };
+            for (const char* name : ExternalModules)
+            {
+                const HMODULE module = GetModuleHandleA(name);
+                std::uint32_t timestamp{};
+                std::uint32_t size{};
+                if (module != nullptr)
+                {
+                    const auto* base = reinterpret_cast<const std::byte*>(
+                        module);
+                    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(
+                        base);
+                    if (dos->e_magic == IMAGE_DOS_SIGNATURE &&
+                        dos->e_lfanew > 0 && dos->e_lfanew < 0x1000)
+                    {
+                        const auto* nt =
+                            reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+                                base + dos->e_lfanew);
+                        if (nt->Signature == IMAGE_NT_SIGNATURE)
+                        {
+                            timestamp = nt->FileHeader.TimeDateStamp;
+                            size = nt->OptionalHeader.SizeOfImage;
+                        }
+                    }
+                }
+                CEventGenerator::Configuration::DiagnosticPrint(file,
+                    "external-module: name=%s loaded-at-snapshot=%u "
+                    "pe-timestamp=0x%X image-size=0x%X "
+                    "code-owner=unverified (no DLL scan)\n",
+                    name, module != nullptr ? 1u : 0u,
+                    timestamp, size);
+            }
+        }
+        CEventGenerator::Configuration::DiagnosticPrint(file, "receiver-shapes: ped=%u global=%u damage-pattern=%u\n",
             d.PedMatchCount, d.GlobalMatchCount, d.DamageMatchCount);
-        std::fprintf(file,
+        CEventGenerator::Configuration::DiagnosticPrint(file,
             "fivem-receiver-path: status=%u ped=%u global=%u damage=%u "
             "(4=accepted, 1=signature-mismatch, 2=boundary-rejected, "
             "3=virtual-slot-rejected)\n",
             d.FiveMReceiverPathStatus, d.FiveMPedSignatureCount,
             d.FiveMGlobalSignatureCount, d.FiveMDamageSignatureCount);
-        std::fprintf(file,
+        CEventGenerator::Configuration::DiagnosticPrint(file,
             "hybrid-outgoing-abi: selected=%s ped-raw=%u ped-local-zero=%u "
             "ped-move64=%u ped-address=%u global-raw=%u global-local-zero=%u "
             "global-move64=%u global-address=%u hybrid-groups=%u "
@@ -2519,14 +2298,14 @@ namespace
             d.EnhancedHybridGlobalForwarded,
             d.EnhancedHybridGlobalAddressDerived,
             d.EnhancedHybridCorrelationGroupCount);
-        std::fprintf(file,
+        CEventGenerator::Configuration::DiagnosticPrint(file,
             "hybrid-triplet: entries=0x%X,0x%X,0x%X callee=0x%X "
             "(unfiltered shared-callee shortlist; not hook admission)\n",
             d.EnhancedHybridSelectedEntries[0],
             d.EnhancedHybridSelectedEntries[1],
             d.EnhancedHybridSelectedEntries[2],
             d.EnhancedHybridSelectedCalleeRva);
-        std::fprintf(file, "hybrid-outgoing-abi-samples: shown=%u "
+        CEventGenerator::Configuration::DiagnosticPrint(file, "hybrid-outgoing-abi-samples: shown=%u "
             "(kind:1=ped 2=global; state:1=zero 2=move64 3=address/load)\n",
             d.EnhancedHybridAbiSampleCount);
         for (std::uint32_t index = 0;
@@ -2534,21 +2313,21 @@ namespace
              index < d.EnhancedHybridAbiSamples.size(); ++index)
         {
             const auto& item = d.EnhancedHybridAbiSamples[index];
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "  hybrid-abi[%u] kind=%u entry=0x%X call=0x%X "
                 "callee=0x%X rdx-write=0x%X state=%u "
                 "(local linear decode, not flow-certified)\n",
                 index, item.Kind, item.EntryRva, item.CallsiteRva,
                 item.CalleeRva, item.LastRdxWriteRva, item.State);
-            std::fprintf(file, "    bytes-rva=0x%X hex=", item.ContextRva);
+            CEventGenerator::Configuration::DiagnosticPrint(file, "    bytes-rva=0x%X hex=", item.ContextRva);
             for (std::uint32_t offset = 0; offset < item.ContextLength &&
                  offset < item.Context.size(); ++offset)
             {
-                std::fprintf(file, "%02X", item.Context[offset]);
+                CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", item.Context[offset]);
             }
-            std::fprintf(file, "\n");
+            CEventGenerator::Configuration::DiagnosticPrint(file, "\n");
         }
-        std::fprintf(file,
+        CEventGenerator::Configuration::DiagnosticPrint(file,
             "hybrid-incoming-direct-xrefs: ped0=%u ped1=%u global=%u "
             "shown=%u (byte-level E8 candidates, not decoded instruction "
             "boundaries or validated receiver ABI)\n",
@@ -2556,7 +2335,7 @@ namespace
             d.EnhancedIncomingCallCounts[1],
             d.EnhancedIncomingCallCounts[2],
             d.EnhancedIncomingCallSampleCount);
-        std::fprintf(file,
+        CEventGenerator::Configuration::DiagnosticPrint(file,
             "hybrid-incoming-linear-decode: ped0=%u ped1=%u global=%u "
             "unresolved=%u,%u,%u rdx-zero=%u,%u,%u rdx-data=%u,%u,%u "
             "(linear runtime-function-entry decode; not CFG-certified)\n",
@@ -2572,7 +2351,7 @@ namespace
             d.EnhancedIncomingRdxDataCounts[0],
             d.EnhancedIncomingRdxDataCounts[1],
             d.EnhancedIncomingRdxDataCounts[2]);
-        std::fprintf(file,
+        CEventGenerator::Configuration::DiagnosticPrint(file,
             "hybrid-incoming-cfg: ped0=%u ped1=%u global=%u "
             "unresolved=%u,%u,%u "
             "(bounded function-entry direct-edge reachability, no CEvent ABI proof)\n",
@@ -2582,7 +2361,7 @@ namespace
             d.EnhancedIncomingCfgUnresolvedCounts[0],
             d.EnhancedIncomingCfgUnresolvedCounts[1],
             d.EnhancedIncomingCfgUnresolvedCounts[2]);
-        std::fprintf(file,
+        CEventGenerator::Configuration::DiagnosticPrint(file,
             "hybrid-incoming-cfg-abi: reached=%u,%u,%u "
             "rdx-data=%u,%u,%u rdx-zero=%u,%u,%u "
             "(conservative register-origin masks; not CEvent identity)\n",
@@ -2600,7 +2379,7 @@ namespace
              index < d.EnhancedIncomingCallSamples.size(); ++index)
         {
             const auto& item = d.EnhancedIncomingCallSamples[index];
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "  incoming-xref[%u] role=%u caller=0x%X "
                 "call=0x%X receiver=0x%X decoded=%u branches=%u "
                 "cfg=%u cfg-instructions=%u cfg-edges=%u cfg-unknown=%u "
@@ -2623,48 +2402,85 @@ namespace
                  offset < item.ContextLength &&
                  offset < item.Context.size(); ++offset)
             {
-                std::fprintf(file, "%02X", item.Context[offset]);
+                CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", item.Context[offset]);
             }
-            std::fprintf(file, "\n");
+            CEventGenerator::Configuration::DiagnosticPrint(file, "\n");
         }
-        std::fprintf(file, "anchors: count=%u stack=%u type=%u\n",
+        CEventGenerator::Configuration::DiagnosticPrint(file, "anchors: count=%u stack=%u type=%u\n",
             d.CEventCountAnchorCount, d.CEventStackAnchorCount,
             d.EventTypeAnchorCount);
-        std::fprintf(file, "layout: count=0x%X stack=0x%X type=0x%X\n",
+        CEventGenerator::Configuration::DiagnosticPrint(file, "layout: count=0x%X stack=0x%X type=0x%X\n",
             d.CEventCountOffset, d.CEventStackOffset,
             d.EventTypeVFuncOffset);
-        std::fprintf(file, "anchor-functions: count=0x%X size=0x%X "
+        CEventGenerator::Configuration::DiagnosticPrint(file,
+            "shvdn-reference: constructor-matches=%u (capped=8) "
+            "vtable-rva=0x%X getter-matches=%u (capped=8) "
+            "getter-slot=0x%X agrees-with-enhanced=%u "
+            "vtable-type-target-rva=0x%X CEventIdentity=unverified\n",
+            d.ShvdnConstructorPatternCount,
+            d.ShvdnConstructorVtableRva,
+            d.ShvdnGetterPatternCount,
+            d.ShvdnGetterVFuncOffset,
+            d.ShvdnGetterSlotAgrees,
+            d.ShvdnConstructorTypeTargetRva);
+        CEventGenerator::Configuration::DiagnosticPrint(file,
+            "enhanced-type-slot-evidence: candidate-matches=%u "
+            "candidate-call-rva=0x%X type-like-slot=0x%X "
+            "secondary-slot=0x%X postcall-r14-compare=%u "
+            "CEventIdentity=unverified (no hook admission)\n",
+            d.EnhancedTypeLikeCallPatternCount,
+            d.EnhancedTypeLikeCallsiteRva,
+            d.EnhancedTypeLikeSlotOffset,
+            d.EnhancedSecondarySlotOffset,
+            d.EnhancedTypeLikeSavedReturnBranch);
+        CEventGenerator::Configuration::DiagnosticPrint(file,
+            "enhanced-rtti-name-scan: rdata-present=%u "
+            "cevent-class=%u cevent-struct=%u (each capped=32) "
+            "sample-rvas=",
+            d.EnhancedRttiReadOnlySectionFound,
+            d.EnhancedRttiClassNameMatches,
+            d.EnhancedRttiStructNameMatches);
+        for (const auto rva : d.EnhancedRttiNameSampleRvas)
+        {
+            if (rva != 0)
+            {
+                CEventGenerator::Configuration::DiagnosticPrint(file, "0x%X,", rva);
+            }
+        }
+        CEventGenerator::Configuration::DiagnosticPrint(file,
+            " CEventIdentity=unverified (name bytes only)\n");
+        CEventGenerator::Configuration::DiagnosticPrint(file, "anchor-functions: count=0x%X size=0x%X "
             "stack=0x%X type=0x%X size=0x%X\n",
             d.CEventCountFunctionRva, d.CEventCountFunctionSize,
             d.CEventStackAnchorRva, d.EventTypeFunctionRva,
             d.EventTypeFunctionSize);
-        std::fprintf(file, "virtual-methods: id=0x%X args=0x%X entity=0x%X\n",
+        CEventGenerator::Configuration::DiagnosticPrint(file, "virtual-methods: id=0x%X args=0x%X entity=0x%X\n",
             located.Targets.EventIdVFuncOffset,
             located.Targets.EventArgumentsVFuncOffset,
             located.Targets.EventEntityVFuncOffset);
-        std::fprintf(file, "scan: limit=%u direct-ped=%u direct-global=%u "
+        CEventGenerator::Configuration::DiagnosticPrint(file, "scan: limit=%u direct-ped=%u direct-global=%u "
             "chosen=%s ped-truncated=%u global-truncated=%u\n",
             d.EnhancedReceiverScanLimit, d.EnhancedDirectPedCount,
             d.EnhancedDirectGlobalCount,
             d.EnhancedUsedPointerFallback ? "pointer-fallback" : "direct",
             d.EnhancedSelectedPedTruncated, d.EnhancedSelectedGlobalTruncated);
-        std::fprintf(file, "correlation: groups=%u mixed-callees=%u "
+        CEventGenerator::Configuration::DiagnosticPrint(file, "correlation: groups=%u mixed-callees=%u "
             "complete=%s\n", d.EnhancedCorrelationGroupCount,
             d.EnhancedMixedCalleeCount,
             d.EnhancedSelectedPedTruncated || d.EnhancedSelectedGlobalTruncated
                 ? "no" : "yes");
-        std::fprintf(file, "receiver-candidates=%u shown=%u (ranked)\n",
+        CEventGenerator::Configuration::DiagnosticPrint(file, "receiver-candidates=%u shown=%u (ranked)\n",
             d.ProducerCandidateCount, d.ProducerDiagnosticCount);
         for (std::uint32_t index = 0;
              index < d.ProducerDiagnosticCount && index < d.Producers.size();
              ++index)
         {
             const auto& candidate = d.Producers[index];
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "  receiver[%u] rva=0x%X size=0x%X flags=0x%X\n",
                 index, candidate.Rva, candidate.Size, candidate.Relations);
         }
-        std::fprintf(file, "callee-groups=%u shared-ped-global=%u shown=%u "
+        CEventGenerator::Configuration::DiagnosticPrint(file, "callee-groups=%u shared-ped-global=%u shown=%u "
             "(ranked)\n", d.DispatchCalleeCandidateCount,
             d.EnhancedMixedCalleeCount, d.DispatchCalleeDiagnosticCount);
         for (std::uint32_t index = 0;
@@ -2672,14 +2488,14 @@ namespace
              index < d.DispatchCallees.size(); ++index)
         {
             const auto& candidate = d.DispatchCallees[index];
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "  callee[%u] rva=0x%X size=0x%X flags=0x%X "
                 "receivers=%u ped-receivers=%u\n",
                 index, candidate.Rva, candidate.Size,
                 candidate.Relations, candidate.CallsiteCount,
                 candidate.WalkerCount);
         }
-        std::fprintf(file, "anchor-direct-calls: count=%u type=%u "
+        CEventGenerator::Configuration::DiagnosticPrint(file, "anchor-direct-calls: count=%u type=%u "
             "overlap-callers=%u first-overlap=0x%X sample=%u/%u\n",
             d.DirectCountCallerCount, d.DirectEventTypeCallerCount,
             d.RelatedEventWalkerCandidateCount,
@@ -2691,30 +2507,30 @@ namespace
              index < d.DispatchCallsites.size(); ++index)
         {
             const auto& call = d.DispatchCallsites[index];
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "  direct-call[%u] caller=0x%X at=0x%X target=0x%X "
                 "kind=%s\n", index, call.WalkerRva, call.CallsiteRva,
                 call.CalleeRva, call.Relations == 1u ? "count" : "type");
         }
-        std::fprintf(file, "correlated-triplet: shown=%u\n",
+        CEventGenerator::Configuration::DiagnosticPrint(file, "correlated-triplet: shown=%u\n",
             d.EnhancedCandidateDiagnosticCount);
         for (std::uint32_t index = 0;
              index < d.EnhancedCandidateDiagnosticCount &&
              index < d.EnhancedCandidates.size(); ++index)
         {
             const auto& candidate = d.EnhancedCandidates[index];
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "  target-candidate[%u] rva=0x%X size=0x%X flags=0x%X\n",
                 index, candidate.Rva, candidate.Size, candidate.Relations);
         }
-        std::fprintf(file, "selected-paths: shown=%u (static, unvalidated)\n",
+        CEventGenerator::Configuration::DiagnosticPrint(file, "selected-paths: shown=%u (static, unvalidated)\n",
             d.EnhancedSelectedPathDiagnosticCount);
         for (std::uint32_t index = 0; index <
             d.EnhancedSelectedPathDiagnosticCount &&
             index < d.EnhancedSelectedPaths.size(); ++index)
         {
             const auto& path = d.EnhancedSelectedPaths[index];
-            std::fprintf(file, "  path[%u] entry=0x%X comparison=0x%X "
+            CEventGenerator::Configuration::DiagnosticPrint(file, "  path[%u] entry=0x%X comparison=0x%X "
                 "transfer=0x%X call=0x%X callee=0x%X "
                 "group-register=%u flags=0x%X bytes-rva=0x%X hex=",
                 index, path.EntryRva, path.ComparisonRva,
@@ -2724,24 +2540,24 @@ namespace
                 offset < path.ContextLength && offset < path.Context.size();
                 ++offset)
             {
-                std::fprintf(file, "%02X", path.Context[offset]);
+                CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", path.Context[offset]);
             }
-            std::fprintf(file, "\n");
+            CEventGenerator::Configuration::DiagnosticPrint(file, "\n");
             if ((path.Flags & 0x20u) != 0)
             {
-                std::fprintf(file,
+                CEventGenerator::Configuration::DiagnosticPrint(file,
                     "    call-abi: rcx=rsi; rdx=zero at shared-callee "
                     "callsite; not a validated CEvent dispatch\n");
             }
         }
-        std::fprintf(file, "virtual-call-candidates: candidates=%u shown=%u "
+        CEventGenerator::Configuration::DiagnosticPrint(file, "virtual-call-candidates: candidates=%u shown=%u "
             "decoder-stops=%u (static, object provenance unknown)\n",
             d.EnhancedVirtualCallCandidateCount,
             d.EnhancedVirtualCallDiagnosticCount,
             d.EnhancedVirtualCallDecoderStops);
         if (d.EnhancedDecoderStopRva != 0u)
         {
-            std::fprintf(file, "  decoder-stop: owner=0x%X at=0x%X "
+            CEventGenerator::Configuration::DiagnosticPrint(file, "  decoder-stop: owner=0x%X at=0x%X "
                 "reason=%u bytes=",
                 d.EnhancedDecoderStopOwnerRva,
                 d.EnhancedDecoderStopRva,
@@ -2750,16 +2566,16 @@ namespace
                 offset < d.EnhancedDecoderStopByteCount &&
                 offset < d.EnhancedDecoderStopBytes.size(); ++offset)
             {
-                std::fprintf(file, "%02X", d.EnhancedDecoderStopBytes[offset]);
+                CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", d.EnhancedDecoderStopBytes[offset]);
             }
-            std::fprintf(file, "\n");
+            CEventGenerator::Configuration::DiagnosticPrint(file, "\n");
         }
         for (std::uint32_t index = 0;
             index < d.EnhancedVirtualCallDiagnosticCount &&
             index < d.EnhancedVirtualCalls.size(); ++index)
         {
             const auto& candidate = d.EnhancedVirtualCalls[index];
-            std::fprintf(file, "  vcall[%u] owner=0x%X at=0x%X "
+            CEventGenerator::Configuration::DiagnosticPrint(file, "  vcall[%u] owner=0x%X at=0x%X "
                 "slot=0x%X base-register=%u owner-kind=%u "
                 "nearby-load=0x%X source-register=%u source-disp=%d "
                 "context-rva=0x%X hex=",
@@ -2773,10 +2589,10 @@ namespace
                 offset < candidate.ContextLength &&
                 offset < candidate.Context.size(); ++offset)
             {
-                std::fprintf(file, "%02X", candidate.Context[offset]);
+                CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", candidate.Context[offset]);
             }
-            std::fprintf(file, "\n");
-            std::fprintf(file, "    vtable-chain: object-register=%u "
+            CEventGenerator::Configuration::DiagnosticPrint(file, "\n");
+            CEventGenerator::Configuration::DiagnosticPrint(file, "    vtable-chain: object-register=%u "
                 "vtable-load=0x%X this-move=0x%X "
                 "alias-copy=0x%X flags=0x%X structural-only=%s "
                 "(not CEvent identity or hook validation)\n",
@@ -2800,13 +2616,13 @@ namespace
                 implicitThisChains += (candidate.ProvenanceFlags & 16u) != 0;
             }
         }
-        std::fprintf(file,
+        CEventGenerator::Configuration::DiagnosticPrint(file,
             "vtable-structural-summary: matched=%u/%u preserved-alias=%u "
             "implicit-rcx=%u validated-cevent=0 (static evidence only)\n",
             structuralChains, d.EnhancedVirtualCallDiagnosticCount,
             copiedObjectChains, implicitThisChains);
         const auto& stackPath = d.EnhancedStackPath;
-        std::fprintf(file,
+        CEventGenerator::Configuration::DiagnosticPrint(file,
             "enhanced-stack-path: load=0x%X displacement=0x%X "
             "base-reg=%u index-reg=%u object-reg=%u "
             "callsite=0x%X slot=0x%X conditional-branches=%u "
@@ -2819,7 +2635,7 @@ namespace
             stackPath.Flags);
         if (stackPath.FirstBranchRva != 0u)
         {
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "  stack-branch: at=0x%X target=0x%X "
                 "fallthrough=0x%X leaves-local-path=%s "
                 "(diagnostic-only; no dominance proof)\n",
@@ -2830,7 +2646,7 @@ namespace
         }
         if (stackPath.LoopBackAnalyzed)
         {
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "  stack-loopback: from=0x%X to=0x%X "
                 "instructions=%u branches=%u reload=%u bypass-call=%u "
                 "terminal=%u unresolved=%u first-unresolved=0x%X "
@@ -2857,7 +2673,7 @@ namespace
                     "register-overwrite" :
                 stackPath.EntryCallWithLoad != 0u ?
                     "local-static-only" : "call-not-reached";
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "  stack-entry-flow: entry=0x%X instructions=%u branches=%u "
                 "with-load=%u without-load=%u overwritten=%u "
                 "unknown-write=%u unresolved=%u first-unresolved=0x%X "
@@ -2889,7 +2705,7 @@ namespace
                 sample < stackPath.EntryIndirectSampleCount; ++sample)
             {
                 const auto& edge = stackPath.EntryIndirectSamples[sample];
-                std::fprintf(file,
+                CEventGenerator::Configuration::DiagnosticPrint(file,
                     "    stack-entry-indirect[%u]: at=0x%X "
                     "previous=0x%X mode=%u base=%u disp=%d "
                     "slot=0x%X target=0x%X status=%u "
@@ -2913,12 +2729,12 @@ namespace
                 for (std::uint32_t index = 0;
                     index < edge.RaxDefinitionByteCount; ++index)
                 {
-                    std::fprintf(file, "%02X", edge.RaxDefinitionBytes[index]);
+                    CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", edge.RaxDefinitionBytes[index]);
                 }
                 const auto writeOrigin = [&](const char* label,
                     const auto& origin)
                 {
-                    std::fprintf(file,
+                    CEventGenerator::Configuration::DiagnosticPrint(file,
                         " %s-kind=%u %s-def=0x%X %s-source=%u "
                         "%s-disp=%d %s-known-rva=0x%X "
                         "%s-opcode=0x%X %s-modrm=0x%X "
@@ -2931,16 +2747,16 @@ namespace
                     for (std::uint32_t index = 0u;
                         index < origin.ByteCount; ++index)
                     {
-                        std::fprintf(file, "%02X", origin.Bytes[index]);
+                        CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", origin.Bytes[index]);
                     }
                 };
                 writeOrigin("base", edge.BaseOrigin);
                 writeOrigin("parent", edge.ParentOrigin);
                 writeOrigin("grandparent", edge.GrandparentOrigin);
-                std::fprintf(file,
+                CEventGenerator::Configuration::DiagnosticPrint(file,
                     " (static provenance diagnostic only)\n");
             }
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "    stack-entry-traps: direct=%u fallthrough=%u "
                 "unverified=%u samples=%u (static paths only)\n",
                 stackPath.EntryTrapDirectEdges,
@@ -2951,7 +2767,7 @@ namespace
                 sample < stackPath.EntryTrapSampleCount; ++sample)
             {
                 const auto& trap = stackPath.EntryTrapSamples[sample];
-                std::fprintf(file,
+                CEventGenerator::Configuration::DiagnosticPrint(file,
                     "    stack-entry-trap[%u]: at=0x%X from=0x%X "
                     "edge-kind=%u source-opcode=0x%X "
                     "source-length=%u edge-verified=%s "
@@ -2960,7 +2776,7 @@ namespace
                     trap.EdgeKind, trap.SourceOpcode,
                     trap.SourceLength, trap.EdgeVerified ? "yes" : "no");
             }
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "    enhanced-admission-audit: structural=0x%X "
                 "blockers=0x%X eligible=no "
                 "(blockers: 1=cfg 2=identity 4=arguments "
@@ -2968,7 +2784,7 @@ namespace
                 "diagnostic-only)\n",
                 stackPath.StaticStructureSignals,
                 stackPath.AdmissionBlockers);
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "    stack-entry-reasons: depth=%u indirect=%u "
                 "region=%u provisional=%u decode=%u "
                 "fallthrough=%u trap=%u other=%u\n",
@@ -2991,7 +2807,7 @@ namespace
                 sample < stackPath.EntryUnresolvedSampleCount; ++sample)
             {
                 const auto& edge = stackPath.EntryUnresolvedSamples[sample];
-                std::fprintf(file,
+                CEventGenerator::Configuration::DiagnosticPrint(file,
                     "    stack-entry-unresolved[%u]: from=0x%X "
                     "to=0x%X reason=%u opcode=0x%X "
                     "opcode2=0x%X modrm=0x%X length=%u\n",
@@ -3006,7 +2822,7 @@ namespace
             {
                 return;
             }
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "enhanced-cfg[%s]: owner=0x%X linear-stop=0x%X "
                 "reachable-linear-stop=%s blocks=%u instructions=%u "
                 "direct-branches=%u conditional-branches=%u "
@@ -3028,7 +2844,7 @@ namespace
                 cfg.ReachableVirtualCallsites, cfg.CandidateVirtualCallsites,
                 cfg.DecodeFailures, cfg.FirstDecodeFailureRva,
                 cfg.BudgetExceeded ? "yes" : "no");
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "  cfg-linear-stop[%s]: inside-instruction=%s "
                 "instruction=0x%X length=%u opcode=0x%X "
                 "(instruction boundary diagnostic only)\n",
@@ -3041,7 +2857,7 @@ namespace
                 edgeIndex < cfg.EdgeDiagnostics.size(); ++edgeIndex)
             {
                 const auto& edge = cfg.EdgeDiagnostics[edgeIndex];
-                std::fprintf(file,
+                CEventGenerator::Configuration::DiagnosticPrint(file,
                     "  cfg-edge[%s:%u] from=0x%X to=0x%X "
                     "destination-function=[0x%X,0x%X) status=%u "
                     "probe-instructions=%u probe-bytes=%u "
@@ -3059,25 +2875,25 @@ namespace
                 for (std::uint32_t j = 0; j < edge.SourceByteCount &&
                     j < edge.SourceBytes.size(); ++j)
                 {
-                    std::fprintf(file, "%02X", edge.SourceBytes[j]);
+                    CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", edge.SourceBytes[j]);
                 }
-                std::fprintf(file, " target-bytes=");
+                CEventGenerator::Configuration::DiagnosticPrint(file, " target-bytes=");
                 for (std::uint32_t j = 0; j < edge.DestinationByteCount &&
                     j < edge.DestinationBytes.size(); ++j)
                 {
-                    std::fprintf(file, "%02X", edge.DestinationBytes[j]);
+                    CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", edge.DestinationBytes[j]);
                 }
-                std::fprintf(file, "\n");
+                CEventGenerator::Configuration::DiagnosticPrint(file, "\n");
             }
         };
-        std::fprintf(file,
+        CEventGenerator::Configuration::DiagnosticPrint(file,
             "cfg-provisional-status: 7=bounded-unwindless-diagnostic "
             "8=section-not-executable 9=probe-rejected; "
             "never validates a CEvent or permits installation of hooks\n");
         printCfg("decoder", d.EnhancedControlFlow);
         printCfg("count", d.EnhancedCountControlFlow);
         printCfg("type", d.EnhancedTypeControlFlow);
-        std::fprintf(file, "static-call-evidence: candidates=%u "
+        CEventGenerator::Configuration::DiagnosticPrint(file, "static-call-evidence: candidates=%u "
             "shown=%u decoder-stops=%u (unvalidated)\n",
             d.EnhancedCallEvidenceCandidateCount,
             d.EnhancedCallEvidenceDiagnosticCount,
@@ -3087,31 +2903,31 @@ namespace
             index < d.EnhancedCallEvidenceSamples.size(); ++index)
         {
             const auto& call = d.EnhancedCallEvidenceSamples[index];
-            std::fprintf(file, "  call[%u] owner=0x%X at=0x%X kind=%u "
+            CEventGenerator::Configuration::DiagnosticPrint(file, "  call[%u] owner=0x%X at=0x%X kind=%u "
                 "target=0x%X operand-offset=0x%X register=%u hex=",
                 index, call.OwnerRva, call.CallsiteRva, call.Kind,
                 call.TargetRva, call.OperandOffset, call.BaseRegister);
             for (std::uint32_t offset = 0;
                 offset < call.Length && offset < call.Bytes.size(); ++offset)
             {
-                std::fprintf(file, "%02X", call.Bytes[offset]);
+                CEventGenerator::Configuration::DiagnosticPrint(file, "%02X", call.Bytes[offset]);
             }
-            std::fprintf(file, "\n");
+            CEventGenerator::Configuration::DiagnosticPrint(file, "\n");
         }
         if (located.Targets.Edition == GameEdition::Enhanced &&
             located.State != Status::Ready)
         {
             if (d.DamageMatchCount == 0)
             {
-                std::fprintf(file, "Damage: the Legacy byte signature has "
+                CEventGenerator::Configuration::DiagnosticPrint(file, "Damage: the Legacy byte signature has "
                     "no match in Enhanced; no Enhanced Damage target "
                     "was inferred.\n");
             }
-            std::fprintf(file,
+            CEventGenerator::Configuration::DiagnosticPrint(file,
                 "Enhanced hooks are not installed. Candidate addresses and "
                 "ABI are not validated.\n");
         }
-        static_cast<void>(std::fclose(file));
+        static_cast<void>(CEventGenerator::Configuration::CloseDiagnostic(file));
     }
 
     void BuildDynamicProbeLogPath() noexcept
@@ -3154,6 +2970,515 @@ namespace
         }
     }
 
+    void AdvanceEnhancedVtableSurvey() noexcept
+    {
+        if (g_gameEdition.load(std::memory_order_acquire) !=
+                GameEdition::Enhanced ||
+            g_status.load(std::memory_order_acquire) !=
+                Status::HookNotFound ||
+            !CEventGenerator::Configuration::LogEnabled() ||
+            g_enhancedVtableSurveyState >= 2u)
+        {
+            return;
+        }
+        if (g_enhancedVtableSurveyState == 0u)
+        {
+            const HMODULE module = GetModuleHandleW(nullptr);
+            if (module == nullptr)
+            {
+                g_enhancedVtableSurveyState = 3u;
+                return;
+            }
+            const auto* image = reinterpret_cast<const std::byte*>(module);
+            const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+            if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
+                dos->e_lfanew > 0x100000)
+            {
+                g_enhancedVtableSurveyState = 3u;
+                return;
+            }
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+                image + dos->e_lfanew);
+            if (nt->Signature != IMAGE_NT_SIGNATURE ||
+                nt->FileHeader.NumberOfSections > 96)
+            {
+                g_enhancedVtableSurveyState = 3u;
+                return;
+            }
+            g_enhancedVtableSurveyImageBase =
+                reinterpret_cast<std::uintptr_t>(image);
+            g_enhancedVtableSurveyImageSize =
+                nt->OptionalHeader.SizeOfImage;
+            const auto* sections = IMAGE_FIRST_SECTION(nt);
+            for (std::uint16_t index = 0;
+                 index < nt->FileHeader.NumberOfSections; ++index)
+            {
+                const auto& section = sections[index];
+                if (std::memcmp(section.Name, ".rdata", 6) == 0 &&
+                    section.VirtualAddress < g_enhancedVtableSurveyImageSize)
+                {
+                    g_enhancedVtableSurveyDataBase =
+                        g_enhancedVtableSurveyImageBase +
+                        section.VirtualAddress;
+                    g_enhancedVtableSurveyDataSize =
+                        std::min<std::size_t>(section.Misc.VirtualSize,
+                            g_enhancedVtableSurveyImageSize -
+                                section.VirtualAddress);
+                    break;
+                }
+            }
+            if (g_enhancedVtableSurveyDataSize == 0)
+            {
+                g_enhancedVtableSurveyState = 3u;
+                return;
+            }
+            g_enhancedVtableSurveyState = 1u;
+        }
+        constexpr std::size_t Lookahead = 0x110;
+        std::array<std::byte,
+            EnhancedVtableSurveyStepBytes + Lookahead> buffer{};
+        const std::size_t remaining = g_enhancedVtableSurveyDataSize -
+            g_enhancedVtableSurveyCursor;
+        const std::size_t step = std::min<std::size_t>(
+            remaining, EnhancedVtableSurveyStepBytes);
+        const std::size_t requested = std::min<std::size_t>(
+            remaining, step + Lookahead);
+        SIZE_T read{};
+        const bool readable = requested != 0 &&
+            ReadProcessMemory(GetCurrentProcess(),
+                reinterpret_cast<const void*>(
+                    g_enhancedVtableSurveyDataBase +
+                    g_enhancedVtableSurveyCursor),
+                buffer.data(), requested, &read) != FALSE;
+        if (!readable)
+        {
+            ++g_enhancedVtableSurveyReadFailures;
+        }
+        else
+        {
+            const auto imageBase = g_enhancedVtableSurveyImageBase;
+            const auto imageSize = g_enhancedVtableSurveyImageSize;
+            const auto inImage = [imageBase, imageSize](
+                std::uintptr_t address) noexcept
+            {
+                return address >= imageBase &&
+                    address - imageBase < imageSize;
+            };
+            struct CachedShape final
+            {
+                std::uintptr_t Address{};
+                std::optional<std::uint32_t> TypeValue{};
+                std::uint32_t Shape{};
+            };
+            std::array<CachedShape, 512> cache{};
+            const auto shapeAt = [&](std::uintptr_t address) noexcept -> const CachedShape&
+            {
+                auto& item = cache[(address >> 3u) % cache.size()];
+                if (item.Address != address)
+                {
+                    const auto trace = TraceDynamicProbeMethod(address, imageBase);
+                    item.Address = address;
+                    item.TypeValue = MethodTrace::TypeConstant(trace);
+                    item.Shape = MethodTrace::ArgumentsShape(trace);
+                }
+                return item;
+            };
+            for (std::size_t offset = 0;
+                 offset < step && offset + 0x100 <= read;
+                 offset += sizeof(std::uintptr_t))
+            {
+                std::uintptr_t firstMethod{};
+                std::uintptr_t typeMethod{};
+                std::uintptr_t argumentsMethod{};
+                std::uintptr_t entityMethod{};
+                std::memcpy(&firstMethod, buffer.data() + offset,
+                    sizeof(firstMethod));
+                std::memcpy(&typeMethod, buffer.data() + offset + 0x48,
+                    sizeof(typeMethod));
+                std::memcpy(&argumentsMethod, buffer.data() + offset + 0x60,
+                    sizeof(argumentsMethod));
+                std::memcpy(&entityMethod, buffer.data() + offset + 0xF8,
+                    sizeof(entityMethod));
+                if (!inImage(firstMethod) || !inImage(typeMethod) ||
+                    !inImage(argumentsMethod) || !inImage(entityMethod))
+                {
+                    continue;
+                }
+                const auto type = shapeAt(typeMethod).TypeValue;
+                if (!type || *type > 511u) continue;
+                const auto typeValue = *type;
+                std::array<std::uint8_t, 16> argumentsBytes{};
+                std::array<std::uint8_t, 16> entityBytes{};
+                if (!ReadDynamicProbeCodeBytes(
+                        argumentsMethod, imageBase, argumentsBytes) ||
+                    !ReadDynamicProbeCodeBytes(
+                        entityMethod, imageBase, entityBytes))
+                {
+                    continue;
+                }
+                const auto candidateRva = static_cast<std::uint32_t>(
+                    g_enhancedVtableSurveyDataBase +
+                        g_enhancedVtableSurveyCursor + offset - imageBase);
+                auto& standardLayout = g_enhancedVtableLayoutSurveys[5];
+                const auto argumentsShape =
+                    shapeAt(argumentsMethod).Shape;
+                RememberEnhancedVtableLayout(standardLayout,
+                    candidateRva, typeValue, argumentsShape, imageBase);
+                const auto typeRva = static_cast<std::uint32_t>(
+                    typeMethod - imageBase);
+                const auto argumentsRva = static_cast<std::uint32_t>(
+                    argumentsMethod - imageBase);
+                const auto entityRva = static_cast<std::uint32_t>(
+                    entityMethod - imageBase);
+                const std::size_t region =
+                    (g_enhancedVtableSurveyCursor + offset) *
+                    g_enhancedVtableSurveySamples.size() /
+                    g_enhancedVtableSurveyDataSize;
+                if (region < g_enhancedVtableSurveySamples.size() &&
+                    g_enhancedVtableSurveySamples[region].VtableRva == 0)
+                {
+                    auto& sample = g_enhancedVtableSurveySamples[
+                        region];
+                    sample.VtableRva = candidateRva;
+                    sample.TypeGetterRva = typeRva;
+                    sample.ArgumentsGetterRva = argumentsRva;
+                    sample.EntityGetterRva = entityRva;
+                    sample.TypeValue = typeValue;
+                    ++g_enhancedVtableSurveyShown;
+                }
+                std::size_t groupIndex{};
+                for (; groupIndex < g_enhancedVtableSurveyGroupCount;
+                     ++groupIndex)
+                {
+                    if (g_enhancedVtableSurveyGroups[groupIndex].
+                            ArgumentsGetterRva == argumentsRva)
+                    {
+                        break;
+                    }
+                }
+                if (groupIndex == g_enhancedVtableSurveyGroupCount &&
+                    groupIndex < g_enhancedVtableSurveyGroups.size())
+                {
+                    ++g_enhancedVtableSurveyGroupCount;
+                    auto& group = g_enhancedVtableSurveyGroups[groupIndex];
+                    group.ArgumentsGetterRva = argumentsRva;
+                    group.FirstVtableRva = candidateRva;
+                    group.FirstType = typeValue;
+                    group.MinType = typeValue;
+                    group.MaxType = typeValue;
+                    group.ArgumentsShape =
+                        shapeAt(argumentsMethod).Shape;
+                }
+                if (groupIndex < g_enhancedVtableSurveyGroupCount)
+                {
+                    auto& group = g_enhancedVtableSurveyGroups[groupIndex];
+                    ++group.Count;
+                    group.LastVtableRva = candidateRva;
+                    group.MinType = std::min(group.MinType, typeValue);
+                    group.MaxType = std::max(group.MaxType, typeValue);
+                    if (typeValue == group.FirstType)
+                    {
+                        ++group.SameFirstTypeCount;
+                    }
+                    if (std::binary_search(DynamicProbeTaskLikeTypes.begin(),
+                            DynamicProbeTaskLikeTypes.end(), typeValue))
+                    {
+                        ++group.TaskEnumCollisions;
+                    }
+                }
+                else
+                {
+                    ++g_enhancedVtableSurveyUntrackedGroups;
+                }
+                ++g_enhancedVtableSurveyMatches;
+            }
+            for (std::size_t offset = 0;
+                 offset < step && offset + 0x108u <= read;
+                 offset += sizeof(std::uintptr_t))
+            {
+                std::uintptr_t firstMethod{};
+                std::memcpy(&firstMethod, buffer.data() + offset,
+                    sizeof(firstMethod));
+                if (!inImage(firstMethod))
+                {
+                    continue;
+                }
+                for (std::size_t typeIndex = 0;
+                     typeIndex < EnhancedVtableLayoutTypeSlots.size();
+                     ++typeIndex)
+                {
+                    const std::uint32_t typeSlot =
+                        EnhancedVtableLayoutTypeSlots[typeIndex];
+                    std::uintptr_t typeMethod{};
+                    std::uintptr_t entityMethod{};
+                    std::memcpy(&typeMethod,
+                        buffer.data() + offset + typeSlot,
+                        sizeof(typeMethod));
+                    std::memcpy(&entityMethod,
+                        buffer.data() + offset + typeSlot + 0xB0u,
+                        sizeof(entityMethod));
+                    if (!inImage(typeMethod) || !inImage(entityMethod))
+                    {
+                        continue;
+                    }
+                    const auto type = shapeAt(typeMethod).TypeValue;
+                    std::array<std::uint8_t, 16> entityBytes{};
+                    if (!type || *type > 511u ||
+                        !ReadDynamicProbeCodeBytes(entityMethod, imageBase, entityBytes))
+                        continue;
+                    const auto typeValue = *type;
+                    for (std::size_t argumentIndex = 0;
+                         argumentIndex <
+                            EnhancedVtableLayoutArgumentDeltas.size();
+                         ++argumentIndex)
+                    {
+                        if (typeIndex == 2u && argumentIndex == 1u)
+                        {
+                            continue;
+                        }
+                        const std::size_t layoutIndex =
+                            typeIndex *
+                                EnhancedVtableLayoutArgumentDeltas.size() +
+                            argumentIndex;
+                        const std::uint32_t argumentSlot = typeSlot +
+                            EnhancedVtableLayoutArgumentDeltas[argumentIndex];
+                        std::uintptr_t argumentsMethod{};
+                        std::memcpy(&argumentsMethod,
+                            buffer.data() + offset + argumentSlot,
+                            sizeof(argumentsMethod));
+                        if (!inImage(argumentsMethod))
+                        {
+                            continue;
+                        }
+                        std::array<std::uint8_t, 16> argumentsBytes{};
+                        if (!ReadDynamicProbeCodeBytes(
+                                argumentsMethod, imageBase,
+                                argumentsBytes))
+                        {
+                            continue;
+                        }
+                        auto& layout =
+                            g_enhancedVtableLayoutSurveys[layoutIndex];
+                        const auto candidateRva =
+                            static_cast<std::uint32_t>(
+                                g_enhancedVtableSurveyDataBase +
+                                g_enhancedVtableSurveyCursor + offset -
+                                imageBase);
+                        const auto shape =
+                            shapeAt(argumentsMethod).Shape;
+                        RememberEnhancedVtableLayout(layout,
+                            candidateRva, typeValue, shape, imageBase);
+                    }
+                }
+            }
+        }
+        g_enhancedVtableSurveyCursor += step;
+        if (g_enhancedVtableSurveyCursor <
+            g_enhancedVtableSurveyDataSize)
+        {
+            return;
+        }
+        g_enhancedVtableSurveyState = 2u;
+        if (g_dynamicProbeLogPath[0] == L'\0')
+        {
+            BuildDynamicProbeLogPath();
+        }
+        CEventGenerator::Configuration::DiagnosticWriter* file{};
+        if (g_dynamicProbeLogPath[0] == L'\0' ||
+            (file = CEventGenerator::Configuration::OpenDiagnostic()) == nullptr)
+        {
+            return;
+        }
+        SYSTEMTIME time{};
+        GetLocalTime(&time);
+        CEventGenerator::Configuration::DiagnosticPrint(file,
+            "EnhancedVtableSurvey=1;Local=%04u-%02u-%02uT%02u:%02u:%02u.%03u;RdataRva=0x%llX;Bytes=%llu;BudgetBytesPerFrame=%zu;Matches=%llu;Shown=%zu;Groups=%zu;UntrackedGroupMatches=%llu;Sampling=region-stratified;ReadFailures=%u;GetterSlot=0x48;ArgumentsSlot=0x60;EntitySlot=0xF8;CEventIdentity=unverified;HookAdmission=no\n",
+            time.wYear, time.wMonth, time.wDay,
+            time.wHour, time.wMinute, time.wSecond, time.wMilliseconds,
+            static_cast<unsigned long long>(
+                g_enhancedVtableSurveyDataBase -
+                g_enhancedVtableSurveyImageBase),
+            static_cast<unsigned long long>(
+                g_enhancedVtableSurveyDataSize),
+            EnhancedVtableSurveyStepBytes,
+            static_cast<unsigned long long>(g_enhancedVtableSurveyMatches),
+            g_enhancedVtableSurveyShown,
+            g_enhancedVtableSurveyGroupCount,
+            static_cast<unsigned long long>(
+                g_enhancedVtableSurveyUntrackedGroups),
+            g_enhancedVtableSurveyReadFailures);
+        for (std::size_t index = 0;
+             index < g_enhancedVtableSurveySamples.size();
+             ++index)
+        {
+            const auto& sample = g_enhancedVtableSurveySamples[index];
+            if (sample.VtableRva == 0)
+            {
+                continue;
+            }
+            CEventGenerator::Configuration::DiagnosticPrint(file,
+                "EnhancedVtableCandidate=%zu;VtableRva=0x%X;TypeGetterRva=0x%X;ArgumentsGetterRva=0x%X;EntityGetterRva=0x%X;TypeValue=%u;TaskEnumCollision=%u;Evidence=structural-only;CEventIdentity=unverified\n",
+                index, sample.VtableRva, sample.TypeGetterRva,
+                sample.ArgumentsGetterRva, sample.EntityGetterRva,
+                sample.TypeValue,
+                std::binary_search(DynamicProbeTaskLikeTypes.begin(),
+                    DynamicProbeTaskLikeTypes.end(), sample.TypeValue)
+                    ? 1u : 0u);
+        }
+        std::array<std::size_t,
+            EnhancedVtableSurveyGroupCapacity> groupOrder{};
+        for (std::size_t index = 0;
+             index < g_enhancedVtableSurveyGroupCount; ++index)
+        {
+            groupOrder[index] = index;
+        }
+        std::sort(groupOrder.begin(),
+            groupOrder.begin() + g_enhancedVtableSurveyGroupCount,
+            [](std::size_t left, std::size_t right) noexcept
+            {
+                const auto& a = g_enhancedVtableSurveyGroups[left];
+                const auto& b = g_enhancedVtableSurveyGroups[right];
+                return a.Count != b.Count
+                    ? a.Count > b.Count
+                    : a.ArgumentsGetterRva < b.ArgumentsGetterRva;
+            });
+        std::array<std::uint32_t, 4> methodShapeGroups{};
+        std::array<std::uint64_t, 4> methodShapeMembers{};
+        std::size_t homogeneousGroups{};
+        std::uint64_t homogeneousMembers{};
+        for (std::size_t index = 0;
+             index < g_enhancedVtableSurveyGroupCount; ++index)
+        {
+            const auto& group = g_enhancedVtableSurveyGroups[index];
+            const std::size_t shape = group.ArgumentsShape <
+                methodShapeGroups.size() ? group.ArgumentsShape : 0u;
+            ++methodShapeGroups[shape];
+            methodShapeMembers[shape] += group.Count;
+            if (group.SameFirstTypeCount == group.Count)
+            {
+                ++homogeneousGroups;
+                homogeneousMembers += group.Count;
+            }
+        }
+        CEventGenerator::Configuration::DiagnosticPrint(file,
+            "EnhancedArgumentsShape=1;OtherGroups=%u;TrueGroups=%u;FalseGroups=%u;JumpGroups=%u;OtherMembers=%llu;TrueMembers=%llu;FalseMembers=%llu;JumpMembers=%llu;HomogeneousGroups=%zu;HomogeneousMembers=%llu;Shape=bounded-resolved-return;JumpMeans=unresolved-transfer;CEventIdentity=unverified;HookAdmission=no\n",
+            methodShapeGroups[0], methodShapeGroups[1],
+            methodShapeGroups[2], methodShapeGroups[3],
+            static_cast<unsigned long long>(methodShapeMembers[0]),
+            static_cast<unsigned long long>(methodShapeMembers[1]),
+            static_cast<unsigned long long>(methodShapeMembers[2]),
+            static_cast<unsigned long long>(methodShapeMembers[3]),
+            homogeneousGroups,
+            static_cast<unsigned long long>(homogeneousMembers));
+        for (std::size_t typeIndex = 0;
+             typeIndex < EnhancedVtableLayoutTypeSlots.size();
+             ++typeIndex)
+        {
+            for (std::size_t argumentIndex = 0;
+                 argumentIndex < EnhancedVtableLayoutArgumentDeltas.size();
+                 ++argumentIndex)
+            {
+                const std::size_t layoutIndex = typeIndex *
+                    EnhancedVtableLayoutArgumentDeltas.size() +
+                    argumentIndex;
+                const std::uint32_t typeSlot =
+                    EnhancedVtableLayoutTypeSlots[typeIndex];
+                const std::uint32_t argumentSlot = typeSlot +
+                    EnhancedVtableLayoutArgumentDeltas[argumentIndex];
+                const auto& layout =
+                    g_enhancedVtableLayoutSurveys[layoutIndex];
+                CEventGenerator::Configuration::DiagnosticPrint(file,
+                    "EnhancedVtableLayout=%zu;TypeSlot=0x%X;ArgumentsSlot=0x%X;EntitySlot=0x%X;Matches=%llu;Other=%llu;ResolvedTrue=%llu;ResolvedFalse=%llu;UnresolvedTransfer=%llu;TaskEnumCollisions=%llu;FirstVtableRva=0x%X;LastVtableRva=0x%X;FirstType=%u;FirstTypeSlotAddressRva=0x%X;FirstTrueVtableRva=0x%X;FirstTrueType=%u;PreUnreadable=%llu;PreNull=%llu;PreExecutable=%llu;PreImageData=%llu;PreOther=%llu;FirstBoundaryVtableRva=0x%X;FirstBoundaryType=%u;LayoutEvidence=relative-slots-only;CEventIdentity=unverified;HookAdmission=no\n",
+                    layoutIndex, typeSlot, argumentSlot,
+                    typeSlot + 0xB0u,
+                    static_cast<unsigned long long>(layout.Matches),
+                    static_cast<unsigned long long>(
+                        layout.ArgumentsShapeMatches[0]),
+                    static_cast<unsigned long long>(
+                        layout.ArgumentsShapeMatches[1]),
+                    static_cast<unsigned long long>(
+                        layout.ArgumentsShapeMatches[2]),
+                    static_cast<unsigned long long>(
+                        layout.ArgumentsShapeMatches[3]),
+                    static_cast<unsigned long long>(
+                        layout.TaskEnumCollisions),
+                    layout.FirstVtableRva, layout.LastVtableRva,
+                    layout.FirstType,
+                    layout.FirstVtableRva != 0u
+                        ? layout.FirstVtableRva + typeSlot : 0u,
+                    layout.FirstTrueVtableRva, layout.FirstTrueType,
+                    static_cast<unsigned long long>(
+                        layout.PredecessorKinds[0]),
+                    static_cast<unsigned long long>(
+                        layout.PredecessorKinds[1]),
+                    static_cast<unsigned long long>(
+                        layout.PredecessorKinds[2]),
+                    static_cast<unsigned long long>(
+                        layout.PredecessorKinds[3]),
+                    static_cast<unsigned long long>(
+                        layout.PredecessorKinds[4]),
+                    layout.FirstBoundaryVtableRva,
+                    layout.FirstBoundaryType);
+            }
+        }
+        const std::size_t showGroups = std::min<std::size_t>(
+            g_enhancedVtableSurveyGroupCount,
+            EnhancedVtableSurveyTopGroupCount);
+        for (std::size_t index = 0; index < showGroups; ++index)
+        {
+            const auto& group = g_enhancedVtableSurveyGroups[
+                groupOrder[index]];
+            CEventGenerator::Configuration::DiagnosticPrint(file,
+                "EnhancedVtableGroup=%zu;ArgumentsGetterRva=0x%X;Members=%u;FirstVtableRva=0x%X;LastVtableRva=0x%X;FirstType=%u;MinType=%u;MaxType=%u;SameFirstType=%u;TaskEnumCollisions=%u;ArgumentsShape=%u;CEventIdentity=unverified\n",
+                index, group.ArgumentsGetterRva, group.Count,
+                group.FirstVtableRva, group.LastVtableRva,
+                group.FirstType, group.MinType, group.MaxType,
+                group.SameFirstTypeCount, group.TaskEnumCollisions,
+                group.ArgumentsShape);
+            const auto method =
+                g_enhancedVtableSurveyImageBase + group.ArgumentsGetterRva;
+            const auto trace = TraceDynamicProbeMethod(method, g_enhancedVtableSurveyImageBase);
+            AppendMethodTrace(file, "structural-arguments-group", index, 0x60u,
+                method, g_enhancedVtableSurveyImageBase, trace);
+            std::array<std::uint8_t, 16> bytes{};
+            if (ReadDynamicProbeCodeBytes(method,
+                    g_enhancedVtableSurveyImageBase, bytes))
+            {
+                std::array<char, 33> hex{};
+                constexpr char digits[] = "0123456789ABCDEF";
+                for (std::size_t i = 0; i < bytes.size(); ++i)
+                {
+                    hex[i * 2] = digits[bytes[i] >> 4];
+                    hex[i * 2 + 1] = digits[bytes[i] & 0x0Fu];
+                }
+                CEventGenerator::Configuration::DiagnosticPrint(file,
+                    "ArgumentsMethodFingerprint=1;Edition=Enhanced;Group=%zu;Slot=0x60;MethodRva=0x%X;Bytes=%s;Evidence=structural-only\n",
+                    index, group.ArgumentsGetterRva, hex.data());
+            }
+        }
+        std::size_t shownTrueGroups{};
+        for (std::size_t index = 0;
+             index < g_enhancedVtableSurveyGroupCount &&
+                shownTrueGroups < EnhancedVtableSurveyTrueGroupCount;
+             ++index)
+        {
+            const auto& group = g_enhancedVtableSurveyGroups[
+                groupOrder[index]];
+            if (group.ArgumentsShape != 1u)
+            {
+                continue;
+            }
+            CEventGenerator::Configuration::DiagnosticPrint(file,
+                "EnhancedArgumentsTrueGroup=%zu;ArgumentsGetterRva=0x%X;Members=%u;FirstVtableRva=0x%X;LastVtableRva=0x%X;FirstType=%u;MinType=%u;MaxType=%u;SameFirstType=%u;TaskEnumCollisions=%u;Evidence=structural-only;CEventIdentity=unverified\n",
+                shownTrueGroups, group.ArgumentsGetterRva,
+                group.Count, group.FirstVtableRva, group.LastVtableRva,
+                group.FirstType, group.MinType, group.MaxType,
+                group.SameFirstTypeCount, group.TaskEnumCollisions);
+            ++shownTrueGroups;
+        }
+        static_cast<void>(CEventGenerator::Configuration::CloseDiagnostic(file));
+    }
+
     void AppendDynamicProbeControlEvent(
         const char* phase,
         std::uint32_t reason = 0) noexcept
@@ -3170,784 +3495,72 @@ namespace
         {
             return;
         }
-        std::FILE* file{};
-        if (_wfopen_s(&file, g_dynamicProbeLogPath.data(), L"ab") != 0 ||
-            file == nullptr)
+        CEventGenerator::Configuration::DiagnosticWriter* file{};
+        if ((file = CEventGenerator::Configuration::OpenDiagnostic()) == nullptr)
         {
             return;
         }
         SYSTEMTIME time{};
         GetLocalTime(&time);
-        std::fprintf(file,
+        CEventGenerator::Configuration::DiagnosticPrint(file,
             "probe-control: phase=%s local=%02u:%02u:%02u.%03u "
-            "armed=%u active=%u virtual=%u walker=%u "
-            "sessions=%u hits=%llu reason=%u mode=automatic window-ms=%llu "
-            "first-site-rva=0x%X selected-site=%u quiet-sessions=%u\n",
+            "armed=0 active=0 virtual=0 walker=0 sessions=0 hits=0 reason=%u mode=read-only status=%u\n",
             phase,
             static_cast<unsigned int>(time.wHour),
             static_cast<unsigned int>(time.wMinute),
             static_cast<unsigned int>(time.wSecond),
             static_cast<unsigned int>(time.wMilliseconds),
-            g_dynamicProbeArmed.load(std::memory_order_acquire) ? 1u : 0u,
-            g_dynamicProbeActive.load(std::memory_order_acquire) ? 1u : 0u,
-            g_dynamicProbeVirtualSiteCount.load(std::memory_order_acquire),
-            g_dynamicProbeWalkerSiteCount.load(std::memory_order_acquire),
-            g_dynamicProbeSessionCount.load(std::memory_order_acquire),
-            static_cast<unsigned long long>(
-                g_dynamicProbeHitCount.load(std::memory_order_acquire)),
-            reason,
-            static_cast<unsigned long long>(DynamicProbeMaximumSessionMs),
-            g_dynamicProbeVirtualSiteCount.load(std::memory_order_acquire) != 0
-                ? g_dynamicProbeVirtualSites[0].CallsiteRva : 0u,
-            g_dynamicProbeSelectedVirtualSite.load(std::memory_order_acquire),
-            g_dynamicProbeQuietSessions);
-        static_cast<void>(std::fclose(file));
+            reason, std::to_underlying(g_status.load(std::memory_order_acquire)));
+        static_cast<void>(CEventGenerator::Configuration::CloseDiagnostic(file));
     }
 
-    [[nodiscard]] const char* DynamicProbeRecordKindName(
-        std::uint32_t value) noexcept
+    void AppendProductionSnapshot() noexcept
     {
-        if (value ==
-            static_cast<std::uint32_t>(
-                DynamicProbeRecordKind::WalkerEntry))
+        if (!Configuration::LogEnabled()) return;
+        if (g_dynamicProbeLogPath[0] == L'\0') BuildDynamicProbeLogPath();
+        if (g_dynamicProbeLogPath[0] == L'\0') return;
+        CEventGenerator::Configuration::DiagnosticWriter* file{};
+        if ((file = CEventGenerator::Configuration::OpenDiagnostic()) == nullptr) return;
+        SYSTEMTIME time{};
+        GetLocalTime(&time);
+        const auto load = [](const auto& counter) noexcept
+        { return static_cast<unsigned long long>(counter.load(std::memory_order_relaxed)); };
+        constexpr std::array streamNames{"Reaction", "Group", "Global", "Damage"};
+        for (std::size_t i = 0; i < g_productionMetrics.size(); ++i)
         {
-            return "WalkerEntry";
+            CEventGenerator::Configuration::DiagnosticPrint(file, "ProductionCapture=1;Local=%02u:%02u:%02u.%03u;Edition=%u;Build=%u;Stream=%s;Mode=%s",
+                static_cast<unsigned>(time.wHour), static_cast<unsigned>(time.wMinute),
+                static_cast<unsigned>(time.wSecond), static_cast<unsigned>(time.wMilliseconds),
+                std::to_underlying(g_gameEdition.load(std::memory_order_relaxed)),
+                g_gameBuild.load(std::memory_order_relaxed), streamNames[i], i == std::to_underlying(EventStream::Damage) ? "direct-metadata" : "dispatch");
+            for (std::size_t metric = 0; metric < CaptureMetricNames.size(); ++metric)
+                CEventGenerator::Configuration::DiagnosticPrint(file, ";%s=%llu", CaptureMetricNames[metric], load(g_productionMetrics[i][metric]));
+            CEventGenerator::Configuration::DiagnosticPrint(file, ";Scope=process-cumulative-relaxed-snapshot\n");
         }
-        if (value ==
-            static_cast<std::uint32_t>(
-                DynamicProbeRecordKind::VirtualCall))
+        const auto rulesFor = [](const auto& masks, std::uint8_t bit) noexcept
         {
-            return "VirtualCall";
-        }
-        return "Unknown";
+            return static_cast<unsigned>(std::ranges::count_if(masks, [bit](const auto& value)
+            { return (value.load(std::memory_order_relaxed) & bit) != 0; }));
+        };
+        const auto detailedRules = static_cast<unsigned>(std::ranges::count_if(g_detailedEventIds, [](const auto& value)
+        { return value.load(std::memory_order_relaxed) != EmptyDetailedEventId; }));
+        CEventGenerator::Configuration::DiagnosticPrint(file, "ProductionPolicy=1;DirectRules=%u,%u,%u;CatalogRules=%u,%u,%u;DetailedRules=%u;DirectClears=%llu;DirectSets=%llu;CatalogClears=%llu;CatalogSets=%llu;DetailedClears=%llu;DetailedAdds=%llu;Scope=observed-mask-snapshot-not-lifecycle-epoch\n",
+            rulesFor(g_captureStreamMasks, ReactionStreamMask), rulesFor(g_captureStreamMasks, GroupStreamMask), rulesFor(g_captureStreamMasks, GlobalStreamMask),
+            rulesFor(g_catalogCaptureStreamMasks, ReactionStreamMask), rulesFor(g_catalogCaptureStreamMasks, GroupStreamMask), rulesFor(g_catalogCaptureStreamMasks, GlobalStreamMask),
+            detailedRules, load(g_directPolicyClears), load(g_directPolicySets), load(g_catalogPolicyClears), load(g_catalogPolicySets),
+            load(g_detailedPolicyClears), load(g_detailedPolicyAdds));
+        const auto& queue = EventQueue::Instance();
+        CEventGenerator::Configuration::DiagnosticPrint(file, "ProductionQueue=1;Pending=%llu;Dropped=%llu;Dequeued=%llu;Status=%u;Scope=process-cumulative-relaxed-snapshot\n",
+            static_cast<unsigned long long>(queue.PendingCount()), static_cast<unsigned long long>(queue.DroppedCount()),
+            static_cast<unsigned long long>(queue.DequeuedCount()), std::to_underlying(GetStatus()));
+        static_cast<void>(CEventGenerator::Configuration::CloseDiagnostic(file));
     }
 
-    void AppendDynamicProbePathSummaries(
-        std::FILE* file,
-        std::uint64_t firstSequence,
-        std::uint64_t totalRecords) noexcept
+    void PrepareReadOnlyProbeDiagnostics(const EventLocatorResult& located) noexcept
     {
-        std::array<std::uint64_t, 64> events{};
-        std::size_t eventCount{};
-        for (std::uint64_t sequence = firstSequence;
-             sequence <= totalRecords;
-             ++sequence)
-        {
-            const auto& record = g_dynamicProbeRecords[
-                static_cast<std::size_t>(
-                    (sequence - 1) % DynamicProbeRecordCapacity)];
-            if (record.Sequence.load(std::memory_order_acquire) != sequence)
-            {
-                continue;
-            }
-            const std::uint64_t event =
-                record.Event.load(std::memory_order_relaxed);
-            if (event == 0)
-            {
-                continue;
-            }
-            bool exists{};
-            for (std::size_t index = 0; index < eventCount; ++index)
-            {
-                if (events[index] == event)
-                {
-                    exists = true;
-                    break;
-                }
-            }
-            if (!exists && eventCount < events.size())
-            {
-                events[eventCount++] = event;
-            }
-        }
-
-        for (std::size_t eventIndex = 0;
-             eventIndex < eventCount;
-             ++eventIndex)
-        {
-            const std::uint64_t event = events[eventIndex];
-            std::uint32_t eventType = DynamicProbeUnknownEventType;
-            for (std::uint64_t sequence = firstSequence;
-                 sequence <= totalRecords;
-                 ++sequence)
-            {
-                const auto& record = g_dynamicProbeRecords[
-                    static_cast<std::size_t>(
-                        (sequence - 1) % DynamicProbeRecordCapacity)];
-                if (record.Sequence.load(std::memory_order_acquire) ==
-                        sequence &&
-                    record.Event.load(std::memory_order_relaxed) == event)
-                {
-                    const std::uint32_t candidate =
-                        record.EventType.load(std::memory_order_relaxed);
-                    if (candidate != DynamicProbeUnknownEventType)
-                    {
-                        eventType = candidate;
-                        break;
-                    }
-                }
-            }
-            std::fprintf(
-                file,
-                "PathEvent=0x%llX;EventType=%u;Steps=",
-                static_cast<unsigned long long>(event),
-                eventType);
-            bool firstStep = true;
-            for (std::uint64_t sequence = firstSequence;
-                 sequence <= totalRecords;
-                 ++sequence)
-            {
-                const auto& record = g_dynamicProbeRecords[
-                    static_cast<std::size_t>(
-                        (sequence - 1) % DynamicProbeRecordCapacity)];
-                if (record.Sequence.load(std::memory_order_acquire) !=
-                        sequence ||
-                    record.Event.load(std::memory_order_relaxed) != event)
-                {
-                    continue;
-                }
-                if (!firstStep)
-                {
-                    std::fputc(',', file);
-                }
-                firstStep = false;
-                const std::uint32_t kind =
-                    record.Kind.load(std::memory_order_relaxed);
-                if (kind ==
-                    static_cast<std::uint32_t>(
-                        DynamicProbeRecordKind::WalkerEntry))
-                {
-                    std::fprintf(
-                        file,
-                        "W:0x%X/Args=0x%X",
-                        record.WalkerRva.load(std::memory_order_relaxed),
-                        record.EventArgumentMask.load(
-                            std::memory_order_relaxed));
-                }
-                else
-                {
-                    std::fprintf(
-                        file,
-                        "V:0x%X/0x%X",
-                        record.WalkerRva.load(std::memory_order_relaxed),
-                        record.SlotOffset.load(std::memory_order_relaxed));
-                }
-            }
-            std::fputc('\n', file);
-        }
-    }
-
-    void AppendDynamicProbeSnapshot() noexcept
-    {
-        if (!CEventGenerator::Configuration::LogEnabled())
-        {
+        if (located.Targets.Edition != GameEdition::Enhanced || located.State != Status::HookNotFound)
             return;
-        }
-        if (g_dynamicProbeLogPath[0] == L'\0')
-        {
-            BuildDynamicProbeLogPath();
-        }
-        std::FILE* file{};
-        if (_wfopen_s(
-                &file,
-                g_dynamicProbeLogPath.data(),
-                L"ab") != 0 ||
-            file == nullptr)
-        {
-            return;
-        }
-        const std::uint32_t session =
-            g_dynamicProbeSessionCount.load(std::memory_order_acquire);
-        const std::uint32_t virtualSiteCount =
-            g_dynamicProbeVirtualSiteCount.load(std::memory_order_acquire);
-        const std::uint32_t walkerSiteCount =
-            g_dynamicProbeWalkerSiteCount.load(std::memory_order_acquire);
-        const std::uint64_t totalRecords =
-            g_dynamicProbeRecordSequence.load(std::memory_order_acquire);
-        const std::uint64_t walkerHistory =
-            g_dynamicProbeWalkerHistorySequence.load(
-                std::memory_order_acquire);
-        const std::uint64_t startTick =
-            g_dynamicProbeSessionStartTick.load(std::memory_order_acquire);
-        const std::uint64_t endTick = GetTickCount64();
-        std::fprintf(
-            file,
-            "Session=%u;LocatorRevision=%u;Mode=EventGatedCorrelation;StartTick=%llu;EndTick=%llu;VirtualSites=%u;WalkerSites=%u;Hits=%llu;Records=%llu;WalkerHistory=%llu;SelectedSite=%u\n",
-            session,
-            LocatorRevision,
-            static_cast<unsigned long long>(startTick),
-            static_cast<unsigned long long>(endTick),
-            virtualSiteCount,
-            walkerSiteCount,
-            static_cast<unsigned long long>(
-                g_dynamicProbeHitCount.load(std::memory_order_acquire)),
-            static_cast<unsigned long long>(totalRecords),
-            static_cast<unsigned long long>(walkerHistory),
-            g_dynamicProbeSelectedVirtualSite.load(std::memory_order_acquire));
-        for (std::uint32_t index = 0;
-             index < virtualSiteCount;
-             ++index)
-        {
-            const auto& site = g_dynamicProbeVirtualSites[index];
-            std::fprintf(
-                file,
-                "VirtualSite=%u;WalkerRva=0x%X;CallsiteRva=0x%X;Slot=0x%X;PreHits=%llu;PostHits=%llu\n",
-                index,
-                site.WalkerRva,
-                site.CallsiteRva,
-                site.SlotOffset,
-                static_cast<unsigned long long>(
-                    site.PreHits.load(std::memory_order_acquire)),
-                static_cast<unsigned long long>(
-                    site.PostHits.load(std::memory_order_acquire)));
-        }
-        for (std::uint32_t index = 0;
-             index < walkerSiteCount;
-             ++index)
-        {
-            const auto& site = g_dynamicProbeWalkerSites[index];
-            std::fprintf(
-                file,
-                "WalkerSite=%u;WalkerRva=0x%X;PreHits=%llu;PostHits=%llu\n",
-                index,
-                site.WalkerRva,
-                static_cast<unsigned long long>(
-                    site.PreHits.load(std::memory_order_acquire)),
-                static_cast<unsigned long long>(
-                    site.PostHits.load(std::memory_order_acquire)));
-        }
-        const auto mainModuleBase = reinterpret_cast<std::uintptr_t>(
-            GetModuleHandleW(nullptr));
-        const std::uint64_t firstSequence =
-            totalRecords > DynamicProbeRecordCapacity
-                ? totalRecords - DynamicProbeRecordCapacity + 1
-                : 1;
-        for (std::uint64_t sequence = firstSequence;
-             sequence <= totalRecords;
-             ++sequence)
-        {
-            const auto& record = g_dynamicProbeRecords[
-                static_cast<std::size_t>(
-                    (sequence - 1) % DynamicProbeRecordCapacity)];
-            if (record.Sequence.load(std::memory_order_acquire) != sequence)
-            {
-                continue;
-            }
-            const std::uint32_t eventType =
-                record.EventType.load(std::memory_order_relaxed);
-            std::fprintf(
-                file,
-                "Record=%llu;Kind=%s;Tick=%llu;Thread=%u;WalkerRva=0x%X;CallsiteRva=0x%X;Slot=0x%X;EventType=%u;EventTypeKnown=%u;Event=0x%llX;EventArgMask=0x%X;Vtable=0x%llX;Target=0x%llX;RCX=0x%llX;RDX=0x%llX;R8=0x%llX;R9=0x%llX;RSP=0x%llX;ReturnAddress=0x%llX;ReturnAddressRva=0x%llX;ReturnValue=0x%llX\n",
-                static_cast<unsigned long long>(sequence),
-                DynamicProbeRecordKindName(
-                    record.Kind.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(
-                    record.Tick.load(std::memory_order_relaxed)),
-                record.ThreadId.load(std::memory_order_relaxed),
-                record.WalkerRva.load(std::memory_order_relaxed),
-                record.CallsiteRva.load(std::memory_order_relaxed),
-                record.SlotOffset.load(std::memory_order_relaxed),
-                eventType,
-                eventType != DynamicProbeUnknownEventType ? 1u : 0u,
-                static_cast<unsigned long long>(
-                    record.Event.load(std::memory_order_relaxed)),
-                record.EventArgumentMask.load(std::memory_order_relaxed),
-                static_cast<unsigned long long>(
-                    record.Vtable.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(
-                    record.Target.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(
-                    record.Rcx.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(
-                    record.Rdx.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(
-                    record.R8.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(
-                    record.R9.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(
-                    record.Rsp.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(
-                    record.ReturnAddress.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(
-                    mainModuleBase != 0 &&
-                        record.ReturnAddress.load(std::memory_order_relaxed) >=
-                            mainModuleBase
-                        ? record.ReturnAddress.load(std::memory_order_relaxed) -
-                            mainModuleBase
-                        : 0),
-                static_cast<unsigned long long>(
-                    record.ReturnValue.load(std::memory_order_relaxed)));
-        }
-        AppendDynamicProbePathSummaries(
-            file,
-            firstSequence,
-            totalRecords);
-        std::fputs("EndSession\n", file);
-        std::fclose(file);
-    }
-
-    void RestoreDynamicProbeBreakpoints() noexcept
-    {
-        const std::uint32_t virtualCount =
-            g_dynamicProbeVirtualSiteCount.load(std::memory_order_acquire);
-        const std::uint32_t selected =
-            g_dynamicProbeSelectedVirtualSite.load(std::memory_order_acquire);
-        if (selected < virtualCount)
-        {
-            WriteDynamicProbeByte(
-                g_dynamicProbeVirtualSites[selected].Pre,
-                g_dynamicProbeVirtualSites[selected].PreOriginal);
-            WriteDynamicProbeByte(
-                g_dynamicProbeVirtualSites[selected].Post,
-                g_dynamicProbeVirtualSites[selected].PostOriginal);
-        }
-        const std::uint32_t walkerCount =
-            g_dynamicProbeWalkerSiteCount.load(std::memory_order_acquire);
-        for (std::uint32_t index = 0; index < walkerCount; ++index)
-        {
-            WriteDynamicProbeByte(
-                g_dynamicProbeWalkerSites[index].Pre,
-                g_dynamicProbeWalkerSites[index].PreOriginal);
-            WriteDynamicProbeByte(
-                g_dynamicProbeWalkerSites[index].Post,
-                g_dynamicProbeWalkerSites[index].PostOriginal);
-        }
-    }
-
-    void StopDynamicProbe(bool writeSnapshot) noexcept
-    {
-        if (!g_dynamicProbeActive.load(std::memory_order_acquire))
-        {
-            return;
-        }
-        RestoreDynamicProbeBreakpoints();
-        void* handler = g_dynamicProbeHandler.exchange(
-            nullptr,
-            std::memory_order_acq_rel);
-        if (handler != nullptr)
-        {
-            static_cast<void>(RemoveVectoredExceptionHandler(handler));
-        }
-        RestoreDynamicProbePages();
-        g_dynamicProbeActive.store(false, std::memory_order_release);
-        if (writeSnapshot)
-        {
-            AppendDynamicProbeSnapshot();
-        }
-        AppendDynamicProbeControlEvent("stopped");
-    }
-
-    [[nodiscard]] bool StartDynamicProbe() noexcept
-    {
-#if defined(_M_X64) || defined(__x86_64__)
-        if (!g_dynamicProbeArmed.load(std::memory_order_acquire) ||
-            g_dynamicProbeActive.load(std::memory_order_acquire))
-        {
-            AppendDynamicProbeControlEvent("start-rejected", 1);
-            return false;
-        }
-        ResetDynamicProbeSessionData();
-        g_dynamicProbePageCount.store(0, std::memory_order_release);
-        const std::uint32_t virtualCount =
-            g_dynamicProbeVirtualSiteCount.load(std::memory_order_acquire);
-        const std::uint32_t walkerCount =
-            g_dynamicProbeWalkerSiteCount.load(std::memory_order_acquire);
-        if (virtualCount == 0)
-        {
-            AppendDynamicProbeControlEvent("start-failed", 2);
-            return false;
-        }
-        const std::uint32_t selected =
-            g_dynamicProbeNextVirtualSite % virtualCount;
-        g_dynamicProbeSelectedVirtualSite.store(
-            selected, std::memory_order_release);
-        if (!AddDynamicProbeWritablePage(
-                g_dynamicProbeVirtualSites[selected].Pre) ||
-            !AddDynamicProbeWritablePage(
-                g_dynamicProbeVirtualSites[selected].Post))
-        {
-            RestoreDynamicProbePages();
-            AppendDynamicProbeControlEvent("start-failed", 2);
-            return false;
-        }
-        for (std::uint32_t index = 0; index < walkerCount; ++index)
-        {
-            if (!AddDynamicProbeWritablePage(
-                    g_dynamicProbeWalkerSites[index].Pre) ||
-                !AddDynamicProbeWritablePage(
-                    g_dynamicProbeWalkerSites[index].Post))
-            {
-                RestoreDynamicProbePages();
-                AppendDynamicProbeControlEvent("start-failed", 3);
-                return false;
-            }
-        }
-        void* handler =
-            AddVectoredExceptionHandler(
-                1,
-                DynamicProbeExceptionHandler);
-        if (handler == nullptr)
-        {
-            RestoreDynamicProbePages();
-            AppendDynamicProbeControlEvent("start-failed", 4);
-            return false;
-        }
-        g_dynamicProbeHandler.store(
-            handler,
-            std::memory_order_release);
-        g_dynamicProbeSessionCount.fetch_add(
-            1,
-            std::memory_order_acq_rel);
-        g_dynamicProbeActive.store(true, std::memory_order_release);
-        WriteDynamicProbeByte(
-            g_dynamicProbeVirtualSites[selected].Pre,
-            DynamicProbeBreakpoint);
-        for (std::uint32_t index = 0; index < walkerCount; ++index)
-        {
-            WriteDynamicProbeByte(
-                g_dynamicProbeWalkerSites[index].Pre,
-                DynamicProbeBreakpoint);
-        }
-        AppendDynamicProbeControlEvent("started");
-        return true;
-#else
-        return false;
-#endif
-    }
-
-    [[nodiscard]] std::uint32_t DynamicProbeVirtualInstructionLength(
-        const EnhancedVirtualSlotCallsiteDiagnostic& callsite,
-        const std::byte* pre) noexcept
-    {
-        if (pre == nullptr)
-        {
-            return 0;
-        }
-        const auto* bytes =
-            reinterpret_cast<const std::uint8_t*>(pre);
-        if (bytes[0] != 0xFF)
-        {
-            return 0;
-        }
-        if (bytes[1] == 0x50 &&
-            callsite.SlotOffset <= 0x7Fu &&
-            bytes[2] ==
-                static_cast<std::uint8_t>(callsite.SlotOffset))
-        {
-            return 3;
-        }
-        if (bytes[1] == 0x90)
-        {
-            std::uint32_t displacement{};
-            std::memcpy(
-                &displacement,
-                bytes + 2,
-                sizeof(displacement));
-            if (displacement == callsite.SlotOffset)
-            {
-                return 6;
-            }
-        }
-        return 0;
-    }
-
-    [[nodiscard]] std::uint32_t DynamicProbeWalkerInstructionLength(
-        const std::byte* pre) noexcept
-    {
-        if (pre == nullptr)
-        {
-            return 0;
-        }
-        hde64s instruction{};
-        const unsigned int length =
-            hde64_disasm(pre, &instruction);
-        if (length == 0 ||
-            length > 15 ||
-            (instruction.flags & F_ERROR) != 0)
-        {
-            return 0;
-        }
-        const std::uint8_t opcode = instruction.opcode;
-        if (opcode == 0xC2 ||
-            opcode == 0xC3 ||
-            opcode == 0xCA ||
-            opcode == 0xCB ||
-            opcode == 0xE8 ||
-            opcode == 0xE9 ||
-            opcode == 0xEA ||
-            opcode == 0xEB ||
-            (opcode >= 0x70 && opcode <= 0x7F) ||
-            (opcode >= 0xE0 && opcode <= 0xE3) ||
-            (opcode == 0x0F &&
-             instruction.opcode2 >= 0x80 &&
-             instruction.opcode2 <= 0x8F))
-        {
-            return 0;
-        }
-        if (opcode == 0xFF &&
-            (instruction.modrm_reg == 2 ||
-             instruction.modrm_reg == 3 ||
-             instruction.modrm_reg == 4 ||
-             instruction.modrm_reg == 5))
-        {
-            return 0;
-        }
-        return length;
-    }
-
-    void ArmDynamicProbe(
-        const EventLocatorResult& located) noexcept
-    {
-        if (located.Targets.Edition != GameEdition::Enhanced ||
-            located.Diagnostics.Failure !=
-                LocatorFailure::EnhancedDispatchUnresolved)
-        {
-            return;
-        }
-        auto* imageBase =
-            reinterpret_cast<std::byte*>(
-                GetModuleHandleW(nullptr));
-        if (imageBase == nullptr)
-        {
-            return;
-        }
-
-        std::uint32_t virtualCount{};
-        const std::uint32_t virtualDiagnosticCount =
-            std::min<std::uint32_t>(
-                located.Diagnostics.VirtualSlotCallsiteDiagnosticCount,
-                static_cast<std::uint32_t>(
-                    located.Diagnostics.VirtualSlotCallsites.size()));
-        for (std::uint32_t index = 0;
-             index < virtualDiagnosticCount &&
-             virtualCount < g_dynamicProbeVirtualSites.size();
-             ++index)
-        {
-            const auto& callsite =
-                located.Diagnostics.VirtualSlotCallsites[index];
-            if (callsite.CallsiteRva == 0)
-            {
-                continue;
-            }
-            auto* pre =
-                imageBase + callsite.CallsiteRva;
-            const std::uint32_t length =
-                DynamicProbeVirtualInstructionLength(
-                    callsite,
-                    pre);
-            if (length == 0)
-            {
-                continue;
-            }
-            auto* post = pre + length;
-            if (DynamicProbeEndpointInUse(
-                    pre,
-                    virtualCount,
-                    0) ||
-                DynamicProbeEndpointInUse(
-                    post,
-                    virtualCount,
-                    0))
-            {
-                continue;
-            }
-            auto& site =
-                g_dynamicProbeVirtualSites[virtualCount];
-            site.Pre = pre;
-            site.Post = post;
-            site.PreOriginal =
-                reinterpret_cast<const std::uint8_t*>(pre)[0];
-            site.PostOriginal =
-                reinterpret_cast<const std::uint8_t*>(post)[0];
-            site.WalkerRva = callsite.WalkerRva;
-            site.CallsiteRva = callsite.CallsiteRva;
-            site.SlotOffset = callsite.SlotOffset;
-            ++virtualCount;
-        }
-
-        if (virtualCount == 0)
-        {
-            const auto& stack = located.Diagnostics.EnhancedStackPath;
-            if (stack.CallsiteRva != 0 &&
-                stack.SlotOffset == DynamicProbeEventTypeSlotOffset)
-            {
-                auto* pre = imageBase + stack.CallsiteRva;
-                MEMORY_BASIC_INFORMATION memory{};
-                if (VirtualQuery(pre, &memory, sizeof(memory)) ==
-                    sizeof(memory) && memory.State == MEM_COMMIT &&
-                    (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0 &&
-                    ((memory.Protect & 0xFFu) == PAGE_EXECUTE ||
-                     (memory.Protect & 0xFFu) == PAGE_EXECUTE_READ ||
-                     (memory.Protect & 0xFFu) == PAGE_EXECUTE_READWRITE ||
-                     (memory.Protect & 0xFFu) == PAGE_EXECUTE_WRITECOPY))
-                {
-                    const auto begin =
-                        reinterpret_cast<std::uintptr_t>(memory.BaseAddress);
-                    const auto address =
-                        reinterpret_cast<std::uintptr_t>(pre);
-                    if (address >= begin &&
-                        address - begin < memory.RegionSize &&
-                        memory.RegionSize - (address - begin) >= 8)
-                    {
-                        EnhancedVirtualSlotCallsiteDiagnostic diagnostic{};
-                        diagnostic.SlotOffset = stack.SlotOffset;
-                        const std::uint32_t length =
-                            DynamicProbeVirtualInstructionLength(
-                                diagnostic, pre);
-                        if (length != 0)
-                        {
-                            auto& site = g_dynamicProbeVirtualSites[0];
-                            site.Pre = pre;
-                            site.Post = pre + length;
-                            site.PreOriginal =
-                                reinterpret_cast<const std::uint8_t*>(pre)[0];
-                            site.PostOriginal =
-                                reinterpret_cast<const std::uint8_t*>(site.Post)[0];
-                            site.WalkerRva =
-                                located.Diagnostics.CEventCountFunctionRva;
-                            site.CallsiteRva = stack.CallsiteRva;
-                            site.SlotOffset = stack.SlotOffset;
-                            virtualCount = 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        const std::uint32_t virtualCallCount =
-            std::min<std::uint32_t>(
-                located.Diagnostics.EnhancedVirtualCallDiagnosticCount,
-                static_cast<std::uint32_t>(
-                    located.Diagnostics.EnhancedVirtualCalls.size()));
-        for (std::uint32_t index = 0;
-             index < virtualCallCount && virtualCount < 2;
-             ++index)
-        {
-            const auto& call = located.Diagnostics.EnhancedVirtualCalls[index];
-            if (call.OwnerRva != located.Diagnostics.EventTypeFunctionRva ||
-                call.SlotOffset != DynamicProbeEventTypeSlotOffset ||
-                call.CallsiteRva == 0)
-            {
-                continue;
-            }
-            auto* pre = imageBase + call.CallsiteRva;
-            MEMORY_BASIC_INFORMATION memory{};
-            if (VirtualQuery(pre, &memory, sizeof(memory)) != sizeof(memory) ||
-                memory.State != MEM_COMMIT ||
-                (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 ||
-                ((memory.Protect & 0xFFu) != PAGE_EXECUTE &&
-                 (memory.Protect & 0xFFu) != PAGE_EXECUTE_READ &&
-                 (memory.Protect & 0xFFu) != PAGE_EXECUTE_READWRITE &&
-                 (memory.Protect & 0xFFu) != PAGE_EXECUTE_WRITECOPY))
-            {
-                continue;
-            }
-            const auto begin =
-                reinterpret_cast<std::uintptr_t>(memory.BaseAddress);
-            const auto address = reinterpret_cast<std::uintptr_t>(pre);
-            if (address < begin ||
-                address - begin >= memory.RegionSize ||
-                memory.RegionSize - (address - begin) < 8)
-            {
-                continue;
-            }
-            EnhancedVirtualSlotCallsiteDiagnostic diagnostic{};
-            diagnostic.SlotOffset = call.SlotOffset;
-            const auto length = DynamicProbeVirtualInstructionLength(
-                diagnostic, pre);
-            if (length == 0 ||
-                DynamicProbeEndpointInUse(pre, virtualCount, 0) ||
-                DynamicProbeEndpointInUse(pre + length, virtualCount, 0))
-            {
-                continue;
-            }
-            auto& site = g_dynamicProbeVirtualSites[virtualCount];
-            site.Pre = pre;
-            site.Post = pre + length;
-            site.PreOriginal =
-                reinterpret_cast<const std::uint8_t*>(pre)[0];
-            site.PostOriginal =
-                reinterpret_cast<const std::uint8_t*>(site.Post)[0];
-            site.WalkerRva = call.OwnerRva;
-            site.CallsiteRva = call.CallsiteRva;
-            site.SlotOffset = call.SlotOffset;
-            ++virtualCount;
-        }
-
-        std::uint32_t walkerCount{};
-        const std::uint32_t candidateCount =
-            std::min<std::uint32_t>(
-                located.Diagnostics.EnhancedCandidateDiagnosticCount,
-                static_cast<std::uint32_t>(
-                    located.Diagnostics.EnhancedCandidates.size()));
-        for (std::uint32_t index = 0;
-             index < candidateCount &&
-             walkerCount < g_dynamicProbeWalkerSites.size();
-             ++index)
-        {
-            const auto& candidate =
-                located.Diagnostics.EnhancedCandidates[index];
-            if (candidate.Rva == 0 ||
-                (candidate.Relations &
-                    DynamicProbeEventObjectFlowRelation) == 0)
-            {
-                continue;
-            }
-            auto* pre = imageBase + candidate.Rva;
-            const std::uint32_t length =
-                DynamicProbeWalkerInstructionLength(pre);
-            if (length == 0)
-            {
-                continue;
-            }
-            auto* post = pre + length;
-            if (DynamicProbeEndpointInUse(
-                    pre,
-                    virtualCount,
-                    walkerCount) ||
-                DynamicProbeEndpointInUse(
-                    post,
-                    virtualCount,
-                    walkerCount))
-            {
-                continue;
-            }
-            auto& site =
-                g_dynamicProbeWalkerSites[walkerCount];
-            site.Pre = pre;
-            site.Post = post;
-            site.PreOriginal =
-                reinterpret_cast<const std::uint8_t*>(pre)[0];
-            site.PostOriginal =
-                reinterpret_cast<const std::uint8_t*>(post)[0];
-            site.WalkerRva = candidate.Rva;
-            ++walkerCount;
-        }
-
-        g_dynamicProbeNextVirtualSite = 0;
-        g_dynamicProbeQuietSessions = 0;
-        g_dynamicProbeSelectedVirtualSite.store(
-            0, std::memory_order_release);
-        g_dynamicProbeNextSessionTick = 0;
-        g_dynamicProbeVirtualSiteCount.store(
-            virtualCount,
-            std::memory_order_release);
-        g_dynamicProbeWalkerSiteCount.store(
-            walkerCount,
-            std::memory_order_release);
-        g_dynamicProbeArmed.store(
-            virtualCount != 0,
-            std::memory_order_release);
-        if (CEventGenerator::Configuration::LogEnabled())
-        {
-            BuildDynamicProbeLogPath();
-        }
-        else
-        {
-            g_dynamicProbeLogPath.fill(L'\0');
-        }
-        AppendDynamicProbeControlEvent(
-            "prepared", virtualCount == 0 ? 1u : 0u);
+        AppendDynamicProbeControlEvent("software-breakpoints-disabled-read-only", 0);
     }
 
     [[nodiscard]] bool QueueEnableRequired() noexcept
@@ -3963,10 +3576,137 @@ namespace
         return g_damageTarget != nullptr &&
             MH_QueueEnableHook(g_damageTarget) == MH_OK;
     }
+    bool CompatibilityAllowed() noexcept
+    {
+        return !g_stopRequested.load(std::memory_order_acquire) && Configuration::HostAvailable();
+    }
+
+    bool ValidateCompatibilityRound(EventLocatorResult& located, bool first) noexcept
+    {
+        if (!CompatibilityAllowed()) return false;
+        auto& targets = located.Targets;
+        if (targets.Edition != GameEdition::Legacy && targets.Edition != GameEdition::Enhanced)
+            return false;
+        if (targets.Edition == GameEdition::Enhanced &&
+            located.Diagnostics.FiveMReceiverPathStatus != 4u && !located.Diagnostics.FocusedAdmitted)
+            return false;
+        const std::array<void*, 4> required{targets.Functions[0], targets.Functions[1],
+            targets.Functions[2], targets.DamageFunction};
+        const auto imageBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+        for (std::size_t i = 0; i < required.size(); ++i)
+        {
+            std::array<std::uint8_t, 16> code{};
+            if (!required[i] || std::ranges::contains(std::span(required).first(i), required[i]) ||
+                !ReadDynamicProbeCodeBytes(reinterpret_cast<std::uintptr_t>(required[i]), imageBase, code))
+                return false;
+            if (located.Diagnostics.FocusedAdmitted &&
+                (!located.Diagnostics.FocusedLiveRecheckPassed || code != located.Diagnostics.FocusedTargetPrefixes[i]))
+                return false;
+            if (first) g_compatibilityPrefixes[i] = code;
+            else if (g_compatibilityPrefixes[i] != code) return false;
+        }
+        const auto validSlot = [](std::uint32_t slot) noexcept
+        { return slot != 0 && slot <= 0x800u && slot % sizeof(void*) == 0; };
+        const auto id = targets.EventIdVFuncOffset;
+        const auto args = targets.EventArgumentsVFuncOffset;
+        const auto entity = targets.EventEntityVFuncOffset;
+        if (!validSlot(id) || !validSlot(args) || !validSlot(entity) ||
+            id == args || id == entity || args == entity)
+            return false;
+        if (located.Diagnostics.FocusedAdmitted && RecheckFocusedLeafDependencies(located.Diagnostics))
+            return false;
+        if (targets.DamageProcessFunction)
+        {
+            std::array<std::uint8_t, 16> code{};
+            if (std::ranges::contains(required, targets.DamageProcessFunction) ||
+                !ReadDynamicProbeCodeBytes(reinterpret_cast<std::uintptr_t>(targets.DamageProcessFunction), imageBase, code))
+                targets.DamageProcessFunction = nullptr;
+        }
+        return CompatibilityAllowed();
+    }
 }
 
 namespace CEventGenerator
 {
+    Status CheckEventCompatibility() noexcept
+    {
+        if (!CompatibilityAllowed()) return Status::Stopping;
+        try
+        {
+            std::call_once(g_compatibilityOnce, []
+            {
+                g_compatibilityStatus.store(Status::Initializing, std::memory_order_release);
+                try
+                {
+                    auto result = std::unique_ptr<EventLocatorResult>(new EventLocatorResult(LocateEventHooks()));
+                    constexpr std::uint32_t rounds = 4;
+                    if (result->State == Status::Ready)
+                    {
+                        for (std::uint32_t round = 0; round < rounds; ++round)
+                        {
+                            if (round) Sleep(16);
+                            const bool passed = ValidateCompatibilityRound(*result, round == 0);
+                            AppendDynamicProbeControlEvent(passed ? "compatibility-round-passed" : "compatibility-round-failed", round + 1);
+                            if (!passed)
+                            {
+                                result->State = CompatibilityAllowed() ? Status::HookNotFound : Status::Stopping;
+                                if (result->State == Status::HookNotFound)
+                                    result->Diagnostics.Failure = LocatorFailure::TargetInvalid;
+                                break;
+                            }
+                        }
+                    }
+                    if (!CompatibilityAllowed()) result->State = Status::Stopping;
+                    g_gameEdition.store(result->Targets.Edition, std::memory_order_release);
+                    g_gameBuild.store(result->Targets.GameBuild, std::memory_order_release);
+                    g_locatorFailure.store(result->Diagnostics.Failure, std::memory_order_release);
+                    if (CompatibilityAllowed() && result->State == Status::HookNotFound)
+                    {
+                        Configuration::ReportHookNotFound();
+                        if (Configuration::LogEnabled()) WriteLocatorSnapshot(*result);
+                    }
+                    const auto status = result->State;
+                    const bool usedFallback = result->UsedFallback;
+                    if (status == Status::Ready || (status == Status::HookNotFound && Configuration::LogEnabled()))
+                        g_compatibilityResult.store(result.release(), std::memory_order_release);
+                    if (!CompatibilityAllowed())
+                    {
+                        delete g_compatibilityResult.exchange(nullptr, std::memory_order_acq_rel);
+                        g_compatibilityStatus.store(Status::Stopping, std::memory_order_release);
+                    }
+                    else
+                    {
+                        g_compatibilityStatus.store(status, std::memory_order_release);
+                        if (status == Status::HookNotFound && !Configuration::LogEnabled())
+                        {
+                            auto expected = Status::Uninitialized;
+                            g_status.compare_exchange_strong(expected, Status::HookNotFound, std::memory_order_acq_rel);
+                        }
+                        Configuration::ReportCompatibility(status == Status::Ready, usedFallback);
+                    }
+                }
+                catch (...)
+                {
+                    g_compatibilityStatus.store(Status::HookInstallationFailed, std::memory_order_release);
+                }
+            });
+        }
+        catch (...)
+        {
+            g_compatibilityStatus.store(Status::HookInstallationFailed, std::memory_order_release);
+        }
+        return GetCompatibilityStatus();
+    }
+
+    Status GetCompatibilityStatus() noexcept
+    {
+        const auto state = g_compatibilityStatus.load(std::memory_order_acquire);
+        if (g_stopRequested.load(std::memory_order_acquire) ||
+            (state != Status::Uninitialized && !Configuration::HostAvailable()))
+            return Status::Stopping;
+        return state;
+    }
+
     Status InitializeEventHooks() noexcept
     {
         Status expected = Status::Uninitialized;
@@ -3978,6 +3718,23 @@ namespace CEventGenerator
             return expected;
         }
 
+        const auto stopRequested = []() noexcept
+        {
+            if (!g_stopRequested.load(std::memory_order_acquire) && Configuration::HostAvailable())
+                return false;
+            g_stopRequested.store(true, std::memory_order_release);
+            return true;
+        };
+
+        if (stopRequested()) return Status::Stopping;
+        const auto compatibility = CheckEventCompatibility();
+        if (stopRequested()) return Status::Stopping;
+        if (compatibility != Status::Ready &&
+            (compatibility != Status::HookNotFound || !Configuration::LogEnabled()))
+        {
+            g_status.store(compatibility, std::memory_order_release);
+            return compatibility;
+        }
         InitializeDetailedIds();
         InitializeCaptureStreamMasks();
         InitializeCatalogCaptureStreamMasks();
@@ -3996,13 +3753,68 @@ namespace CEventGenerator
             static_cast<std::uint64_t>(frequency.QuadPart),
             std::memory_order_release);
 
-        EventLocatorResult located = LocateEventHooks();
-        WriteLocatorSnapshot(located);
+        if (stopRequested()) return Status::Stopping;
+        HMODULE owner{};
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                reinterpret_cast<LPCWSTR>(&g_status), &owner))
+        {
+            g_status.store(Status::HookInstallationFailed, std::memory_order_release);
+            AppendDynamicProbeControlEvent("module-lifetime-pin-failed", GetLastError());
+            return Status::HookInstallationFailed;
+        }
+
+        if (stopRequested()) return Status::Stopping;
+        std::unique_ptr<EventLocatorResult> cached(g_compatibilityResult.exchange(nullptr, std::memory_order_acq_rel));
+        if (!cached)
+        {
+            const auto failure = !CompatibilityAllowed() ? Status::Stopping :
+                compatibility == Status::Ready ? Status::HookInstallationFailed : compatibility;
+            g_status.store(failure, std::memory_order_release);
+            return failure;
+        }
+        auto& located = *cached;
+        if (located.State == Status::HookNotFound && !Configuration::LogEnabled())
+        {
+            auto initializing = Status::Initializing;
+            if (!g_status.compare_exchange_strong(initializing, Status::HookNotFound, std::memory_order_acq_rel))
+                return initializing;
+            return Status::HookNotFound;
+        }
+        if (located.State == Status::Ready && !ValidateCompatibilityRound(located, false))
+        {
+            located.State = Status::HookNotFound;
+            located.Diagnostics.Failure = LocatorFailure::TargetInvalid;
+            g_compatibilityStatus.store(Status::HookNotFound, std::memory_order_release);
+            Configuration::ReportHookNotFound();
+            if (Configuration::LogEnabled()) WriteLocatorSnapshot(located);
+            else
+            {
+                auto initializing = Status::Initializing;
+                if (!g_status.compare_exchange_strong(initializing, Status::HookNotFound, std::memory_order_acq_rel))
+                    return initializing;
+                return Status::HookNotFound;
+            }
+        }
+        AppendDynamicProbeControlEvent("module-pinned-process-lifetime", 0);
+        AppendDynamicProbeControlEvent("compatibility-only-capability-mask", BridgeCompatibilityOnlyCapabilities);
         g_gameEdition.store(located.Targets.Edition, std::memory_order_release);
         g_gameBuild.store(located.Targets.GameBuild, std::memory_order_release);
         g_locatorFailure.store(
             located.Diagnostics.Failure,
             std::memory_order_release);
+        if (Configuration::LogEnabled() || located.State == Status::Ready)
+        {
+            const auto& d = located.Diagnostics;
+            for (std::size_t role = 0; role < 3; ++role)
+            {
+                g_focusedMatchCounts[role].store(d.FocusedReceiverMatches[role], std::memory_order_release);
+                g_focusedCandidateRvas[role].store(d.FocusedReceiverMatches[role] == 1 ?
+                    d.FocusedReceivers[role] : 0, std::memory_order_release);
+            }
+            g_focusedMatchCounts[3].store(d.FocusedDamageRawMatches, std::memory_order_release);
+            g_focusedCandidateRvas[3].store(d.FocusedDamageRawMatches == 1 ?
+                d.FocusedDamageEntry : 0, std::memory_order_release);
+        }
         g_pedMatchCount.store(
             located.Diagnostics.PedMatchCount,
             std::memory_order_release);
@@ -4488,191 +4300,266 @@ namespace CEventGenerator
         }
         if (located.State != Status::Ready)
         {
-            ArmDynamicProbe(located);
-            g_status.store(located.State, std::memory_order_release);
+            PrepareReadOnlyProbeDiagnostics(located);
+            Status initializing = Status::Initializing;
+            if (!g_status.compare_exchange_strong(initializing, located.State, std::memory_order_acq_rel))
+                return initializing;
             return located.State;
         }
 
+        if (stopRequested()) return Status::Stopping;
+        const auto rejectFocusedInstallation = [&located]() noexcept
+        {
+            Configuration::ReportHookNotFound();
+            located.State = Status::HookNotFound;
+            located.Diagnostics.Failure = LocatorFailure::TargetInvalid;
+            if (Configuration::LogEnabled()) WriteLocatorSnapshot(located);
+            g_locatorFailure.store(LocatorFailure::TargetInvalid, std::memory_order_release);
+            auto initializing = Status::Initializing;
+            if (!g_status.compare_exchange_strong(initializing, Status::HookNotFound, std::memory_order_acq_rel))
+                return initializing;
+            return Status::HookNotFound;
+        };
+        const auto recheckFocusedDependencies = [&](const char* phase) noexcept
+        {
+            if (!located.Diagnostics.FocusedAdmitted) return true;
+            const auto mask = RecheckFocusedLeafDependencies(located.Diagnostics);
+            if (!mask) return true;
+            AppendDynamicProbeControlEvent(phase, mask);
+            for (std::size_t i = 0; i < located.Diagnostics.FocusedDependencies.size(); ++i)
+                if (mask & (1u << i))
+                    AppendDynamicProbeControlEvent("focused-leaf-recheck-reason",
+                        (static_cast<std::uint32_t>(i) << 16u) |
+                        std::to_underlying(located.Diagnostics.FocusedDependencies[i].RecheckFailure));
+            return false;
+        };
+        if (located.Diagnostics.FocusedAdmitted)
+        {
+            if (!recheckFocusedDependencies("focused-leaf-precreate-failed")) return rejectFocusedInstallation();
+            const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+            const std::array required{located.Targets.Functions[0], located.Targets.Functions[1],
+                located.Targets.Functions[2], located.Targets.DamageFunction};
+            for (std::size_t i = 0; i < required.size(); ++i)
+            {
+                std::array<std::uint8_t, 16> code{};
+                if (!ReadDynamicProbeCodeBytes(reinterpret_cast<std::uintptr_t>(required[i]), base, code) ||
+                    code != located.Diagnostics.FocusedTargetPrefixes[i])
+                {
+                    AppendDynamicProbeControlEvent("focused-prefix-recheck-failed", static_cast<std::uint32_t>(i));
+                    return rejectFocusedInstallation();
+                }
+            }
+        }
+        if (located.Targets.Edition == GameEdition::Enhanced)
+            g_enhancedCaptureImageBase.store(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)),
+                std::memory_order_release);
         g_targets = located.Targets.Functions;
         g_damageTarget = located.Targets.DamageFunction;
         g_damageProcessTarget = located.Targets.DamageProcessFunction;
 
-        const MH_STATUS initialized = MH_Initialize();
-        if (initialized != MH_OK &&
-            initialized != MH_ERROR_ALREADY_INITIALIZED)
+        if (stopRequested()) return Status::Stopping;
+        const auto initialized = MH_Initialize();
+        AppendDynamicProbeControlEvent("minhook-initialize", static_cast<std::uint32_t>(initialized));
+        if (initialized != MH_OK)
         {
-            g_status.store(
-                Status::HookInstallationFailed,
-                std::memory_order_release);
+            g_status.store(Status::HookInstallationFailed, std::memory_order_release);
             return Status::HookInstallationFailed;
         }
-
+        g_ownsMinHook = true;
+        const auto fail = [](const char* phase, MH_STATUS status) noexcept
+        {
+            g_status.store(Status::HookInstallationFailed, std::memory_order_release);
+            AppendDynamicProbeControlEvent(phase, static_cast<std::uint32_t>(status));
+            if (!g_hookPublicationAttempted) RollbackBeforePublication();
+            else AppendDynamicProbeControlEvent("publication-failed-trampolines-retained-pass-through", 0);
+            return Status::HookInstallationFailed;
+        };
         for (std::size_t index = 0; index < g_targets.size(); ++index)
         {
-            const MH_STATUS status = MH_CreateHook(
-                g_targets[index],
-                reinterpret_cast<void*>(Hooks[index]),
-                reinterpret_cast<void**>(&g_originals[index]));
-            if (status != MH_OK)
-            {
-                RemoveCreatedHooks();
-                static_cast<void>(MH_Uninitialize());
-                g_status.store(
-                    Status::HookInstallationFailed,
-                    std::memory_order_release);
-                return Status::HookInstallationFailed;
-            }
+            const auto status = CreateOwnedHook(g_targets[index], Hooks[index], g_originals[index]);
+            if (status != MH_OK) return fail("receiver-create-failed", status);
         }
-
-        if (MH_CreateHook(
-                g_damageTarget,
-                reinterpret_cast<void*>(&HookDamage),
-                reinterpret_cast<void**>(&g_originalDamage)) != MH_OK)
+        const auto damage = CreateOwnedHook(g_damageTarget, &HookDamage, g_originalDamage);
+        if (damage != MH_OK) return fail("damage-create-failed", damage);
+        if (!QueueEnableRequired()) return fail("queue-enable-failed", MH_UNKNOWN);
+        if (stopRequested())
         {
-            RemoveCreatedHooks();
-            static_cast<void>(MH_Uninitialize());
-            g_status.store(
-                Status::HookInstallationFailed,
-                std::memory_order_release);
-            return Status::HookInstallationFailed;
+            RollbackBeforePublication();
+            return Status::Stopping;
         }
-
-        if (!QueueEnableRequired() || MH_ApplyQueued() != MH_OK)
+        if (!ValidateCompatibilityRound(located, false) ||
+            !recheckFocusedDependencies("focused-leaf-prepublish-failed"))
         {
-            RemoveCreatedHooks();
-            static_cast<void>(MH_Uninitialize());
-            g_status.store(
-                Status::HookInstallationFailed,
-                std::memory_order_release);
-            return Status::HookInstallationFailed;
+            g_compatibilityStatus.store(Status::HookNotFound, std::memory_order_release);
+            RollbackBeforePublication();
+            return rejectFocusedInstallation();
         }
+        if (stopRequested())
+        {
+            RollbackBeforePublication();
+            return Status::Stopping;
+        }
+        g_hookPublicationAttempted = true;
+        const auto enabled = MH_ApplyQueued();
+        if (enabled != MH_OK) return fail("apply-queued-failed", enabled);
 
-        InstallOptionalDamageProcessHook();
+        if (!stopRequested()) InstallOptionalDamageProcessHook();
 
-        g_status.store(Status::Ready, std::memory_order_release);
+        Status initializing = Status::Initializing;
+        if (stopRequested() ||
+            !g_status.compare_exchange_strong(initializing, Status::Ready, std::memory_order_acq_rel))
+            return Status::Stopping;
+        if (located.UsedFallback) Configuration::ReportFallbackReady();
+        AppendDynamicProbeControlEvent("production-hooks-ready");
+        g_productionNextSnapshotTick = GetTickCount64() + 2000u;
+        AppendProductionSnapshot();
         return Status::Ready;
+    }
+
+    void RequestEventHookShutdown() noexcept
+    {
+        g_stopRequested.store(true, std::memory_order_release);
+    }
+
+    void ReleaseCompatibilitySnapshot() noexcept
+    {
+        delete g_compatibilityResult.exchange(nullptr, std::memory_order_acq_rel);
     }
 
     void ShutdownEventHooks() noexcept
     {
-        const Status current = g_status.exchange(
-            Status::Stopping,
-            std::memory_order_acq_rel);
-        if (current == Status::Stopped || current == Status::Uninitialized)
-        {
-            g_status.store(Status::Stopped, std::memory_order_release);
-            return;
-        }
-
-        StopDynamicProbe(true);
-        AppendDynamicProbeControlEvent("shutdown");
-        RemoveCreatedHooks();
-        static_cast<void>(MH_Uninitialize());
+        RequestEventHookShutdown();
+        if (g_shutdownFinalized.test_and_set(std::memory_order_acq_rel)) return;
+        g_status.store(Status::Stopping, std::memory_order_release);
+        AppendDynamicProbeControlEvent("shutdown-capture-stopped", 0);
+        g_optionalDamageEnabled.store(false, std::memory_order_release);
+        AppendProductionSnapshot();
         g_status.store(Status::Stopped, std::memory_order_release);
+        AppendDynamicProbeControlEvent(g_hookPublicationAttempted
+            ? "shutdown-logical-stop-trampolines-retained"
+            : "shutdown-logical-stop-no-published-hooks", 0);
     }
 
-    void AdvanceDynamicProbe() noexcept
+    void ResetEventDiagnosticsCapture() noexcept
     {
-        if (!g_dynamicProbeArmed.load(std::memory_order_acquire))
-        {
-            return;
-        }
-        const std::uint64_t now = GetTickCount64();
-        if (g_dynamicProbeActive.load(std::memory_order_acquire))
-        {
-            const std::uint64_t hits =
-                g_dynamicProbeHitCount.load(std::memory_order_acquire);
-            const std::uint32_t selected =
-                g_dynamicProbeSelectedVirtualSite.load(std::memory_order_acquire);
-            const std::uint32_t virtualCount =
-                g_dynamicProbeVirtualSiteCount.load(std::memory_order_acquire);
-            const bool excessiveHits =
-                hits >= DynamicProbeMaximumSessionHits ||
-                (selected < virtualCount &&
-                 g_dynamicProbeVirtualSites[selected].PreHits.load(
-                     std::memory_order_acquire) >=
-                     DynamicProbeMaximumSessionHits);
-            const bool timedOut =
-                now - g_dynamicProbeSessionStartTick.load(
-                    std::memory_order_acquire) >= DynamicProbeMaximumSessionMs;
-            if (excessiveHits || timedOut)
+        g_enhancedVtableSurveySamples = {};
+        g_enhancedVtableSurveyGroups = {};
+        g_enhancedVtableLayoutSurveys = {};
+        g_enhancedVtableSurveyShown = 0;
+        g_enhancedVtableSurveyGroupCount = 0;
+        g_enhancedVtableSurveyUntrackedGroups = 0;
+        g_enhancedVtableSurveyImageBase = 0;
+        g_enhancedVtableSurveyDataBase = 0;
+        g_enhancedVtableSurveyImageSize = 0;
+        g_enhancedVtableSurveyDataSize = 0;
+        g_enhancedVtableSurveyCursor = 0;
+        g_enhancedVtableSurveyMatches = 0;
+        g_enhancedVtableSurveyReadFailures = 0;
+        g_enhancedVtableSurveyState = 0;
+    }
+
+    std::uint32_t AdvanceEventDiagnostics() noexcept
+    {
+        if (g_stopRequested.load(std::memory_order_acquire) || !Configuration::LogEnabled()) return 0;
+        if (GetStatus() != Status::HookNotFound) return 1;
+        if (g_gameEdition.load(std::memory_order_acquire) == GameEdition::Legacy)
             {
-                AppendDynamicProbeControlEvent(
-                    excessiveHits ? "stop-hit-cap" : "stop-timeout");
-                StopDynamicProbe(true);
-                if (virtualCount != 0)
-                {
-                    g_dynamicProbeNextVirtualSite =
-                        (selected + 1) % virtualCount;
-                }
-                if (hits == 0)
-                {
-                    g_dynamicProbeQuietSessions =
-                        std::min(g_dynamicProbeQuietSessions + 1u, 2u);
-                }
-                else
-                {
-                    g_dynamicProbeQuietSessions = 0;
-                }
-                g_dynamicProbeNextSessionTick = now +
-                    (excessiveHits ? DynamicProbeHighTrafficDelayMs :
-                     g_dynamicProbeQuietSessions >= 2
-                         ? DynamicProbeQuietRestartDelayMs
-                         : DynamicProbeRestartDelayMs);
+            if (!FindLegacyDiagnosticEvidence()) return 3;
+            Configuration::RecordHiddenEvidence("HiddenEvidenceContext;Edition=Legacy;GameBuild=%u",
+                g_gameBuild.load(std::memory_order_acquire));
+            return 2;
+        }
+        if (g_gameEdition.load(std::memory_order_acquire) != GameEdition::Enhanced) return 3;
+        AdvanceEnhancedVtableSurvey();
+        if (g_enhancedVtableSurveyState < 2u) return 1;
+        if (g_enhancedVtableSurveyState != 2u) return 3;
+        bool found = false;
+        for (std::size_t i = 0; i < g_enhancedVtableSurveyGroupCount; ++i)
+        {
+            const auto& group = g_enhancedVtableSurveyGroups[i];
+            if (group.Count >= 3 && group.FirstVtableRva != group.LastVtableRva &&
+                group.MinType != group.MaxType && group.ArgumentsGetterRva != 0 &&
+                group.TaskEnumCollisions == 0 && group.ArgumentsShape == 1)
+            {
+                Configuration::RecordHiddenEvidence(
+                    "EnhancedHiddenVtableGroup;ArgumentsGetterRva=0x%X;Count=%u;FirstVtableRva=0x%X;LastVtableRva=0x%X;MinType=%u;MaxType=%u;ArgumentsShape=%u;HookAdmission=no",
+                    group.ArgumentsGetterRva, group.Count, group.FirstVtableRva, group.LastVtableRva,
+                    group.MinType, group.MaxType, group.ArgumentsShape);
+                found = true;
             }
-            return;
         }
-        if (now < g_dynamicProbeNextSessionTick)
+        std::array<std::uint32_t, 3> receivers{};
+        std::uint32_t receiverEvidence = 0;
+        for (std::size_t role = 0; role < receivers.size(); ++role)
         {
-            return;
+            const auto rva = g_focusedCandidateRvas[role].load(std::memory_order_acquire);
+            if (!rva || g_focusedMatchCounts[role].load(std::memory_order_acquire) != 1) continue;
+            const auto count = g_enhancedCandidateDiagnosticCount.load(std::memory_order_acquire);
+            for (std::size_t i = 0; i < (std::min)(static_cast<std::size_t>(count), g_enhancedCandidateRvas.size()); ++i)
+                if (g_enhancedCandidateRvas[i].load(std::memory_order_acquire) == rva &&
+                    (g_enhancedCandidateRelations[i].load(std::memory_order_acquire) & 0x200u))
+                {
+                    receivers[role] = rva;
+                    ++receiverEvidence;
+                    break;
+                }
         }
-        if (!StartDynamicProbe())
+        if (receiverEvidence >= 2)
         {
-            g_dynamicProbeNextSessionTick =
-                now + DynamicProbeFailureRetryMs;
+            for (std::size_t role = 0; role < receivers.size(); ++role)
+                if (receivers[role]) Configuration::RecordHiddenEvidence(
+                    "EnhancedHiddenReceiver;Role=%zu;EntryRva=0x%X;RelationMask=0x200;HookAdmission=no",
+                    role, receivers[role]);
+            found = true;
         }
+        if (found)
+            Configuration::RecordHiddenEvidence("HiddenEvidenceContext;Edition=Enhanced;GameBuild=%u",
+                g_gameBuild.load(std::memory_order_acquire));
+        return found ? 2u : 3u;
     }
 
     bool IsDynamicProbeArmed() noexcept
     {
-        return g_dynamicProbeArmed.load(std::memory_order_acquire);
+        return false;
     }
 
     bool IsDynamicProbeActive() noexcept
     {
-        return g_dynamicProbeActive.load(std::memory_order_acquire);
+        return false;
     }
 
     std::uint32_t GetDynamicProbeSiteCount() noexcept
     {
-        return
-            g_dynamicProbeVirtualSiteCount.load(std::memory_order_acquire) +
-            g_dynamicProbeWalkerSiteCount.load(std::memory_order_acquire);
+        return 0;
     }
 
     std::uint32_t GetDynamicProbeVirtualSiteCount() noexcept
     {
-        return g_dynamicProbeVirtualSiteCount.load(std::memory_order_acquire);
+        return 0;
     }
 
     std::uint32_t GetDynamicProbeWalkerSiteCount() noexcept
     {
-        return g_dynamicProbeWalkerSiteCount.load(std::memory_order_acquire);
+        return 0;
     }
 
     std::uint32_t GetDynamicProbeSessionCount() noexcept
     {
-        return g_dynamicProbeSessionCount.load(std::memory_order_acquire);
+        return 0;
     }
 
     std::uint64_t GetDynamicProbeHitCount() noexcept
     {
-        return g_dynamicProbeHitCount.load(std::memory_order_acquire);
+        return 0;
     }
 
     Status GetStatus() noexcept
     {
-        return g_status.load(std::memory_order_acquire);
+        const auto state = g_status.load(std::memory_order_acquire);
+        if ((g_stopRequested.load(std::memory_order_acquire) ||
+            (state == Status::Ready && !Configuration::HostAvailable())) && state != Status::Stopped)
+            return Status::Stopping;
+        return state;
     }
 
     GameEdition GetGameEdition() noexcept
@@ -4688,6 +4575,14 @@ namespace CEventGenerator
     LocatorFailure GetLocatorFailure() noexcept
     {
         return g_locatorFailure.load(std::memory_order_acquire);
+    }
+
+    std::uint32_t GetFocusedLocatorEvidence(std::uint32_t role, std::uint32_t field) noexcept
+    {
+        if (role >= g_focusedMatchCounts.size()) return 0;
+        if (field == 0) return g_focusedMatchCounts[role].load(std::memory_order_acquire);
+        if (field == 1) return g_focusedCandidateRvas[role].load(std::memory_order_acquire);
+        return 0;
     }
 
     std::uint32_t GetPedMatchCount() noexcept
@@ -5797,6 +5692,7 @@ namespace CEventGenerator
 
     void ClearDetailedEventIds() noexcept
     {
+        g_detailedPolicyClears.fetch_add(1, std::memory_order_relaxed);
         for (auto& value : g_detailedEventIds)
         {
             value.store(EmptyDetailedEventId, std::memory_order_release);
@@ -5805,6 +5701,7 @@ namespace CEventGenerator
 
     bool AddDetailedEventId(std::uint32_t eventId) noexcept
     {
+        if (eventId == EmptyDetailedEventId) return false;
         for (auto& value : g_detailedEventIds)
         {
             const std::uint32_t current = value.load(std::memory_order_acquire);
@@ -5823,6 +5720,7 @@ namespace CEventGenerator
                     eventId,
                     std::memory_order_acq_rel))
             {
+                g_detailedPolicyAdds.fetch_add(1, std::memory_order_relaxed);
                 return true;
             }
         }
@@ -5831,6 +5729,7 @@ namespace CEventGenerator
 
     void ClearCaptureStreamMasks() noexcept
     {
+        g_directPolicyClears.fetch_add(1, std::memory_order_relaxed);
         for (auto& value : g_captureStreamMasks)
         {
             value.store(0, std::memory_order_release);
@@ -5851,6 +5750,7 @@ namespace CEventGenerator
         g_captureStreamMasks[eventId].store(
             static_cast<std::uint8_t>(streamMask),
             std::memory_order_release);
+        g_directPolicySets.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
@@ -5885,6 +5785,7 @@ namespace CEventGenerator
 
     void ClearCatalogCaptureStreamMasks() noexcept
     {
+        g_catalogPolicyClears.fetch_add(1, std::memory_order_relaxed);
         for (auto& value : g_catalogCaptureStreamMasks)
         {
             value.store(0, std::memory_order_release);
@@ -5915,6 +5816,7 @@ namespace CEventGenerator
         {
             g_catalogCaptureEnabled.store(true, std::memory_order_release);
         }
+        g_catalogPolicySets.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 }

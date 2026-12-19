@@ -6,7 +6,10 @@
     <Platforms>x64</Platforms>
     <AssemblyTitle>Community Script Hook V .NET Core</AssemblyTitle>
     <Authors>Nozomu-san</Authors>
-    <AssemblyVersion>23.11.2026.0</AssemblyVersion>
-    <FileVersion>23.11.2026.0</FileVersion>
+    <AssemblyVersion>19.12.2026.0</AssemblyVersion>
+    <FileVersion>19.12.2026.0</FileVersion>
   </PropertyGroup>
+  <Target Name="PostBuild" AfterTargets="PostBuildEvent">
+    <Exec Command="copy /Y &quot;$(TargetPath)&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V\$(TargetFileName)&quot; || exit /b 1&#xA;copy /Y &quot;$(TargetPath)&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V Enhanced\$(TargetFileName)&quot; || exit /b 1&#xA;copy /Y &quot;$(TargetDir)$(TargetName).runtimeconfig.json&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V\$(TargetName).runtimeconfig.json&quot; || exit /b 1&#xA;copy /Y &quot;$(TargetDir)$(TargetName).runtimeconfig.json&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V Enhanced\$(TargetName).runtimeconfig.json&quot; || exit /b 1" />
+  </Target>
 </Project>

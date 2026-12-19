@@ -134,6 +134,12 @@ public interface IPedOperations
     bool StartFire(Ped ped);
     void StopFire(Ped ped);
     bool RequestLeaveVehicle(Ped ped);
+    bool IsValidPedModel(uint modelHash);
+    bool IsModelLoaded(uint modelHash);
+    void RequestModel(uint modelHash);
+    void ReleaseModel(uint modelHash);
+    bool TryCreatePed(uint modelHash, Vector3 position, float heading, out Ped ped);
+    bool TryDeleteOwnedPed(Ped ped, uint expectedModelHash);
 }
 
 internal sealed class PedOperations(
@@ -164,6 +170,61 @@ internal sealed class PedOperations(
 
     public Ped GetPlayerPed() =>
         StandardNatives.PLAYER_PED_ID().FromNative();
+
+    public bool IsValidPedModel(uint modelHash) => modelHash != 0 &&
+        StandardNatives.IS_MODEL_IN_CDIMAGE(modelHash) &&
+        StandardNatives.IS_MODEL_VALID(modelHash) && StandardNatives.IS_MODEL_A_PED(modelHash);
+
+    public bool IsModelLoaded(uint modelHash) => modelHash != 0 &&
+        StandardNatives.HAS_MODEL_LOADED(modelHash);
+
+    public void RequestModel(uint modelHash)
+    {
+        if (!IsValidPedModel(modelHash)) throw new ArgumentOutOfRangeException(nameof(modelHash));
+        if (ScriptResourceContext.Owner is { } owner)
+        {
+            if (owner is not IScriptModelResourceScope models || !models.TryRequestModel(modelHash))
+                throw new InvalidOperationException($"Model resource admission rejected: 0x{modelHash:X8}.");
+            return;
+        }
+        StandardNatives.REQUEST_MODEL(modelHash);
+    }
+
+    public void ReleaseModel(uint modelHash)
+    {
+        if (modelHash == 0) return;
+        if (ScriptResourceContext.Owner is { } owner)
+        {
+            if (owner is not IScriptModelResourceScope models || !models.TryReleaseModel(modelHash))
+                throw new InvalidOperationException($"Model resource release not confirmed: 0x{modelHash:X8}.");
+            return;
+        }
+        StandardNatives.SET_MODEL_AS_NO_LONGER_NEEDED(modelHash);
+    }
+
+
+    public bool TryCreatePed(uint modelHash, Vector3 position, float heading, out Ped ped)
+    {
+        ped = default;
+        if (!float.IsFinite(position.X) || !float.IsFinite(position.Y) ||
+            !float.IsFinite(position.Z) || !float.IsFinite(heading) ||
+            !IsValidPedModel(modelHash) || !IsModelLoaded(modelHash)) return false;
+        PedPopulationStatistics counts = GetPopulationStatistics();
+        if (counts.Available && counts.ActiveCount >= counts.Capacity) return false;
+        try
+        {
+            ped = StandardNatives.CREATE_PED(4, modelHash, position.X, position.Y,
+                position.Z, heading, false, false).FromNative();
+            return ped.Value != 0;
+        }
+        catch (NativeExecutionException exception) when (exception.StatusName is "NativeAdmissionRejected" or "NativeAdmissionUnavailable" or "TransportInvalidRequest" or "UnsupportedBuild" or "UnsupportedEdition" or "UnsupportedGame") { return false; }
+    }
+
+
+    public bool TryDeleteOwnedPed(Ped ped, uint expectedModelHash) =>
+        ScriptResourceContext.Owner is IScriptResourceOperations operations &&
+        expectedModelHash != 0 && ped.Value > 0 &&
+        operations.ResolveEntity(ScriptOwnedEntityKind.Ped, ped.Value, false);
 
     public PedPopulationStatistics GetPopulationStatistics()
     {
@@ -745,5 +806,217 @@ internal sealed class PedOperations(
                 _ammoType,
                 _ammoInClipAvailable,
                 _ammoInClip);
+    }
+}
+
+internal readonly record struct TailBoomProfile(string Expression, int DisplacementOffset, int TailBoomOffsetDelta);
+
+internal sealed record GameOperationMemoryProfile(LocalGameEdition Edition, TailBoomProfile TailBoom)
+{
+    internal static int PedDamageFlagsOffset => 0x188;
+    internal static uint PureInvincibilityMask => 1u << 8;
+    internal static uint ReactionInvincibilityMask => 1u << 9;
+    internal static string SpecialAbilityGetterAnchor => "0F 84 49 01 00 00 33 D2 E8 ? ? ? ?";
+    internal static string SpecialAbilityActivationAnchor => "EB 26 8B 87 ? ? ? ? 25 00 F8 FF FF C1 E0 12";
+    internal static GameOperationMemoryProfile Resolve(LocalGameEdition edition) => edition switch
+    {
+        LocalGameEdition.Legacy => new(edition, new("B3 03 22 D3 48 8B CF E8 ? ? ? ? 48 8B CF F3 0F 11 86 ? ? ? ?", 19, 8)),
+        LocalGameEdition.Enhanced => new(edition, new("F3 0F 11 86 ? ? ? ? F3 0F 10 8F ? ? ? ? B1", 12, 8)),
+        _ => throw new PlatformNotSupportedException()
+    };
+}
+
+public readonly record struct PedLocalInvincibilityState(
+    bool PureInvincibility,
+    bool ReactionInvincibility);
+
+
+public interface IPedLocalMemory
+{
+    LocalDataResult<PedLocalInvincibilityState> ReadInvincibility(
+        int pedHandle);
+    LocalDataStatus SetReactionInvincibility(int pedHandle, bool value);
+}
+
+public interface IVehicleLocalMemory
+{
+    LocalDataStatus SetTailBoomHealth(
+        int vehicleHandle,
+        float health);
+}
+
+
+
+
+
+internal sealed class PedMemory(
+    GameOperationMemoryProfile profile,
+    ILocalMemory memory,
+    ILocalEntityAddress entities) : IPedLocalMemory
+{
+    private readonly GameOperationMemoryProfile _profile =
+        profile ?? throw new ArgumentNullException(nameof(profile));
+    private readonly ILocalMemory _memory =
+        memory ?? throw new ArgumentNullException(nameof(memory));
+    private readonly ILocalEntityAddress _entities =
+        entities ?? throw new ArgumentNullException(nameof(entities));
+
+    private LocalDataResult<nint> ResolveDamageFlagsAddress(int pedHandle)
+    {
+        if (pedHandle == 0)
+        {
+            return LocalDataResult<nint>.Failed(LocalDataStatus.InvalidRequest);
+        }
+
+        LocalDataResult<nint> entity = _entities.Resolve(pedHandle);
+        return entity.IsSuccess
+            ? _memory.Add(entity.Value, GameOperationMemoryProfile.PedDamageFlagsOffset)
+            : LocalDataResult<nint>.Failed(entity.Status);
+    }
+
+    public LocalDataResult<PedLocalInvincibilityState> ReadInvincibility(
+        int pedHandle)
+    {
+        LocalDataResult<nint> address = ResolveDamageFlagsAddress(pedHandle);
+        if (!address.IsSuccess)
+        {
+            return LocalDataResult<PedLocalInvincibilityState>.Failed(address.Status);
+        }
+
+        LocalDataResult<uint> flags = _memory.ReadUInt32(address.Value);
+        return flags.IsSuccess
+            ? LocalDataResult<PedLocalInvincibilityState>.Succeeded(
+                new(
+                    (flags.Value & GameOperationMemoryProfile.PureInvincibilityMask) != 0,
+                    (flags.Value & GameOperationMemoryProfile.ReactionInvincibilityMask) != 0))
+            : LocalDataResult<PedLocalInvincibilityState>.Failed(flags.Status);
+    }
+
+    public LocalDataStatus SetReactionInvincibility(int pedHandle, bool value)
+    {
+        uint mask = GameOperationMemoryProfile.ReactionInvincibilityMask;
+        if (mask == 0 || (mask & GameOperationMemoryProfile.PureInvincibilityMask) != 0)
+        {
+            return LocalDataStatus.VerificationFailed;
+        }
+
+        LocalDataResult<nint> address = ResolveDamageFlagsAddress(pedHandle);
+        if (!address.IsSuccess)
+        {
+            return address.Status;
+        }
+
+        LocalDataResult<uint> current = _memory.ReadUInt32(address.Value);
+        if (!current.IsSuccess)
+        {
+            return current.Status;
+        }
+
+        uint changed = value
+            ? current.Value | mask
+            : current.Value & ~mask;
+        if (changed == current.Value)
+        {
+            return LocalDataStatus.Success;
+        }
+
+        LocalDataStatus written = _memory.WriteUInt32(address.Value, changed);
+        if (written is not LocalDataStatus.Success)
+        {
+            return written;
+        }
+
+        LocalDataResult<uint> verified = _memory.ReadUInt32(address.Value);
+        if (!verified.IsSuccess)
+        {
+            return verified.Status;
+        }
+        return (verified.Value & mask) == (changed & mask)
+            ? LocalDataStatus.Success
+            : LocalDataStatus.VerificationFailed;
+    }
+}
+
+internal sealed class VehicleMemory(
+    GameOperationMemoryProfile profile,
+    ILocalMemory memory,
+    ILocalEntityAddress entities) : IVehicleLocalMemory
+{
+    private readonly GameOperationMemoryProfile _profile =
+        profile ?? throw new ArgumentNullException(nameof(profile));
+    private readonly ILocalMemory _memory =
+        memory ?? throw new ArgumentNullException(nameof(memory));
+    private readonly ILocalEntityAddress _entities =
+        entities ?? throw new ArgumentNullException(nameof(entities));
+    private readonly Lock _gate = new();
+    private int _tailBoomOffset;
+
+    public LocalDataStatus SetTailBoomHealth(
+        int vehicleHandle,
+        float health)
+    {
+        if (vehicleHandle == 0 || !float.IsFinite(health))
+        {
+            return LocalDataStatus.InvalidRequest;
+        }
+
+        LocalDataResult<nint> entity = _entities.Resolve(vehicleHandle);
+        if (!entity.IsSuccess)
+        {
+            return entity.Status;
+        }
+
+        LocalDataResult<int> offset = GetTailBoomOffset();
+        if (!offset.IsSuccess)
+        {
+            return offset.Status;
+        }
+
+        LocalDataResult<nint> address =
+            _memory.Add(entity.Value, offset.Value);
+        if (!address.IsSuccess)
+        {
+            return address.Status;
+        }
+
+        return _memory.WriteSingle(address.Value, health);
+    }
+
+    private LocalDataResult<int> GetTailBoomOffset()
+    {
+        lock (_gate)
+        {
+            if (_tailBoomOffset > 0)
+            {
+                return LocalDataResult<int>.Succeeded(_tailBoomOffset);
+            }
+
+            TailBoomProfile tailBoom = _profile.TailBoom;
+            LocalDataResult<nint> match =
+                _memory.FindPattern(tailBoom.Expression);
+            if (!match.IsSuccess)
+            {
+                return LocalDataResult<int>.Failed(match.Status);
+            }
+
+            LocalDataResult<nint> offsetAddress =
+                _memory.Add(match.Value, tailBoom.DisplacementOffset);
+            if (!offsetAddress.IsSuccess)
+            {
+                return LocalDataResult<int>.Failed(offsetAddress.Status);
+            }
+
+            LocalDataResult<int> rotorOffset =
+                _memory.ReadInt32(offsetAddress.Value);
+            if (!rotorOffset.IsSuccess || rotorOffset.Value <= 0)
+            {
+                return LocalDataResult<int>.Failed(
+                    LocalDataStatus.VerificationFailed);
+            }
+
+            _tailBoomOffset = checked(
+                rotorOffset.Value + tailBoom.TailBoomOffsetDelta);
+            return LocalDataResult<int>.Succeeded(_tailBoomOffset);
+        }
     }
 }

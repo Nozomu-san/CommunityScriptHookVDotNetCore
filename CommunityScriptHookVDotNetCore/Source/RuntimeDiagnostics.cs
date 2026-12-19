@@ -57,6 +57,11 @@ public interface IRuntimeInformationSink
     void Information(string message);
 }
 
+public interface IRuntimeWarningSink
+{
+    void Warning(string message, string? source = null, string? origin = null);
+}
+
 public interface IRuntimeDiagnosticSink
 {
     void Information(string source, string message, string? origin = null) { }
@@ -91,6 +96,7 @@ internal sealed class RuntimeDiagnosticHub :
     private readonly Lock _gate = new();
     private readonly List<RuntimeDiagnosticMessage> _journal = [];
     private readonly List<WeakReference<Reader>> _readers = [];
+    private readonly Dictionary<string, RuntimeFileLog> _mirror = new(StringComparer.OrdinalIgnoreCase);
     private RuntimeDiagnosticPhase _phase = RuntimeDiagnosticPhase.Brain;
     private int _readableCount;
     private int _epochStartIndex;
@@ -218,11 +224,40 @@ internal sealed class RuntimeDiagnosticHub :
             }
 
             _disposed = true;
+            foreach (var log in _mirror.Values) log.Dispose();
+            _mirror.Clear();
             _journal.Clear();
             _readers.Clear();
             _readableCount = 0;
             _epochStartIndex = 0;
         }
+    }
+
+    internal void PublishLogged(RuntimeDiagnosticSeverity severity, string source, string message,
+        string? origin, RuntimeDiagnosticImpact impact, string? summary) =>
+        Publish(severity, source, message, origin, impact, summary, mirror: false);
+
+    private void MirrorLog(RuntimeDiagnosticSeverity severity, string source, string message)
+    {
+        if (severity == RuntimeDiagnosticSeverity.Manual || !RuntimeFileLog.IsAvailable) return;
+        string name = string.IsNullOrWhiteSpace(source) ? "RuntimeDiagnostics" : source.Trim();
+        if (name.Length >= 128 || (!_mirror.ContainsKey(name) && _mirror.Count >= 32))
+        {
+            message = $"[{name}] {message}";
+            name = "RuntimeDiagnostics";
+        }
+        if (!_mirror.TryGetValue(name, out var log))
+        {
+            log = RuntimeFileLog.Open(name, Path.Combine(AppContext.BaseDirectory, "RuntimeDiagnostics.log"), false);
+            if (!log.IsOpen) { log.Dispose(); return; }
+            _mirror.Add(name, log);
+        }
+        log.Publish(severity switch
+        {
+            RuntimeDiagnosticSeverity.Warning => RuntimeFileLogLevel.Warning,
+            RuntimeDiagnosticSeverity.Error => RuntimeFileLogLevel.Error,
+            _ => RuntimeFileLogLevel.Information
+        }, message);
     }
 
     private void Publish(
@@ -232,7 +267,7 @@ internal sealed class RuntimeDiagnosticHub :
         string? origin,
         RuntimeDiagnosticImpact impact,
         string? summary,
-        RuntimeUserNotificationColor? displayColor = null)
+        RuntimeUserNotificationColor? displayColor = null, bool mirror = true)
     {
         if (string.IsNullOrWhiteSpace(message))
         {
@@ -247,6 +282,7 @@ internal sealed class RuntimeDiagnosticHub :
                 return;
             }
 
+            if (mirror) MirrorLog(severity, source, message);
             _journal.Add(new(
                 ++_sequence,
                 DateTimeOffset.Now,

@@ -5,11 +5,18 @@
   <Project Path="Alloc8orStandardNatives/Alloc8orStandardNatives.csproj">
     <Platform Project="x64" />
   </Project>
+  <Project Path="AssemblyGuard/AssemblyGuard.csproj" Id="f975338e-8383-4858-b0d1-aa0c915f6ef8">
+    <Platform Solution="Release|*" Project="x64" />
+  </Project>
   <Project Path="CEventGenerator/CEventGenerator.vcxproj" Id="e4b8168a-6d7f-4d34-a4d6-6dc1dabaf201" />
   <Project Path="CommunityScriptHookVDotNetCore/CommunityScriptHookVDotNetCore.csproj">
     <Platform Project="x64" />
   </Project>
   <Project Path="CoreCLRHostLoader/CoreCLRHostLoader.vcxproj" />
+  <Project Path="DeveloperConsole/DeveloperConsole.csproj" Id="a64e6495-1674-41fa-a362-ebc4b7534019">
+    <Platform Solution="Release|*" Project="x64" />
+  </Project>
+  <Project Path="GenericFileOperations/GenericFileOperations.vcxproj" Id="d921e04b-99a6-4bcc-8f69-511a863b5417" />
   <Project Path="LocalNativeMemories/LocalNativeMemories.csproj" Id="8d5cad39-1ecb-42a5-800d-bde307480739">
     <Platform Project="x64" />
   </Project>
@@ -17,6 +24,9 @@
     <Platform Solution="Release|*" Project="x64" />
   </Project>
   <Project Path="LowLevelEvents/LowLevelEvents.csproj" Id="2b17f437-8db6-4a4a-bf2b-fd16f5d6bbcf">
+    <Platform Solution="Release|*" Project="x64" />
+  </Project>
+  <Project Path="ResourceLifetimeResolver/ResourceLifetimeResolver.csproj" Id="31194440-9de9-478f-a4b8-07e21388e932">
     <Platform Solution="Release|*" Project="x64" />
   </Project>
   <Project Path="Script4Reload/Script4Reload.fsproj">

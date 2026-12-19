@@ -108,11 +108,11 @@ type internal InputRuntime() as this =
                     controllerObservationCount <- controllerObservationCount - 1
                 | _ -> ()
 
-    let readEntry
-        (entry: ObservationEntry)
+    let readKey
+        (key: ObservationKey)
         (frameContext: DeviceInputFrameContext) =
 
-        match entry.Key with
+        match key with
         | GameKey(group, index, mode) ->
             let control = GameControl(group, index)
             match gameReader.Read(control, mode) with
@@ -162,7 +162,7 @@ type internal InputRuntime() as this =
 
             for entry in observations.Values do
                 if foreground then
-                    match readEntry entry frameContext with
+                    match readKey entry.Key frameContext with
                     | ValueSome(struct (down, value, origin)) ->
                         entry.PublishAvailable(
                             context.HostFrameIndex,
@@ -218,6 +218,38 @@ type internal InputRuntime() as this =
                     release entry
                 reraise())
 
+    interface IRuntimeControlInputSource with
+        member _.Create(inputText) =
+            let keys =
+                InputBindingCodec.ParseChord(inputText)
+                |> Seq.map (function
+                    | :? GameControlBinding as game -> gameKey game.Control game.Mode
+                    | :? DeviceControlBinding as device -> deviceKey device.Control
+                    | _ -> invalidArg (nameof inputText) "Unsupported input.")
+                |> Seq.distinct
+                |> Seq.toArray
+            let requiresController =
+                keys |> Array.exists (function
+                    | DeviceKey(InputDeviceKind.Controller, _, _) -> true
+                    | _ -> false)
+            let mutable released = false
+            { new IRuntimeControlInput with
+                member _.Read(context) =
+                    lock gate (fun () ->
+                        if disposed || released || not (DeviceInputReader.IsCurrentProcessForeground()) then
+                            RuntimeControlInputState(false, false)
+                        else
+                            let frameContext = DeviceInputFrameContext(context.HostFrameIndex, true)
+                            deviceReader.Capture(frameContext, requiresController)
+                            let mutable available = true
+                            let mutable down = true
+                            for key in keys do
+                                match readKey key frameContext with
+                                | ValueSome(struct (pressed, _, _)) -> down <- down && pressed
+                                | ValueNone -> available <- false
+                            RuntimeControlInputState(available, available && down))
+                member _.Dispose() = lock gate (fun () -> released <- true) }
+
     interface IScriptHookInput with
         member _.Frame = lock gate (fun () -> frame)
         member _.Pointer = lock gate (fun () -> pointer)
@@ -239,7 +271,7 @@ type internal InputRuntime() as this =
             this.CreateInputAction(binding, true)
 
         member _.CreateChord(name, inputs) =
-            this.CreateInputAction(InputActionBinding(name, inputs), true)
+            this.CreateInputAction(InputActionBinding(name, InputBindingCodec.ParseChord(inputs)), true)
 
     interface IDisposable with
         member _.Dispose() =
@@ -273,11 +305,37 @@ and internal InputAction(
     let matchWaiters =
         ResizeArray<Func<IReadOnlyList<InputState>, bool> * TaskCompletionSource<InputState>>()
 
+    let inFlight = HashSet<TaskCompletionSource<InputState>>()
+
     let removeMatchWaiter (waiter: TaskCompletionSource<InputState>) =
         for index = matchWaiters.Count - 1 downto 0 do
             let _, candidate = matchWaiters[index]
             if Object.ReferenceEquals(candidate, waiter) then
                 matchWaiters.RemoveAt(index)
+
+    let evaluateMatches() =
+        if matchWaiters.Count > 0 && state.IsAvailable then
+            let samples = System.Array.AsReadOnly(Array.copy entryStates) :> IReadOnlyList<InputState>
+            let captured = state
+            for (predicate, waiter) in matchWaiters.ToArray() do
+                if not waiter.Task.IsCompleted && inFlight.Add(waiter) then
+                    Task.Run(Action(fun () ->
+                        let mutable matched = false
+                        let mutable failure: exn option = None
+                        try
+                            if not waiter.Task.IsCompleted then matched <- predicate.Invoke(samples)
+                        with ex -> failure <- Some ex
+                        lock gate (fun () ->
+                            inFlight.Remove(waiter) |> ignore
+                            if attached && not waiter.Task.IsCompleted then
+                                match failure with
+                                | Some ex ->
+                                    removeMatchWaiter waiter
+                                    waiter.TrySetException(ex) |> ignore
+                                | None when matched ->
+                                    removeMatchWaiter waiter
+                                    waiter.TrySetResult(captured) |> ignore
+                                | None -> ()))) |> ignore
 
     member _.Entries = entries
 
@@ -363,19 +421,7 @@ and internal InputAction(
                         waiter.TrySetResult(state) |> ignore
                     releaseWaiters.Clear()
 
-                if matchWaiters.Count > 0 then
-                    let samples =
-                        System.Array.AsReadOnly(Array.copy entryStates)
-                        :> IReadOnlyList<InputState>
-                    for (predicate, waiter) in matchWaiters.ToArray() do
-                        if not waiter.Task.IsCompleted then
-                            try
-                                if predicate.Invoke(samples) then
-                                    removeMatchWaiter waiter
-                                    waiter.TrySetResult(state) |> ignore
-                            with ex ->
-                                removeMatchWaiter waiter
-                                waiter.TrySetException(ex) |> ignore)
+                evaluateMatches())
 
     member private _.WaitForTransition(
         isPress: bool,
@@ -431,19 +477,9 @@ and internal InputAction(
                     completion.TrySetCanceled(cancellationToken) |> ignore
                     false
                 else
-                    try
-                        let samples =
-                            System.Array.AsReadOnly(Array.copy entryStates)
-                            :> IReadOnlyList<InputState>
-                        if state.IsAvailable && predicate.Invoke(samples) then
-                            completion.TrySetResult(state) |> ignore
-                            false
-                        else
-                            matchWaiters.Add((predicate, completion))
-                            true
-                    with ex ->
-                        completion.TrySetException(ex) |> ignore
-                        false)
+                    matchWaiters.Add((predicate, completion))
+                    evaluateMatches()
+                    true)
 
         if registered && cancellationToken.CanBeCanceled then
             let registration =
@@ -475,6 +511,7 @@ and internal InputAction(
                 waiter.TrySetException(
                     ObjectDisposedException(nameof InputAction)) |> ignore
             matchWaiters.Clear()
+            inFlight.Clear()
             for index = 0 to entryStates.Length - 1 do
                 entryStates[index] <-
                     InputState.Unavailable(state.FrameIndex, InputOrigin.None)

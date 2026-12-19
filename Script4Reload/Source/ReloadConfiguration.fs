@@ -8,6 +8,7 @@ open CommunityScriptHookVDotNetCore.Source
 type ReloadMode =
     | Manual
     | Synchronized
+    | Hybrid
 
 type Script4ReloadConfig =
     {
@@ -25,6 +26,8 @@ module internal ReloadConfiguration =
             "Manual"
         elif value.Equals("Synchronized", StringComparison.OrdinalIgnoreCase) then
             "Synchronized"
+        elif value.Equals("Hybrid", StringComparison.OrdinalIgnoreCase) then
+            "Hybrid"
         else
             null
 
@@ -32,7 +35,14 @@ module internal ReloadConfiguration =
         let normalized = value.Trim()
         if String.IsNullOrWhiteSpace normalized then null else normalized
 
-    let loadOrCreate extensionsDirectory =
+    let inputExists extensionsDirectory =
+        try
+            let options = EnumerationOptions(RecurseSubdirectories = false, IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.ReparsePoint, MatchCasing = MatchCasing.CaseInsensitive)
+            Directory.EnumerateFiles(extensionsDirectory, "ScriptHookInput.dll", options) |> Seq.isEmpty |> not
+        with :? DirectoryNotFoundException -> false
+
+    let loadOrCreate extensionsDirectory hasInput =
         let root = Path.GetFullPath extensionsDirectory
         Directory.CreateDirectory root |> ignore
         let loaded =
@@ -42,28 +52,26 @@ module internal ReloadConfiguration =
                     RuntimeIniEntry(
                         "Mode",
                         "Manual",
-                        Func<string, string>(normalizeMode),
-                        "Manual or Synchronized")
-                    RuntimeIniEntry(
-                        "ReloadInput",
-                        "F11",
-                        Func<string, string>(normalizeInput),
-                        "Assign your key to reload extensions & mods. Only usable on Manual Mode.")
+                        Func<string, string>(normalizeMode))
+                    if hasInput then
+                        RuntimeIniEntry("ReloadInput", "F11", Func<string, string>(normalizeInput))
+                    else RuntimeIniEntry.RemoveKey("ReloadInput")
                     RuntimeIniEntry(
                         "LogEnabled",
                         "true",
-                        Func<string, string>(RuntimeIni.NormalizeBoolean),
-                        "If you wish to toggle your logs.")
+                        Func<string, string>(RuntimeIni.NormalizeBoolean))
                 |])
 
         let mode =
             if loaded.Get("Mode").Equals("Synchronized", StringComparison.OrdinalIgnoreCase) then
                 ReloadMode.Synchronized
+            elif loaded.Get("Mode").Equals("Hybrid", StringComparison.OrdinalIgnoreCase) then
+                ReloadMode.Hybrid
             else
                 ReloadMode.Manual
 
         {
             Mode = mode
-            ReloadInput = loaded.Get("ReloadInput")
+            ReloadInput = if hasInput then loaded.Get("ReloadInput") else "F11"
             LogEnabled = loaded.GetBoolean("LogEnabled")
         }, Option.ofObj loaded.Diagnostic

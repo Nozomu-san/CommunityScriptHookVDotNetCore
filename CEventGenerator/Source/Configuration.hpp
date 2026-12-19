@@ -1,12 +1,17 @@
 #pragma once
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <Windows.h>
-
 namespace CEventGenerator::Configuration
 {
-    void Initialize(HMODULE module) noexcept;
-    [[nodiscard]] bool LogEnabled() noexcept;
+    bool LogEnabled() noexcept;
+    bool HostAvailable() noexcept;
+    void ReportCompatibility(bool ready, bool fallback) noexcept;
+    void ReportFallbackStarted() noexcept;
+    void ReportFallbackReady() noexcept;
+    void ReportHookNotFound() noexcept;
+    void ResetHiddenEvidence() noexcept;
+    void RecordHiddenEvidence(const char* format, ...) noexcept;
+    struct DiagnosticWriter;
+    DiagnosticWriter* OpenDiagnostic() noexcept;
+    int DiagnosticPrint(DiagnosticWriter* writer, const char* format, ...) noexcept;
+    int CloseDiagnostic(DiagnosticWriter* writer) noexcept;
 }

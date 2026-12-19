@@ -31,8 +31,12 @@ namespace CEventGenerator
     inline constexpr std::uint32_t BridgeCapabilityDynamicGroundTruth = 1u << 19;
     inline constexpr std::uint32_t BridgeCapabilityDynamicPathAbi = 1u << 20;
     inline constexpr std::uint32_t BridgeCapabilityEventGatedDynamicCorrelation = 1u << 21;
-    inline constexpr std::uint32_t LocatorRevision = 2000;
-    inline constexpr std::uint32_t BridgeCapabilities =
+    inline constexpr std::uint32_t LocatorRevision = 2008;
+    inline constexpr std::uint32_t BridgeCompatibilityOnlyCapabilities =
+        BridgeCapabilityDynamicGroundTruth |
+        BridgeCapabilityDynamicPathAbi |
+        BridgeCapabilityEventGatedDynamicCorrelation;
+    inline constexpr std::uint32_t BridgeActiveCapabilities =
         BridgeCapabilityCatalogIdentity |
         BridgeCapabilityRuntimeEventVirtualLayout |
         BridgeCapabilityLocatorDiagnostics |
@@ -51,10 +55,9 @@ namespace CEventGenerator
         BridgeCapabilityConvergedDiagnostics |
         BridgeCapabilityVirtualSemanticDiagnostics |
         BridgeCapabilityVirtualInputDiagnostics |
-        BridgeCapabilityAllInDiagnostics |
-        BridgeCapabilityDynamicGroundTruth |
-        BridgeCapabilityDynamicPathAbi |
-        BridgeCapabilityEventGatedDynamicCorrelation;
+        BridgeCapabilityAllInDiagnostics;
+    inline constexpr std::uint32_t BridgeCapabilities =
+        BridgeActiveCapabilities | BridgeCompatibilityOnlyCapabilities;
     inline constexpr std::uint32_t ArgumentCapacity = 48;
     inline constexpr std::uint32_t ProbeCapacity = 576;
     inline constexpr std::uint32_t EntityDamageMetadataEventId = 0xFFFF0001u;

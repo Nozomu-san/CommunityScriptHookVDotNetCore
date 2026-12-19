@@ -10,7 +10,7 @@ internal readonly record struct PoolAdmissionEvidence(
     int EnumeratedCount,
     bool GuidVerified);
 
-internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity
+internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILocalEntityIdentityNotifications
 {
     private const int LocalSlotsPerHostFrame = 16;
     private const int MaximumHandleResolutionsPerHostFrame = 1;
@@ -36,6 +36,7 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity
     private readonly IGameThreadFunctionTransport _gameThread;
     private readonly Lock _gate = new();
     private readonly Dictionary<LocalPoolKinds, PublishedPool> _published = [];
+    private readonly Dictionary<LocalPoolKinds, PoolBackendLocation> _admittedPools = [];
     private LocalPoolCountsSnapshot? _latestCounts;
     private int _countRequested;
     private int _admissionGranted;
@@ -81,6 +82,7 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity
     public LocalDataResult<LocalPoolCountsSnapshot> GetCountSnapshot()
     {
         Interlocked.Exchange(ref _countRequested, 1);
+        Volatile.Write(ref _pendingWork, 1);
         LocalPoolCountsSnapshot? counts = Volatile.Read(ref _latestCounts);
         return counts is null
             ? LocalDataResult<LocalPoolCountsSnapshot>.Failed(
@@ -109,6 +111,15 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity
             LocalPoolKinds.Vehicles => result.Value.Vehicles,
             _ => result.Value.Objects
         });
+    }
+
+    internal bool VerifyGuidFoundation()
+    {
+        var createGuid = _backends.ResolveCreateGuid();
+        var guidPool = _backends.ResolveScriptGuidPool();
+        return createGuid.IsSuccess && guidPool.IsSuccess &&
+            _memory.IsExecutableRange(createGuid.Value, 1) &&
+            _verification.CanCreateScriptGuid(guidPool.Value);
     }
 
     internal void GrantAdmission()
@@ -140,152 +151,108 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity
         }
     }
 
-    private LocalDataResult<LocalPoolStatistics> ReadDirectStatistics(
-        LocalPoolKinds kind)
+    private LocalDataResult<LocalPoolStatistics> ReadDirectStatistics(LocalPoolKinds kind)
     {
-        LocalDataResult<PoolBackendLocation[]> candidates =
-            _backends.ResolvePoolCandidates(kind);
-        if (!candidates.IsSuccess)
-        {
-            return LocalDataResult<LocalPoolStatistics>.Failed(
-                candidates.Status);
-        }
-
-        LocalDataStatus lastFailure = LocalDataStatus.DataUnavailable;
-        foreach (PoolBackendLocation candidate in candidates.Value)
-        {
-            LocalDataResult<LocalPoolStatistics> result =
-                _verification.ReadStatistics(kind, candidate.Address);
-            if (result.IsSuccess)
-            {
-                return result;
-            }
-            lastFailure = result.Status;
-        }
-        return LocalDataResult<LocalPoolStatistics>.Failed(lastFailure);
+        return _admittedPools.TryGetValue(kind, out var candidate)
+            ? _verification.ReadStatistics(kind, candidate.Address)
+            : LocalDataResult<LocalPoolStatistics>.Failed(LocalDataStatus.DataUnavailable);
     }
 
-    internal LocalDataResult<PoolAdmissionEvidence> VerifyAdmissionPool(
-        LocalPoolKinds kind, out string details)
+    private bool TryProbeCandidate(PoolBackendLocation candidate, out PoolAdmissionProbe probe,
+        out LocalPoolStatistics counts)
+    {
+        probe = default;
+        counts = default;
+        var read = _verification.ReadAdmissionProbe(candidate.Kind, candidate.Address);
+        if (!read.IsSuccess) return false;
+        var direct = _verification.ReadStatistics(candidate.Kind, candidate.Address);
+        if (!direct.IsSuccess || !direct.Value.IsConsistent || direct.Value.Capacity != read.Value.Capacity ||
+            Math.Abs((long)direct.Value.ActiveCount - read.Value.OccupiedCount) > PoolAdmission.MaximumCountGap ||
+            read.Value.OccupiedCount < 0 || read.Value.OccupiedCount > direct.Value.Capacity ||
+            (read.Value.OccupiedCount > 0 && !read.Value.Sample.IsAllocated)) return false;
+        probe = read.Value;
+        counts = direct.Value;
+        return true;
+    }
+
+    private bool VerifyGuidSample(PoolAdmissionProbe probe)
+    {
+        if (!probe.Sample.IsAllocated) return probe.OccupiedCount == 0;
+        var createGuid = _backends.ResolveCreateGuid();
+        var guidPool = _backends.ResolveScriptGuidPool();
+        if (!createGuid.IsSuccess || !guidPool.IsSuccess ||
+            !_memory.IsExecutableRange(createGuid.Value, 1) || !_verification.CanCreateScriptGuid(guidPool.Value)) return false;
+        var result = _gameThread.InvokeInt32Guarded(createGuid.Value, probe.Sample.Entity,
+            ToGameThreadGuard(probe.Sample.PrimaryGuard), ToGameThreadGuard(probe.Sample.SecondaryGuard));
+        return result.IsSuccess && result.Value > 0;
+    }
+
+    internal Action? AdmissionFallback { set => _backends.AdmissionFallback = value; }
+
+    internal LocalDataResult<PoolAdmissionEvidence> VerifyAdmissionPool(LocalPoolKinds kind, out string details, Action? fallback = null)
     {
         details = "stage=invalid-pool-kind";
-        if (!IsSingleKind(kind))
-        {
-            return LocalDataResult<PoolAdmissionEvidence>.Failed(
-                LocalDataStatus.InvalidRequest);
-        }
-
+        if (!IsSingleKind(kind)) return LocalDataResult<PoolAdmissionEvidence>.Failed(LocalDataStatus.InvalidRequest);
         lock (_gate)
         {
-            LocalDataResult<PoolBackendLocation[]> candidates =
-                _backends.ResolvePoolCandidates(kind);
-            if (!candidates.IsSuccess)
+            if (_admittedPools.TryGetValue(kind, out var selected))
             {
-                details = $"stage=resolve-pool-candidates status={candidates.Status}";
-                return LocalDataResult<PoolAdmissionEvidence>.Failed(
-                    candidates.Status);
-            }
-
-            List<string> attempts = [];
-            for (int index = 0; index < candidates.Value.Length; ++index)
-            {
-                PoolBackendLocation candidate = candidates.Value[index];
-                string label = $"candidate={index + 1}/{candidates.Value.Length}";
-                LocalDataResult<PoolAdmissionProbe> probe =
-                    _verification.ReadAdmissionProbe(kind, candidate.Address);
-                if (!probe.IsSuccess)
+                if (!TryProbeCandidate(selected, out var probe, out var counts) || !VerifyGuidSample(probe))
                 {
-                    attempts.Add($"{label} stage=read-admission-probe status={probe.Status}");
+                    details = $"stage=selected-profile-recheck backend={selected.Backend} result=FAIL";
+                    _admittedPools.Remove(kind);
+                }
+                else
+                {
+                    details = $"stage=selected-profile-recheck backend={selected.Backend} result=PASS";
+                    return LocalDataResult<PoolAdmissionEvidence>.Succeeded(new(kind, counts, probe.OccupiedCount, probe.Sample.IsAllocated));
+                }
+            }
+            foreach (var tier in new[] { PoolBackendKind.PrimaryPattern, PoolBackendKind.RecoveryPattern })
+            {
+                if (tier == PoolBackendKind.RecoveryPattern) fallback?.Invoke();
+                var candidates = _backends.ResolvePoolCandidates(kind, tier);
+                if (!candidates.IsSuccess) { details = $"stage=profile-search backend={tier} status={candidates.Status}"; continue; }
+                List<(PoolBackendLocation Location, PoolAdmissionProbe Probe, LocalPoolStatistics Counts)> verified = [];
+                foreach (var candidate in candidates.Value)
+                    if (TryProbeCandidate(candidate, out var probe, out var counts)) verified.Add((candidate, probe, counts));
+                if (verified.Count != 1)
+                {
+                    details = $"stage=unique-profile backend={tier} valid={verified.Count}";
                     continue;
                 }
-
-                LocalDataResult<LocalPoolStatistics> counts =
-                    _verification.ReadStatistics(kind, candidate.Address);
-                if (!counts.IsSuccess)
-                {
-                    attempts.Add($"{label} stage=read-direct-statistics status={counts.Status}");
-                    details = string.Join("; ", attempts);
-                    return LocalDataResult<PoolAdmissionEvidence>.Failed(
-                        LocalDataStatus.DataUnavailable);
-                }
-                if (counts.Value.Capacity != probe.Value.Capacity)
-                {
-                    attempts.Add($"{label} stage=capacity-compare " +
-                        $"directCapacity={counts.Value.Capacity} " +
-                        $"probeCapacity={probe.Value.Capacity} result=FAIL");
-                    details = string.Join("; ", attempts);
-                    return LocalDataResult<PoolAdmissionEvidence>.Failed(
-                        LocalDataStatus.DataUnavailable);
-                }
-
-                if (probe.Value.Sample.IsAllocated)
-                {
-                    LocalDataResult<nint> createGuid =
-                        _backends.ResolveCreateGuid();
-                    LocalDataResult<nint> guidPool =
-                        _backends.ResolveScriptGuidPool();
-                    if (!createGuid.IsSuccess || !guidPool.IsSuccess)
-                    {
-                        attempts.Add($"{label} stage=guid-resolver " +
-                            $"createGuid={createGuid.Status} guidPool={guidPool.Status}");
-                        details = string.Join("; ", attempts);
-                        return LocalDataResult<PoolAdmissionEvidence>.Failed(
-                            LocalDataStatus.DataUnavailable);
-                    }
-                    if (!_memory.IsExecutableRange(createGuid.Value, 1))
-                    {
-                        attempts.Add($"{label} stage=guid-executable-range result=FAIL");
-                        details = string.Join("; ", attempts);
-                        return LocalDataResult<PoolAdmissionEvidence>.Failed(
-                            LocalDataStatus.DataUnavailable);
-                    }
-                    if (!_verification.CanCreateScriptGuid(guidPool.Value))
-                    {
-                        attempts.Add($"{label} stage=guid-pool-capacity result=FAIL");
-                        details = string.Join("; ", attempts);
-                        return LocalDataResult<PoolAdmissionEvidence>.Failed(
-                            LocalDataStatus.DataUnavailable);
-                    }
-
-                    GameThreadInt32CallResult result =
-                        _gameThread.InvokeInt32Guarded(
-                            createGuid.Value,
-                            probe.Value.Sample.Entity,
-                            ToGameThreadGuard(
-                                probe.Value.Sample.PrimaryGuard),
-                            ToGameThreadGuard(
-                                probe.Value.Sample.SecondaryGuard));
-                    if (!result.IsSuccess || result.Value == 0)
-                    {
-                        attempts.Add($"{label} stage=guarded-guid-call " +
-                            $"callSucceeded={result.IsSuccess} " +
-                            $"nonzeroHandle={(result.IsSuccess && result.Value != 0)} " +
-                            "result=FAIL");
-                        details = string.Join("; ", attempts);
-                        return LocalDataResult<PoolAdmissionEvidence>.Failed(
-                            LocalDataStatus.DataUnavailable);
-                    }
-                }
-
-                attempts.Add($"{label} stage=pool-probe-and-capacity-compare " +
-                    $"result=PASS guidCallRequired={probe.Value.Sample.IsAllocated}");
-                details = string.Join("; ", attempts);
-                return LocalDataResult<PoolAdmissionEvidence>.Succeeded(
-                    new(kind, counts.Value, probe.Value.OccupiedCount,
-                        probe.Value.Sample.IsAllocated));
+                var (Location, Probe, Counts) = verified[0];
+                if (!VerifyGuidSample(Probe)) { details = $"stage=guid-verification backend={tier} result=FAIL"; continue; }
+                _admittedPools.Add(kind, Location);
+                details = $"stage=profile-admission backend={tier} result=PASS";
+                return LocalDataResult<PoolAdmissionEvidence>.Succeeded(new(kind, Counts,
+                    Probe.OccupiedCount, Probe.Sample.IsAllocated));
             }
-
-            if (attempts.Count == 0)
-            {
-                details = "stage=resolve-pool-candidates result=FAIL candidates=0";
-            }
-            else
-            {
-                details = string.Join("; ", attempts);
-            }
-            return LocalDataResult<PoolAdmissionEvidence>.Failed(
-                LocalDataStatus.DataUnavailable);
+            return LocalDataResult<PoolAdmissionEvidence>.Failed(LocalDataStatus.DataUnavailable);
         }
+    }
+
+    internal string? FindHiddenGuidEvidence(CancellationToken token) => _backends.FindHiddenGuidEvidence(token);
+
+    internal string? FindHiddenPoolEvidence(LocalPoolKinds kind, CancellationToken token)
+    {
+        var candidates = _backends.FindDiagnosticPoolCandidates(kind, token);
+        List<(PoolBackendLocation Location, LocalPoolStatistics Statistics)> verified = [];
+        foreach (var candidate in candidates)
+        {
+            token.ThrowIfCancellationRequested();
+            if (TryProbeCandidate(candidate, out var probe, out var counts) &&
+                probe.Sample.IsAllocated && counts.ActiveCount > 0)
+                verified.Add((candidate, counts));
+        }
+        if (verified.Count != 1) return null;
+        var selected = verified[0];
+        if (token.WaitHandle.WaitOne(150)) return null;
+        if (!TryProbeCandidate(selected.Location, out var second, out var current) ||
+            !second.Sample.IsAllocated || current.Capacity != selected.Statistics.Capacity ||
+            current.ActiveCount <= 0) return null;
+        return $"pool={kind}; candidate=0x{selected.Location.Address:X}; capacity={current.Capacity}; " +
+            $"direct={current.ActiveCount}; enumerated={second.OccupiedCount}; independent structural observations=2; GUID execution=not attempted; admission=no.";
     }
 
     public LocalDataResult<EntityPoolsSnapshot> Capture(LocalPoolKinds kinds)
@@ -474,7 +441,22 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity
         Volatile.Read(ref _countRequested) != 0 ||
         Volatile.Read(ref _pendingWork) != 0;
 
+    public event Action? IdentityChanged;
+    private long _identityRevision;
+
     internal void AdvanceHostFrame(ulong hostFrameIndex)
+    {
+        long before = Interlocked.Read(ref _identityRevision);
+        try { AdvanceHostFrameCore(hostFrameIndex); }
+        finally
+        {
+            if (before != Interlocked.Read(ref _identityRevision) && IdentityChanged is { } signal)
+                foreach (Action handler in signal.GetInvocationList().Cast<Action>())
+                    try { handler(); } catch { }
+        }
+    }
+
+    private void AdvanceHostFrameCore(ulong hostFrameIndex)
     {
         if (!HasPendingWork)
         {
@@ -508,7 +490,7 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity
             if (_demanded is LocalPoolKinds.None)
             {
                 Volatile.Write(ref _pendingWork,
-                    _identityRequests.Count != 0 ? 1 : 0);
+                    _identityRequests.Count != 0 || Volatile.Read(ref _countRequested) != 0 ? 1 : 0);
                 return;
             }
 
@@ -648,7 +630,8 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity
                 virtualTable.Status,
                 IdentityFailureStage.AccessRejected);
         }
-        if (!_memory.IsExecutableRange(virtualTable.Value, 1))
+        var firstMethod = _memory.ReadPointer(virtualTable.Value);
+        if (!firstMethod.IsSuccess || !_memory.IsExecutableRange(firstMethod.Value, 1))
         {
             return IdentityResolution.Failed(
                 LocalDataStatus.VerificationFailed,
@@ -712,6 +695,7 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity
             handle,
             checked(now + IdentitySuccessLifetimeTicks));
         _identityPending.Remove(entityAddress);
+        Interlocked.Increment(ref _identityRevision);
     }
 
     private void CacheIdentityFailure(
@@ -723,6 +707,7 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity
             status,
             0,
             checked(now + IdentityFailureLifetimeTicks));
+        Interlocked.Increment(ref _identityRevision);
     }
 
     private void CountIdentityFailure(IdentityFailureStage failure)
@@ -924,13 +909,7 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity
         refresh = null;
         failure = LocalDataStatus.DataUnavailable;
 
-        LocalDataResult<PoolBackendLocation[]> candidates =
-            _backends.ResolvePoolCandidates(kind);
-        if (!candidates.IsSuccess)
-        {
-            failure = candidates.Status;
-            return false;
-        }
+        if (!_admittedPools.TryGetValue(kind, out var candidate)) return false;
 
         LocalDataResult<nint> createGuid =
             _backends.ResolveCreateGuid();
@@ -958,7 +937,7 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity
 
         refresh = new(
             kind,
-            candidates.Value,
+            [candidate],
             guidPool.Value,
             createGuid.Value);
         return true;

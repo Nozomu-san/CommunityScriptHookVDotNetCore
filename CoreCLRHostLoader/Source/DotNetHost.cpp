@@ -6,11 +6,9 @@
 #include <exception>
 #include <limits>
 #include <optional>
-#include <sstream>
+#include <format>
 #include <utility>
 #include <vector>
-
-#pragma comment(lib, "Advapi32.lib")
 
 namespace CoreCLRHostLoader
 {
@@ -121,10 +119,13 @@ namespace CoreCLRHostLoader
 
             ~HostContext()
             {
+                Close();
+            }
+
+            void Close() noexcept
+            {
                 if (m_context != nullptr && m_close != nullptr)
-                {
-                    m_close(m_context);
-                }
+                    m_close(std::exchange(m_context, nullptr));
             }
 
             HostContext(const HostContext&) = delete;
@@ -149,10 +150,13 @@ namespace CoreCLRHostLoader
 
             ~HostFxrErrorWriter()
             {
+                Restore();
+            }
+
+            void Restore() noexcept
+            {
                 if (m_setWriter != nullptr)
-                {
-                    m_setWriter(m_previous);
-                }
+                    std::exchange(m_setWriter, nullptr)(m_previous);
             }
 
             HostFxrErrorWriter(const HostFxrErrorWriter&) = delete;
@@ -163,7 +167,7 @@ namespace CoreCLRHostLoader
             {
                 if (message != nullptr && *message != L'\0')
                 {
-                    WriteLog(LogLevel::Warning, message);
+                    CCHL_LOG(LogLevel::Warning, message);
                 }
             }
 
@@ -205,12 +209,13 @@ namespace CoreCLRHostLoader
 
             ~EnvironmentVariableOverride()
             {
-                if (m_applied)
-                {
-                    SetEnvironmentVariableW(
-                        m_name.c_str(),
-                        m_existed ? m_original.c_str() : nullptr);
-                }
+                Restore();
+            }
+
+            void Restore() noexcept
+            {
+                if (std::exchange(m_applied, false))
+                    SetEnvironmentVariableW(m_name.c_str(), m_existed ? m_original.c_str() : nullptr);
             }
 
             EnvironmentVariableOverride(const EnvironmentVariableOverride&) = delete;
@@ -227,10 +232,7 @@ namespace CoreCLRHostLoader
 
         [[nodiscard]] std::wstring FormatStatus(std::int32_t status)
         {
-            std::wostringstream output;
-            output << L"0x" << std::hex << std::uppercase
-                   << static_cast<std::uint32_t>(status);
-            return output.str();
+            return std::format(L"0x{:X}", static_cast<std::uint32_t>(status));
         }
 
         struct HostFxrVersion final
@@ -559,23 +561,21 @@ namespace CoreCLRHostLoader
         }
 
         [[nodiscard]]
-        std::optional<std::filesystem::path> LocateDotNetRoot()
+        auto RuntimeRoots()
         {
-            std::array<std::optional<std::filesystem::path>, 4> candidates
-            {
+            return std::array{
                 EnvironmentPath(L"DOTNET_ROOT_X64"),
                 EnvironmentPath(L"DOTNET_ROOT"),
                 RegisteredDotNetRoot(),
-                std::nullopt
+                EnvironmentPath(L"ProgramFiles").transform([](const auto& path) { return path / L"dotnet"; })
             };
+        }
 
-            if (auto programFiles = EnvironmentPath(L"ProgramFiles"))
-            {
-                candidates.back() = *programFiles / L"dotnet";
-            }
-
+        [[nodiscard]]
+        std::optional<std::filesystem::path> LocateDotNetRoot()
+        {
             std::error_code error;
-            for (const auto& candidate : candidates)
+            for (const auto& candidate : RuntimeRoots())
             {
                 if (candidate &&
                     std::filesystem::is_directory(*candidate, error))
@@ -696,7 +696,7 @@ namespace CoreCLRHostLoader
             LoadedLibrary nethost(rawNetHost);
             if (sdkNetHost)
             {
-                WriteLog(
+                CCHL_LOG(
                     LogLevel::Information,
                     L"nethost.dll selected from installed SDK host pack: " +
                         sdkNetHost->Library.wstring());
@@ -820,26 +820,14 @@ namespace CoreCLRHostLoader
                 {
                     return resolved;
                 }
-                WriteLog(LogLevel::Warning, resolved.error());
+                CCHL_LOG(LogLevel::Warning, resolved.error());
             }
             else
             {
-                WriteLog(LogLevel::Warning, located.error());
+                CCHL_LOG(LogLevel::Warning, located.error());
             }
 
-            std::array<std::optional<std::filesystem::path>, 4> roots
-            {
-                EnvironmentPath(L"DOTNET_ROOT_X64"),
-                EnvironmentPath(L"DOTNET_ROOT"),
-                RegisteredDotNetRoot(),
-                std::nullopt
-            };
-            if (auto programFiles = EnvironmentPath(L"ProgramFiles"))
-            {
-                roots.back() = *programFiles / L"dotnet";
-            }
-
-            for (const auto& root : roots)
+            for (const auto& root : RuntimeRoots())
             {
                 if (!root)
                 {
@@ -849,7 +837,7 @@ namespace CoreCLRHostLoader
                     *root / L"host" / L"fxr");
                 if (resolved)
                 {
-                    WriteLog(
+                    CCHL_LOG(
                         LogLevel::Information,
                         L"hostfxr.dll selected directly from installed .NET: " +
                             resolved->wstring());
@@ -872,6 +860,8 @@ namespace CoreCLRHostLoader
     {
         try
         {
+            if (!HostAcceptingWork() || WaitForSingleObject(request.StopRequestedEvent, 0) != WAIT_TIMEOUT)
+                return std::unexpected(L"Host authority was revoked.");
             if (g_activeHostFxr != nullptr)
             {
                 return std::unexpected(
@@ -890,7 +880,7 @@ namespace CoreCLRHostLoader
             {
                 return std::unexpected(hostFxrPath.error());
             }
-            WriteLog(
+            CCHL_LOG(
                 LogLevel::Information,
                 L".NET hostfxr selected: " + hostFxrPath->wstring());
 
@@ -936,7 +926,9 @@ namespace CoreCLRHostLoader
             std::wstring failureSummary;
             for (RuntimeChannel channel : order)
             {
-                WriteLog(
+                if (!HostAcceptingWork() || WaitForSingleObject(request.StopRequestedEvent, 0) != WAIT_TIMEOUT)
+                    return std::unexpected(L"Host authority was revoked.");
+                CCHL_LOG(
                     LogLevel::Information,
                     std::wstring(L"Attempting .NET runtime channel ") +
                         std::wstring(ChannelName(channel)) + L".");
@@ -974,7 +966,7 @@ namespace CoreCLRHostLoader
                         std::wstring(ChannelName(channel)) +
                         L": hostfxr_initialize_for_runtime_config failed with " +
                         FormatStatus(initStatus) + L".";
-                    WriteLog(LogLevel::Warning, failure);
+                    CCHL_LOG(LogLevel::Warning, failure);
                     if (!failureSummary.empty())
                     {
                         failureSummary += L" ";
@@ -993,7 +985,7 @@ namespace CoreCLRHostLoader
                             ? L"hostfxr resolved " + resolved->second +
                                 L" in the other runtime channel."
                             : resolved.error());
-                    WriteLog(LogLevel::Warning, failure);
+                    CCHL_LOG(LogLevel::Warning, failure);
                     if (!failureSummary.empty())
                     {
                         failureSummary += L" ";
@@ -1002,11 +994,14 @@ namespace CoreCLRHostLoader
                     continue;
                 }
 
-                WriteLog(
+                CCHL_LOG(
                     LogLevel::Information,
                     std::wstring(ChannelName(channel)) +
                         L" .NET runtime resolved: " + resolved->second + L".");
+                if (!HostAcceptingWork() || WaitForSingleObject(request.StopRequestedEvent, 0) != WAIT_TIMEOUT)
+                    return std::unexpected(L"Host authority was revoked.");
                 void* rawLoadAssembly = nullptr;
+                g_activeHostFxr = hostFxr.Release();
                 const std::int32_t delegateStatus = getDelegate(
                     context,
                     HostFxrDelegateType::LoadAssemblyAndGetFunctionPointer,
@@ -1019,7 +1014,11 @@ namespace CoreCLRHostLoader
                         L"; switching runtimes is no longer safe.");
                 }
 
-                g_activeHostFxr = hostFxr.Release();
+                hostContext.Close();
+                rollForwardPolicy.reset();
+                prereleasePolicy.Restore();
+                if (!HostAcceptingWork() || WaitForSingleObject(request.StopRequestedEvent, 0) != WAIT_TIMEOUT)
+                    return std::unexpected(L"Host authority was revoked.");
                 const auto loadAssembly =
                     reinterpret_cast<load_assembly_and_get_function_pointer_fn>(
                         rawLoadAssembly);
@@ -1045,23 +1044,26 @@ namespace CoreCLRHostLoader
                 if (channel != configuration.Channel)
                 {
                     auto cached = CacheRuntimeChannelSelection(
-                        configurationPath, channel);
+                        configurationPath, configuration.Channel, channel);
                     if (!cached)
                     {
-                        WriteLog(
+                        CCHL_LOG(
                             LogLevel::Warning,
                             L"Selected runtime channel could not be cached: " +
                                 cached.error());
                     }
                     else if (*cached)
                     {
-                        WriteLog(
+                        CCHL_LOG(
                             LogLevel::Information,
                             L"CoreCLRHostLoader.ini switched to " +
                                 std::wstring(ChannelName(channel)) + L".");
                     }
                 }
 
+                errorWriter.Restore();
+                if (!HostAcceptingWork() || WaitForSingleObject(request.StopRequestedEvent, 0) != WAIT_TIMEOUT)
+                    return std::unexpected(L"Host authority was revoked.");
                 const auto runBrain = reinterpret_cast<brain_run_fn>(rawRun);
                 const std::int32_t result = runBrain(
                     &request,
@@ -1082,21 +1084,8 @@ namespace CoreCLRHostLoader
         }
         catch (const std::exception& exception)
         {
-            const int required = MultiByteToWideChar(
-                CP_UTF8, 0, exception.what(), -1, nullptr, 0);
-            std::wstring message;
-            if (required > 1)
-            {
-                std::wstring buffer(static_cast<std::size_t>(required), L'\0');
-                if (MultiByteToWideChar(
-                        CP_UTF8, 0, exception.what(), -1,
-                        buffer.data(), required) == required)
-                {
-                    buffer.pop_back();
-                    message = std::move(buffer);
-                }
-            }
-            return std::unexpected(L"Managed activation failed: " + message);
+            return std::unexpected(L"Managed activation failed: " +
+                DecodeUtf8(exception.what()).value_or(L"Invalid diagnostic text."));
         }
         catch (...)
         {

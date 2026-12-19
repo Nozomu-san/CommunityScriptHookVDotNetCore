@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Reflection.Metadata;
-using System.Reflection.PortableExecutable;
 using System.Runtime.Loader;
 
 namespace CommunityScriptHookVDotNetCore.Source;
@@ -39,11 +38,12 @@ internal readonly record struct RuntimeExtensionReloadSnapshot(
 
 internal interface IRuntimeExtensionReloadController
 {
-    Task<RootCaptureCandidate> CaptureReloadCandidateAsync(
-        CancellationToken cancellationToken);
+    Task<RuntimeImageBatch> CaptureReloadCandidateAsync(
+        IReadOnlyList<string> knownPackages, CancellationToken cancellationToken);
     RuntimeExtensionReloadPlan FinalizeReloadPlan(
         RootCaptureCandidate candidate,
         bool restartActive);
+    Task QuiesceAsync();
     void BeginReload(RuntimeExtensionReloadPlan plan);
     void AdvanceReload();
     RuntimeExtensionReloadSnapshot ReloadSnapshot { get; }
@@ -54,9 +54,11 @@ internal sealed class RuntimeExtensionManager(
     string rootDirectory,
     string extensionsDirectory,
     string scriptsDirectory,
+    RuntimeImageAdmission admission,
     RuntimeServiceRegistry services,
     RuntimeLog log,
-    RuntimeDiagnosticHub diagnostics) : IDisposable, IRuntimeExtensionReloadController
+    RuntimeDiagnosticHub diagnostics,
+    RuntimeResourceLedger resources) : IDisposable, IRuntimeExtensionReloadController
 {
     private static readonly TimeSpan RootInitializationTimeout =
         Timeout.InfiniteTimeSpan;
@@ -89,6 +91,10 @@ internal sealed class RuntimeExtensionManager(
     private readonly int _runtimeThreadId = Environment.CurrentManagedThreadId;
     private readonly List<ActiveRuntimeExtension> _active = [];
     private readonly List<RetiringRuntimeExtension> _retiring = [];
+    private readonly Dictionary<string, RuntimeResourceLedger.ResourceScope> _resourceScopes =
+        [with(StringComparer.OrdinalIgnoreCase)];
+
+    private ulong _nextResourceEpoch;
     private readonly List<PendingRuntimeExtension> _initializing = [];
     private readonly List<RuntimeExtensionDescriptor> _pendingInitialization = [];
     private readonly HashSet<string> _availableCapabilities =
@@ -105,7 +111,9 @@ internal sealed class RuntimeExtensionManager(
     private RuntimeExtensionReloadPlan? _reloadPlan;
     private RuntimeExtensionReloadState _reloadState;
     private string? _reloadDiagnostic;
-    private Task<RootCaptureCandidate>? _initialCaptureTask;
+    private readonly CancellationTokenSource _startup = new();
+    private Task<RuntimeImageBatch>? _initialCaptureTask;
+    private CapturedReloadImage? _initialScripts;
     private Task<IReadOnlyDictionary<string, string>>? _preloadTask;
     private bool _assembliesPreloaded;
     private bool _initializationPrepared;
@@ -117,39 +125,16 @@ internal sealed class RuntimeExtensionManager(
 
     internal bool InitializationCompleted => _initializationCompleted;
 
-    internal bool AssembliesPreloaded => _assembliesPreloaded;
+    internal bool ImagesReviewed => _initialScripts is not null;
 
-    internal bool HasPendingReferencedExtension(
-        IReadOnlyList<string> references)
+    internal bool HasPendingReferencedExtension(IReadOnlyList<string> roots)
     {
-        if (references.Count == 0 || _committedSnapshot is null)
+        foreach (string name in roots)
         {
-            return false;
-        }
-        Queue<string> pending = new(references);
-        HashSet<string> visited = [with(StringComparer.OrdinalIgnoreCase)];
-        while (pending.TryDequeue(out string? name))
-        {
-            if (!visited.Add(name))
-            {
-                continue;
-            }
-            RuntimeExtensionDescriptor? extension = _committedDescriptors
-                .FirstOrDefault(descriptor => descriptor.AssemblyName.Equals(
-                    name, StringComparison.OrdinalIgnoreCase));
-            if (extension is not null &&
-                !_unavailableAssemblies.Contains(extension.AssemblyName) &&
-                !_admittedExtensionIds.Contains(extension.Id))
-            {
-                return true;
-            }
-            if (_committedSnapshot.TryGet(name, out RootAssemblyImage? image))
-            {
-                foreach (string reference in ReadReferencedAssemblyNames(image))
-                {
-                    pending.Enqueue(reference);
-                }
-            }
+            if (_unavailableAssemblies.Contains(name)) continue;
+            var extension = _committedDescriptors.FirstOrDefault(item =>
+                item.AssemblyName.Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (extension is not null && !_admittedExtensionIds.Contains(extension.Id)) return true;
         }
         return false;
     }
@@ -166,49 +151,32 @@ internal sealed class RuntimeExtensionManager(
     public void PrepareInitialization()
     {
         if (_initializationPrepared)
-        {
-            throw new InvalidOperationException(
-                "Runtime-extension initialization was already prepared.");
-        }
-
-        _initialCaptureTask = CaptureCandidateAsync(previous: null,
-            CancellationToken.None);
+            throw new InvalidOperationException("Extension initialization was already prepared.");
+        _initialCaptureTask = CaptureAsync(null, [], _startup.Token);
         _initializationPrepared = true;
-        log.Information("Root extension image capture was queued off the managed frame thread.");
+        log.Information("Queued joint review of extensions and scripts4.");
     }
 
-    Task<RootCaptureCandidate> IRuntimeExtensionReloadController.CaptureReloadCandidateAsync(
-        CancellationToken cancellationToken)
+    internal CapturedReloadImage TakeInitialScripts()
+    {
+        var scripts = _initialScripts ?? throw new InvalidOperationException("No approved scripts4 image.");
+        _initialScripts = null;
+        return scripts;
+    }
+
+    Task<RuntimeImageBatch> IRuntimeExtensionReloadController.CaptureReloadCandidateAsync(
+        IReadOnlyList<string> knownPackages, CancellationToken cancellationToken)
     {
         EnsureRuntimeThread();
         if (!_initializationCompleted || _reloadState is not RuntimeExtensionReloadState.Idle and
             not RuntimeExtensionReloadState.Completed and not RuntimeExtensionReloadState.Failed)
-        {
-            throw new InvalidOperationException(
-                "Runtime extensions cannot be captured while another lifecycle operation is active.");
-        }
-
-        return CaptureCandidateAsync(_committedSnapshot, cancellationToken);
+            throw new InvalidOperationException("Another lifecycle operation is active.");
+        return CaptureAsync(_committedSnapshot, knownPackages, cancellationToken);
     }
 
-    private Task<RootCaptureCandidate> CaptureCandidateAsync(
-        RootAssemblySnapshot? previous,
-        CancellationToken cancellationToken) => Task.Run(() =>
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        RuntimeExtensionPlacement.Reconcile(
-            rootDirectory,
-            extensionsDirectory,
-            log);
-        RootAssemblySnapshot snapshot = RootAssemblySnapshot.Capture(
-            extensionsDirectory,
-            ContractAssemblyName,
-            log,
-            previous);
-        cancellationToken.ThrowIfCancellationRequested();
-        return new RootCaptureCandidate(
-            snapshot, RuntimeExtensionDiscovery.Discover(snapshot, log));
-    }, cancellationToken);
+    private Task<RuntimeImageBatch> CaptureAsync(RootAssemblySnapshot? previous,
+        IReadOnlyList<string> knownPackages, CancellationToken token) => Task.Run(() =>
+            admission.CaptureAsync(extensionsDirectory, scriptsDirectory, previous, knownPackages, log, token), token);
 
     RuntimeExtensionReloadPlan IRuntimeExtensionReloadController.FinalizeReloadPlan(
         RootCaptureCandidate candidate,
@@ -225,7 +193,29 @@ internal sealed class RuntimeExtensionManager(
         HashSet<string> targets = [with(binaryTargets, StringComparer.OrdinalIgnoreCase)];
         if (restartActive)
         {
-            targets.UnionWith(_active.Select(active => active.Descriptor.Id));
+            HashSet<string> retained = [with(StringComparer.OrdinalIgnoreCase)];
+            foreach (var active in _active)
+                if (active.Instance is IRuntimeDiagnosticOnlyExtension { IsDiagnosticOnly: true } ||
+                    IsReloadObserver(active) ||
+                    active.Descriptor.Provides.Contains("input.actions", StringComparer.OrdinalIgnoreCase) ||
+                    active.Descriptor.Provides.Contains("resource.lifetime", StringComparer.OrdinalIgnoreCase))
+                    retained.Add(active.Descriptor.Id);
+            bool grew;
+            do
+            {
+                grew = false;
+                foreach (var active in _active.Where(active => retained.Contains(active.Descriptor.Id)).ToArray())
+                {
+                    foreach (var provider in _active)
+                        if (active.Descriptor.ProviderIds.Contains(provider.Descriptor.Id, StringComparer.OrdinalIgnoreCase) ||
+                            provider.Descriptor.Provides.Any(capability =>
+                                active.Descriptor.Requires.Contains(capability, StringComparer.OrdinalIgnoreCase) ||
+                                active.RuntimeRequirements.Contains(capability)))
+                            grew |= retained.Add(provider.Descriptor.Id);
+                }
+            } while (grew);
+            targets.UnionWith(_active.Where(active => !retained.Contains(active.Descriptor.Id))
+                .Select(active => active.Descriptor.Id));
         }
         return new(
             snapshot,
@@ -264,7 +254,9 @@ internal sealed class RuntimeExtensionManager(
         HashSet<string> targets = [with(StringComparer.OrdinalIgnoreCase)];
         foreach (RuntimeExtensionDescriptor descriptor in all)
         {
-            if (_unavailableAssemblies.Contains(descriptor.AssemblyName) ||
+            if ((_unavailableAssemblies.Contains(descriptor.AssemblyName) &&
+                 !_active.Any(active => active.Descriptor.Id == descriptor.Id &&
+                     active.Instance is IRuntimeDiagnosticOnlyExtension { IsDiagnosticOnly: true })) ||
                 ReferencesChangedImage(descriptor, changedImages, oldSnapshot) ||
                 ReferencesChangedImage(descriptor, changedImages, nextSnapshot))
             {
@@ -293,7 +285,8 @@ internal sealed class RuntimeExtensionManager(
                 if (targets.Contains(descriptor.Id)) continue;
                 ActiveRuntimeExtension? active = _active.FirstOrDefault(e =>
                     e.Descriptor.Id.Equals(descriptor.Id, StringComparison.OrdinalIgnoreCase));
-                if (descriptor.Requires.Any(removed.Contains) ||
+                if (descriptor.ProviderIds.Any(targets.Contains) ||
+                    descriptor.Requires.Any(removed.Contains) ||
                     active is not null && active.RuntimeRequirements.Any(removed.Contains))
                     grew |= targets.Add(descriptor.Id);
             }
@@ -315,10 +308,23 @@ internal sealed class RuntimeExtensionManager(
             if (!visited.Add(name)) continue;
             if (changed.Contains(name)) return true;
             if (!snapshot.TryGet(name, out RootAssemblyImage? image)) continue;
-            foreach (string reference in ReadReferencedAssemblyNames(image))
+            foreach (string reference in image.References)
                 queue.Enqueue(reference);
         }
         return false;
+    }
+
+    Task IRuntimeExtensionReloadController.QuiesceAsync()
+    {
+        EnsureRuntimeThread();
+        var tasks = new List<Task>();
+        foreach (var active in _active)
+            if (!active.Unavailable && active.Instance is IRuntimeQuiescenceParticipant participant)
+            {
+                using var authority = ManagedLifecycleAuthorityContext.Enter(active.Authority);
+                tasks.Add(participant.QuiesceAsync());
+            }
+        return Task.WhenAll(tasks);
     }
 
     void IRuntimeExtensionReloadController.BeginReload(
@@ -342,10 +348,17 @@ internal sealed class RuntimeExtensionManager(
 
             _reloadPlan = plan;
             _reloadDiagnostic = null;
+
             if (plan.TargetIds.Count == 0)
             {
+                if (_committedSnapshot is not null)
+                    _unavailableAssemblies.ExceptWith(_committedSnapshot.BlockedAssemblyNames);
+                _resolver!.ReplaceSnapshot(plan.Snapshot, plan.NextDescriptors, []);
+                _committedSnapshot = plan.Snapshot;
+                _committedDescriptors = Array.AsReadOnly([.. plan.NextDescriptors]);
+                RecordBlockedSources(plan.Snapshot);
                 _reloadState = RuntimeExtensionReloadState.Completed;
-                log.Information("Extension RAM images unchanged; no lifecycle was retired.");
+                log.Information("Extension RAM images reconciled; no extension lifecycle was retired.");
                 return;
             }
             _reloadState = RuntimeExtensionReloadState.Retiring;
@@ -512,6 +525,8 @@ internal sealed class RuntimeExtensionManager(
     {
         if (reviveOwners)
         {
+            if (_committedSnapshot is not null)
+                _unavailableAssemblies.ExceptWith(_committedSnapshot.BlockedAssemblyNames);
             foreach (RuntimeExtensionDescriptor descriptor in discovered)
             {
                 if (targetIds is null || !targetIds.Contains(descriptor.Id))
@@ -571,7 +586,6 @@ internal sealed class RuntimeExtensionManager(
             }
         }
 
-        RejectUndeclaredRootReferences(snapshot, discovered, rejected);
         foreach (RuntimeExtensionDescriptor descriptor in discovered)
         {
             if (rejected.Contains(descriptor.Id) &&
@@ -585,7 +599,8 @@ internal sealed class RuntimeExtensionManager(
             discovered
                 .Where(value => targetIds is null || targetIds.Contains(value.Id))
                 .Where(value => !rejected.Contains(value.Id))
-                .OrderBy(value => value.Id, StringComparer.OrdinalIgnoreCase));
+                .OrderBy(value => value.ProviderIds.Count)
+                .ThenBy(value => value.Id, StringComparer.OrdinalIgnoreCase));
     }
 
     private void BeginPreload()
@@ -701,18 +716,21 @@ internal sealed class RuntimeExtensionManager(
             _initialCaptureTask = null;
             try
             {
-                RootCaptureCandidate candidate = capture.GetAwaiter().GetResult();
+                var batch = capture.GetAwaiter().GetResult();
+                var candidate = batch.Extensions;
+                _initialScripts = batch.Scripts;
                 PrepareGeneration(candidate.Snapshot, candidate.Descriptors,
                     reviveOwners: false);
                 BeginPreload();
             }
             catch (Exception exception)
             {
-                log.Error($"Initial root RAM capture failed: {exception}",
+                log.Error($"Joint image review failed: {exception}",
                     impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
-                    summary: "Root extensions were unavailable at startup.");
+                    summary: "Neither extensions nor scripts4 could start.");
+                _initialScripts = null;
                 _initializationCompleted = true;
-                _assembliesPreloaded = true;
+                _assembliesPreloaded = false;
                 return;
             }
         }
@@ -840,8 +858,8 @@ internal sealed class RuntimeExtensionManager(
         while (_initializing.Count < MaximumConcurrentInitializations)
         {
             int readyIndex = _pendingInitialization.FindIndex(
-                descriptor => descriptor.Requires.All(
-                    _availableCapabilities.Contains));
+                descriptor => descriptor.Requires.All(_availableCapabilities.Contains) &&
+                    descriptor.ProviderIds.All(_admittedExtensionIds.Contains));
             if (readyIndex < 0)
             {
                 return;
@@ -867,72 +885,13 @@ internal sealed class RuntimeExtensionManager(
         }
     }
 
-    private bool CanActivateFromCommittedSnapshot(
-        RuntimeExtensionDescriptor descriptor)
-    {
-        if (_unavailableAssemblies.Contains(descriptor.AssemblyName) ||
-            _committedSnapshot is null ||
-            !_committedSnapshot.TryGet(descriptor.AssemblyName, out _))
-        {
-            return false;
-        }
-
-        try
-        {
-            Queue<string> pending = new([descriptor.AssemblyName]);
-            HashSet<string> visited = [with(StringComparer.OrdinalIgnoreCase)];
-            while (pending.TryDequeue(out string? name))
-            {
-                if (!visited.Add(name))
-                {
-                    continue;
-                }
-                if (_unavailableAssemblies.Contains(name) ||
-                    _committedSnapshot.BlockedAssemblyNames.Contains(
-                        name, StringComparer.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
-                if (!_committedSnapshot.TryGet(name, out RootAssemblyImage? image))
-                {
-                    if (name.Equals(ContractAssemblyName,
-                            StringComparison.OrdinalIgnoreCase) ||
-                        RuntimePlatformAssemblyPolicy.IsPlatformAssembly(name) ||
-                        name.Equals("FSharp.Core", StringComparison.OrdinalIgnoreCase) &&
-                        RuntimeDependencyResolver.TryResolve(new AssemblyName(name)) is not null)
-                    {
-                        continue;
-                    }
-                    log.Error(
-                        $"Runtime extension '{descriptor.Id}' requires unadmitted " +
-                        $"assembly '{name}'.",
-                        source: descriptor.Id,
-                        impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
-                        summary: "Required assembly is absent from the committed RAM image and is not a platform dependency.");
-                    return false;
-                }
-                foreach (string reference in ReadReferencedAssemblyNames(image))
-                {
-                    pending.Enqueue(reference);
-                }
-            }
-        }
-        catch (Exception exception) when (
-            exception is BadImageFormatException or
-                InvalidOperationException or
-                ArgumentException)
-        {
-            log.Error(
-                $"Runtime extension '{descriptor.Id}' failed final assembly " +
-                $"admission: {exception}",
-                source: descriptor.Id,
-                impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
-                summary:
-                    $"Runtime extension '{descriptor.Id}' was not activated because its assembly references could not be validated.");
-            return false;
-        }
-        return descriptor.Requires.All(_availableCapabilities.Contains);
-    }
+    private bool CanActivateFromCommittedSnapshot(RuntimeExtensionDescriptor descriptor) =>
+        _committedSnapshot is not null &&
+        _committedSnapshot.TryGet(descriptor.AssemblyName, out var image) &&
+        !_unavailableAssemblies.Contains(descriptor.AssemblyName) &&
+        !image.Dependencies.Any(_unavailableAssemblies.Contains) &&
+        descriptor.ProviderIds.All(_admittedExtensionIds.Contains) &&
+        descriptor.Requires.All(_availableCapabilities.Contains);
 
     private PendingRuntimeExtension? TryBeginInitialize(
         RuntimeExtensionDescriptor descriptor)
@@ -962,17 +921,27 @@ internal sealed class RuntimeExtensionManager(
             bool gameThreadFunctionAuthority = descriptor.Requires.Contains(
                 RuntimeCapabilities.GameThreadFunctions,
                 StringComparer.OrdinalIgnoreCase);
+            bool eventPublishingAuthority = descriptor.Provides.Contains(
+                "game.events.raw",
+                StringComparer.OrdinalIgnoreCase);
             IRuntimeServiceRegistry ownerServices = services.CreateOwnerScope(
                 descriptor.Id,
                 nativeAuthority,
-                gameThreadFunctionAuthority);
+                gameThreadFunctionAuthority,
+                eventPublishingAuthority);
+            var resourceScope = resources.CreateScope($"extensions:{descriptor.Id}",
+                descriptor.EntryType, ++_nextResourceEpoch);
             RuntimeExtensionContext context = new(
                 rootDirectory,
                 extensionsDirectory,
                 scriptsDirectory,
                 ownerServices,
                 new RuntimeExtensionDependencyScope(this, descriptor.Id),
-                diagnostics.CreateReader());
+                diagnostics.CreateReader(),
+                resourceScope.Context);
+
+            _resourceScopes[descriptor.Id] =
+                resourceScope;
 
             ManagedLifecycleOperation operation = ManagedLifecycleOperation.Start(
                 token => instance.InitializeAsync(context, token),
@@ -1009,10 +978,11 @@ internal sealed class RuntimeExtensionManager(
             string missing = string.Join(
                 ", ",
                 descriptor.Requires.Where(requirement =>
-                    !_availableCapabilities.Contains(requirement)));
+                    !_availableCapabilities.Contains(requirement)).Concat(
+                    descriptor.ProviderIds.Where(id => !_admittedExtensionIds.Contains(id))));
             log.Error(
                 $"Runtime extension '{descriptor.Id}' is quarantined. " +
-                $"Unsatisfied capabilities: {missing}.",
+                $"Unavailable capabilities or providers: {missing}.",
                 source: descriptor.Id,
                 origin: descriptor.EntryType,
                 impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
@@ -1021,139 +991,6 @@ internal sealed class RuntimeExtensionManager(
             MarkUnavailable(descriptor);
         }
         _pendingInitialization.Clear();
-    }
-
-    private void RejectUndeclaredRootReferences(
-        RootAssemblySnapshot snapshot,
-        IReadOnlyList<RuntimeExtensionDescriptor> discovered,
-        HashSet<string> rejected)
-    {
-        Dictionary<string, RuntimeExtensionDescriptor> rootsByAssembly = [with(
-            StringComparer.OrdinalIgnoreCase)];
-        foreach (RuntimeExtensionDescriptor descriptor in discovered)
-        {
-            rootsByAssembly.TryAdd(descriptor.AssemblyName, descriptor);
-        }
-
-        Dictionary<string, string[]> referencesByAssembly = snapshot.Images
-            .ToDictionary(
-                image => image.AssemblyName,
-                ReadReferencedAssemblyNames,
-                StringComparer.OrdinalIgnoreCase);
-
-        foreach (RuntimeExtensionDescriptor consumer in discovered)
-        {
-            Queue<string> pending = new(consumer.ReferencedAssemblyNames);
-            HashSet<string> visited = [with(StringComparer.OrdinalIgnoreCase)];
-            while (pending.TryDequeue(out string? reference))
-            {
-                if (!visited.Add(reference) ||
-                    reference.Equals(
-                        consumer.AssemblyName,
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                if (snapshot.BlockedAssemblyNames.Contains(
-                        reference, StringComparer.OrdinalIgnoreCase))
-                {
-                    rejected.Add(consumer.Id);
-                    log.Error(
-                        $"Runtime extension '{consumer.Id}' depends on the " +
-                        $"security-blocked assembly '{reference}'.",
-                        source: consumer.Id,
-                        origin: consumer.EntryType,
-                        impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
-                        summary:
-                            $"Runtime extension '{consumer.Id}' was not activated because a required assembly was blocked.");
-                    break;
-                }
-
-                if (rootsByAssembly.TryGetValue(
-                        reference,
-                        out RuntimeExtensionDescriptor? provider))
-                {
-                    if (provider.Id.Equals(
-                            consumer.Id,
-                            StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-
-                    bool declared = consumer.Requires.Any(requirement =>
-                            provider.Provides.Contains(
-                                requirement,
-                                StringComparer.OrdinalIgnoreCase)) ||
-                        consumer.ConditionalRequires.Any(requirement =>
-                            provider.Provides.Contains(
-                                requirement,
-                                StringComparer.OrdinalIgnoreCase));
-                    if (declared)
-                    {
-                        continue;
-                    }
-
-                    rejected.Add(consumer.Id);
-                    string capabilities = provider.Provides.Count == 0
-                        ? "none"
-                        : string.Join(", ", provider.Provides);
-                    log.Error(
-                        $"Runtime extension '{consumer.Id}' has a compile-time " +
-                        $"reference closure that reaches root extension assembly " +
-                        $"'{provider.AssemblyName}' ({provider.Id}) without declaring " +
-                        "a static or conditional capability dependency on that provider. " +
-                        $"Provider capabilities: [{capabilities}]. The consumer is " +
-                        "quarantined so helper assemblies cannot bypass the " +
-                        "declared dependency lifecycle graph.",
-                        source: consumer.Id,
-                        origin: consumer.EntryType,
-                        impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
-                        summary:
-                            $"Runtime extension '{consumer.Id}' was quarantined because its dependency declaration is incomplete.");
-                    break;
-                }
-
-                if (!referencesByAssembly.TryGetValue(
-                        reference,
-                        out string[]? nestedReferences))
-                {
-                    continue;
-                }
-
-                foreach (string nested in nestedReferences)
-                {
-                    pending.Enqueue(nested);
-                }
-            }
-        }
-    }
-
-    private static string[] ReadReferencedAssemblyNames(
-        RootAssemblyImage image)
-    {
-        using MemoryStream stream = new(image.Assembly, writable: false);
-        using PEReader pe = new(stream, PEStreamOptions.PrefetchMetadata);
-        if (!pe.HasMetadata)
-        {
-            return [];
-        }
-
-        MetadataReader metadata = pe.GetMetadataReader();
-        HashSet<string> references = [with(StringComparer.OrdinalIgnoreCase)];
-        foreach (AssemblyReferenceHandle handle in metadata.AssemblyReferences)
-        {
-            AssemblyReference reference = metadata.GetAssemblyReference(handle);
-            string name = metadata.GetString(reference.Name);
-            if (!string.IsNullOrWhiteSpace(name))
-            {
-                references.Add(name);
-            }
-        }
-
-        return [.. references.OrderBy(
-            value => value,
-            StringComparer.OrdinalIgnoreCase)];
     }
 
     internal bool AdvanceAdmissionFrame(RuntimeExtensionFrameContext context)
@@ -1208,13 +1045,56 @@ internal sealed class RuntimeExtensionManager(
 
             if (signaled)
             {
+                List<string> availableCapabilities = [];
+                List<string> unavailableCapabilities = [];
+                try
+                {
+                    using IDisposable scope =
+                        ManagedLifecycleAuthorityContext.Enter(active.Authority);
+                    foreach (string capability in active.Descriptor.Provides)
+                    {
+                        if (active.Instance is IRuntimeExtensionCapabilityProbe probe &&
+                            !probe.IsCapabilityAvailable(capability))
+                        {
+                            unavailableCapabilities.Add(capability);
+                        }
+                        else
+                        {
+                            availableCapabilities.Add(capability);
+                        }
+                    }
+                }
+                catch (Exception exception)
+                {
+                    log.Error(
+                        $"Runtime extension '{active.Descriptor.Id}' failed capability admission: {exception}",
+                        source: active.Descriptor.Id,
+                        impact: RuntimeDiagnosticImpact.LifecycleUnavailable);
+                    Quarantine(active.Descriptor.Id, "capability admission fault");
+                    ready = false;
+                    continue;
+                }
+                if (availableCapabilities.Count == 0 && unavailableCapabilities.Count != 0)
+                {
+                    if (active.Instance is IRuntimeDiagnosticOnlyExtension { IsDiagnosticOnly: true })
+                    {
+                        MarkUnavailable(active.Descriptor);
+                        _admittedExtensionIds.Add(active.Descriptor.Id);
+                        continue;
+                    }
+                    Quarantine(active.Descriptor.Id, "extension declined all declared capabilities");
+                    continue;
+                }
                 _admittedExtensionIds.Add(active.Descriptor.Id);
-                foreach (string capability in active.Descriptor.Provides)
+                foreach (string capability in availableCapabilities)
                 {
                     _availableCapabilities.Add(capability);
                 }
                 log.Information(
-                    $"Runtime extension '{active.Descriptor.Id}' is ready.");
+                    unavailableCapabilities.Count == 0
+                        ? $"Runtime extension '{active.Descriptor.Id}' is ready."
+                        : $"Runtime extension '{active.Descriptor.Id}' is running without " +
+                          $"capabilities [{string.Join(", ", unavailableCapabilities)}].");
                 continue;
             }
 
@@ -1244,7 +1124,17 @@ internal sealed class RuntimeExtensionManager(
         return ready && _initializationCompleted;
     }
 
-    public void AdvanceHostFrame(RuntimeExtensionFrameContext context)
+    private static bool IsReloadObserver(ActiveRuntimeExtension active) =>
+        active.Instance is IRuntimeReloadFrameParticipant &&
+        active.Descriptor.Provides.Any(capability => capability is "scripts4.reload.policy" or "user.debug");
+
+    public void AdvanceHostFrame(RuntimeExtensionFrameContext context) =>
+        AdvanceFrame(context, false);
+
+    public void AdvanceReloadFrame(RuntimeExtensionFrameContext context) =>
+        AdvanceFrame(context, true);
+
+    private void AdvanceFrame(RuntimeExtensionFrameContext context, bool reloadOnly)
     {
         ObserveRetirements();
         if (!_initializationPrepared)
@@ -1256,7 +1146,8 @@ internal sealed class RuntimeExtensionManager(
         foreach (ActiveRuntimeExtension active in frame)
         {
             if (active.Unavailable ||
-                !_admittedExtensionIds.Contains(active.Descriptor.Id))
+                !_admittedExtensionIds.Contains(active.Descriptor.Id) ||
+                (reloadOnly && !IsReloadObserver(active)))
             {
                 continue;
             }
@@ -1265,7 +1156,10 @@ internal sealed class RuntimeExtensionManager(
             {
                 using IDisposable scope =
                     ManagedLifecycleAuthorityContext.Enter(active.Authority);
-                active.Instance.AdvanceHostFrame(context);
+                if (reloadOnly)
+                    ((IRuntimeReloadFrameParticipant)active.Instance).AdvanceReloadFrame(context);
+                else
+                    active.Instance.AdvanceHostFrame(context);
             }
             catch (Exception exception)
             {
@@ -1295,50 +1189,47 @@ internal sealed class RuntimeExtensionManager(
 
     public async Task ShutdownAsync()
     {
-        if (!_shutdown)
+        if (_shutdown) return;
+        _shutdown = true;
+        _startup.Cancel();
+        foreach (PendingRuntimeExtension pending in _initializing)
         {
-            _shutdown = true;
+            Task initializationCompletion = pending.Operation.Completion;
+            pending.Operation.Cancel();
+            pending.Operation.Dispose();
+            MarkUnavailable(pending.Descriptor);
+            _ = BeginRetirement(
+                pending.Descriptor,
+                pending.Instance,
+                "runtime shutdown during initialization",
+                initializationCompletion);
+        }
+        _initializing.Clear();
 
-            foreach (PendingRuntimeExtension pending in _initializing)
-            {
-                Task initializationCompletion = pending.Operation.Completion;
-                pending.Operation.Cancel();
-                pending.Operation.Dispose();
-                MarkUnavailable(pending.Descriptor);
-                _ = BeginRetirement(
-                    pending.Descriptor,
-                    pending.Instance,
-                    "runtime shutdown during initialization",
-                    initializationCompletion);
-            }
-            _initializing.Clear();
+        foreach (RuntimeExtensionDescriptor descriptor in _pendingInitialization)
+        {
+            MarkUnavailable(descriptor);
+        }
+        _pendingInitialization.Clear();
 
-            foreach (RuntimeExtensionDescriptor descriptor in _pendingInitialization)
+        ActiveRuntimeExtension[] active = [.. _active.AsEnumerable().Reverse()];
+        foreach (ActiveRuntimeExtension extension in active)
+        {
+            extension.Unavailable = true;
+            extension.Authority.ForceRevoke();
+            foreach (string capability in extension.Descriptor.Provides)
             {
-                MarkUnavailable(descriptor);
+                _availableCapabilities.Remove(capability);
             }
-            _pendingInitialization.Clear();
+            MarkUnavailable(extension.Descriptor);
+        }
+        _active.Clear();
 
-            ActiveRuntimeExtension[] active = [.. _active];
-            foreach (ActiveRuntimeExtension extension in active)
-            {
-                extension.Unavailable = true;
-                extension.Authority.ForceRevoke();
-                foreach (string capability in extension.Descriptor.Provides)
-                {
-                    _availableCapabilities.Remove(capability);
-                }
-                MarkUnavailable(extension.Descriptor);
-            }
-            _active.Clear();
-
-            foreach (ActiveRuntimeExtension extension in active)
-            {
-                _ = BeginRetirement(
-                    extension.Descriptor,
-                    extension.Instance,
-                    "runtime shutdown");
-            }
+        Task? predecessor = null;
+        foreach (ActiveRuntimeExtension extension in active)
+        {
+            predecessor = BeginRetirement(extension.Descriptor, extension.Instance,
+                "runtime shutdown", predecessor);
         }
 
         if (_initialCaptureTask is { } initialCapture)
@@ -1347,6 +1238,8 @@ internal sealed class RuntimeExtensionManager(
             catch (Exception) { }
             _initialCaptureTask = null;
         }
+        _startup.Dispose();
+        _initialScripts = null;
         if (_preloadTask is { } preload)
         {
             try { await preload.ConfigureAwait(false); }
@@ -1356,12 +1249,17 @@ internal sealed class RuntimeExtensionManager(
         await DrainRetirementsAsync().ConfigureAwait(false);
     }
 
-    public void Dispose()
+    internal async Task StopAndReleaseAsync()
     {
-        ShutdownAsync().GetAwaiter().GetResult();
-        _resolver?.Dispose();
-        _resolver = null;
+        try { await ShutdownAsync().ConfigureAwait(false); }
+        finally
+        {
+            _resolver?.Dispose();
+            _resolver = null;
+        }
     }
+
+    public void Dispose() => StopAndReleaseAsync().GetAwaiter().GetResult();
 
 
     private void RequireConditionalCapability(string extensionId, string capability)
@@ -1430,7 +1328,8 @@ internal sealed class RuntimeExtensionManager(
                     continue;
                 }
 
-                if ((active.Descriptor.Requires.Any(removedCapabilities.Contains) ||
+                if ((active.Descriptor.ProviderIds.Any(extensionIds.Contains) ||
+                     active.Descriptor.Requires.Any(removedCapabilities.Contains) ||
                      active.RuntimeRequirements.Any(removedCapabilities.Contains)) &&
                     extensionIds.Add(active.Descriptor.Id))
                 {
@@ -1466,9 +1365,10 @@ internal sealed class RuntimeExtensionManager(
         {
             _active.Remove(active);
         }
-        foreach (ActiveRuntimeExtension active in affected)
+        Task? predecessor = null;
+        foreach (ActiveRuntimeExtension active in affected.Reverse())
         {
-            BeginRetirement(active.Descriptor, active.Instance, reason);
+            predecessor = BeginRetirement(active.Descriptor, active.Instance, reason, predecessor);
             if (active.Descriptor.Id.Equals(
                     extensionId,
                     StringComparison.OrdinalIgnoreCase))
@@ -1536,6 +1436,37 @@ internal sealed class RuntimeExtensionManager(
                 continue;
             }
 
+            if (snapshot.Status is not ManagedRetirementOperationStatus.Succeeded &&
+                _resourceScopes.TryGetValue(
+                    retiring.Descriptor.Id,
+                    out RuntimeResourceLedger.ResourceScope? failedScope))
+            {
+                failedScope.MarkFailed();
+            }
+
+            if (_resourceScopes.TryGetValue(
+                    retiring.Descriptor.Id,
+                    out RuntimeResourceLedger.ResourceScope? scope))
+            {
+                scope.Retire();
+                if (!scope.IsCompleted)
+                {
+                    continue;
+                }
+                _resourceScopes.Remove(retiring.Descriptor.Id);
+                if (scope.IsFailed)
+                {
+                    _reloadDiagnostic = $"Host resource cleanup failed for " +
+                        $"runtime extension '{retiring.Descriptor.Id}'.";
+                    if (_reloadState is RuntimeExtensionReloadState.Retiring or
+                        RuntimeExtensionReloadState.Initializing)
+                    {
+                        _reloadState = RuntimeExtensionReloadState.Failed;
+                    }
+                    log.Error(_reloadDiagnostic);
+                }
+            }
+
             _retiring.RemoveAt(index);
             if (snapshot.Status is ManagedRetirementOperationStatus.Succeeded)
             {
@@ -1557,6 +1488,7 @@ internal sealed class RuntimeExtensionManager(
     {
         for (;;)
         {
+            resources.AdvanceFrame();
             ObserveRetirements();
             if (_retiring.Count == 0)
             {
@@ -1568,6 +1500,7 @@ internal sealed class RuntimeExtensionManager(
                 .Where(task => !task.IsCompleted)];
             if (pending.Length == 0)
             {
+                await Task.Delay(1).ConfigureAwait(false);
                 continue;
             }
             await Task.WhenAny(pending).ConfigureAwait(false);
@@ -1721,10 +1654,14 @@ internal sealed class ManagedLifecycleOperation : IDisposable
                 {
                     if (timeout != Timeout.InfiniteTimeSpan &&
                         Interlocked.Exchange(ref _executionClockStarted, 1) == 0)
+                    {
                         _timeout.CancelAfter(timeout);
+                    }
                 }
                 if (startClockWithExecution)
+                {
                     StartExecutionClock();
+                }
                 await operationFactory(operationToken, StartExecutionClock)
                     .ConfigureAwait(false);
                 if (!_authority.TryCommit())
@@ -1741,14 +1678,16 @@ internal sealed class ManagedLifecycleOperation : IDisposable
         TimeSpan timeout,
         CancellationToken cancellationToken = default) =>
         new((token, _) => operationFactory(token), timeout,
-            startClockWithExecution: true, cancellationToken: cancellationToken);
+            startClockWithExecution: true,
+            cancellationToken: cancellationToken);
 
     internal static ManagedLifecycleOperation StartAfterPreparation(
         Func<CancellationToken, Action, Task> operationFactory,
         TimeSpan timeout,
         CancellationToken cancellationToken = default) =>
         new(operationFactory, timeout,
-            startClockWithExecution: false, cancellationToken: cancellationToken);
+            startClockWithExecution: false,
+            cancellationToken: cancellationToken);
 
     internal ManagedLifecycleAuthority Authority => _authority;
 
@@ -1865,7 +1804,6 @@ internal sealed class ManagedRetirementOperation
     {
         ArgumentNullException.ThrowIfNull(operationFactory);
         ManagedLifecycleAuthority authority = new();
-        authority.ForceRevoke();
         _completion = Task.Run(
             async () =>
             {
@@ -1882,7 +1820,8 @@ internal sealed class ManagedRetirementOperation
 
                 using IDisposable scope =
                     ManagedLifecycleAuthorityContext.Enter(authority);
-                await operationFactory().ConfigureAwait(false);
+                try { await operationFactory().ConfigureAwait(false); }
+                finally { authority.ForceRevoke(); }
             });
     }
 
@@ -1921,243 +1860,9 @@ internal sealed record RootAssemblyImage(
     string Path,
     string AssemblyName,
     byte[] Assembly,
-    byte[]? Symbols);
-
-internal static class RuntimeExtensionPlacement
-{
-    private static readonly string[] SidecarExtensions =
-        [".pdb", ".ini", ".log"];
-
-    public static void Reconcile(
-        string rootDirectory,
-        string extensionsDirectory,
-        RuntimeLog log)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(rootDirectory);
-        ArgumentException.ThrowIfNullOrWhiteSpace(extensionsDirectory);
-        ArgumentNullException.ThrowIfNull(log);
-
-        string root = Path.GetFullPath(rootDirectory);
-        string extensions = Path.GetFullPath(extensionsDirectory);
-        if (root.Equals(extensions, StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        if (!Directory.Exists(extensions))
-        {
-            Directory.CreateDirectory(extensions);
-        }
-        string[] candidates =
-        [
-            .. Directory
-                .EnumerateFiles(root, "*.dll", SearchOption.TopDirectoryOnly)
-                .OrderBy(
-                    value => value,
-                    StringComparer.OrdinalIgnoreCase)
-        ];
-
-        foreach (string source in candidates)
-        {
-            try
-            {
-                if (!IsRuntimeExtension(source))
-                {
-                    continue;
-                }
-
-                string destination = Path.Combine(
-                    extensions,
-                    Path.GetFileName(source));
-                ReconcileAssembly(source, destination, log);
-            }
-            catch (Exception exception) when (
-                exception is IOException or
-                    UnauthorizedAccessException or
-                    BadImageFormatException or
-                    ArgumentException or
-                    NotSupportedException)
-            {
-                log.Warning(
-                    $"Root extension '{Path.GetFileName(source)}' could not be " +
-                    $"reconciled into '{extensions}': {exception.Message}");
-            }
-        }
-    }
-
-    private static bool IsRuntimeExtension(string path)
-    {
-        using FileStream stream = new(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read | FileShare.Delete);
-        using PEReader pe = new(
-            stream,
-            PEStreamOptions.PrefetchMetadata);
-        if (!pe.HasMetadata)
-        {
-            return false;
-        }
-
-        MetadataReader metadata = pe.GetMetadataReader();
-        return ManagedAssemblyMetadata.Declares(
-            metadata,
-            RuntimeExtensionMetadataKeys.Role,
-            RuntimeExtensionMetadataKeys.RuntimeExtensionRole);
-    }
-
-    private static void ReconcileAssembly(
-        string source,
-        string destination,
-        RuntimeLog log)
-    {
-        if (File.Exists(destination))
-        {
-            string comparison = CompareCandidates(source, destination) > 0
-                ? "newer"
-                : "not newer";
-            log.Warning(
-                $"Root extension '{Path.GetFileName(source)}' was preserved " +
-                $"because the extensions-directory copy already exists; " +
-                $"the root source is {comparison}. No DLL was overwritten.");
-            return;
-        }
-
-        File.Move(source, destination);
-        log.Information(
-            $"Root extension '{Path.GetFileName(source)}' was moved to " +
-            $"'{Path.GetDirectoryName(destination)}'.");
-
-        foreach (string extension in SidecarExtensions)
-        {
-            ReconcileSidecar(source, destination, extension);
-        }
-    }
-
-    private static void ReconcileSidecar(
-        string sourceAssembly,
-        string destinationAssembly,
-        string extension)
-    {
-        string source = Path.ChangeExtension(sourceAssembly, extension);
-        if (!File.Exists(source))
-        {
-            return;
-        }
-
-        string destination =
-            Path.ChangeExtension(destinationAssembly, extension);
-        if (!File.Exists(destination))
-        {
-            File.Move(source, destination);
-        }
-    }
-
-    private static int CompareCandidates(
-        string left,
-        string right)
-    {
-        if (TryReadDatedVersion(left, out DatedVersion leftVersion) &&
-            TryReadDatedVersion(right, out DatedVersion rightVersion))
-        {
-            int versionComparison = leftVersion.CompareTo(rightVersion);
-            if (versionComparison != 0)
-            {
-                return versionComparison;
-            }
-        }
-
-        return File.GetLastWriteTimeUtc(left)
-            .CompareTo(File.GetLastWriteTimeUtc(right));
-    }
-
-    private static bool TryReadDatedVersion(
-        string path,
-        out DatedVersion version)
-    {
-        version = default;
-        try
-        {
-            using (FileStream stream = new(
-                       path,
-                       FileMode.Open,
-                       FileAccess.Read,
-                       FileShare.Read | FileShare.Delete))
-            using (PEReader pe = new(
-                       stream,
-                       PEStreamOptions.PrefetchMetadata))
-            {
-                if (pe.HasMetadata)
-                {
-                    Version assemblyVersion =
-                        pe.GetMetadataReader()
-                            .GetAssemblyDefinition()
-                            .Version;
-                    if (TryConvertVersion(assemblyVersion, out version))
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            string? fileVersion =
-                FileVersionInfo.GetVersionInfo(path).FileVersion;
-            return Version.TryParse(fileVersion, out Version? parsed) &&
-                TryConvertVersion(parsed, out version);
-        }
-        catch (Exception exception) when (
-            exception is IOException or
-                UnauthorizedAccessException or
-                BadImageFormatException or
-                ArgumentException or
-                NotSupportedException)
-        {
-            return false;
-        }
-    }
-
-    private static bool TryConvertVersion(
-        Version value,
-        out DatedVersion version)
-    {
-        version = default;
-        if (value.Major <= 0 ||
-            value.Minor <= 0 ||
-            value.Build <= 0 ||
-            value.Revision < 0)
-        {
-            return false;
-        }
-
-        try
-        {
-            DateOnly date = new(
-                value.Build,
-                value.Minor,
-                value.Major);
-            version = new(date, value.Revision);
-            return true;
-        }
-        catch (ArgumentOutOfRangeException)
-        {
-            return false;
-        }
-    }
-
-    private readonly record struct DatedVersion(
-        DateOnly Date,
-        int Variant) : IComparable<DatedVersion>
-    {
-        public int CompareTo(DatedVersion other)
-        {
-            int dateComparison = Date.CompareTo(other.Date);
-            return dateComparison != 0
-                ? dateComparison
-                : Variant.CompareTo(other.Variant);
-        }
-    }
-}
+    byte[]? Symbols,
+    string[] References,
+    string[] Dependencies);
 
 internal sealed class RootAssemblySnapshot
 {
@@ -2181,149 +1886,55 @@ internal sealed class RootAssemblySnapshot
         [NotNullWhen(true)] out RootAssemblyImage? image) =>
         _images.TryGetValue(simpleName, out image);
 
-    public static RootAssemblySnapshot Capture(
-        string rootDirectory,
-        string excludedAssemblyName,
-        RuntimeLog log,
-        RootAssemblySnapshot? previous = null)
+    internal static RootAssemblySnapshot Create(ImageSet review, RootAssemblySnapshot? previous, RuntimeLog log)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(rootDirectory);
-        ArgumentException.ThrowIfNullOrWhiteSpace(excludedAssemblyName);
-        ArgumentNullException.ThrowIfNull(log);
-
-        Dictionary<string, RootAssemblyImage> images =
-            [with(StringComparer.OrdinalIgnoreCase)];
-        HashSet<string> blockedNames =
-            [with(StringComparer.OrdinalIgnoreCase)];
-        bool completed = false;
-        try
+        var comparer = StringComparer.OrdinalIgnoreCase;
+        Dictionary<string, RootAssemblyImage> images = [with(review.Images.Count, comparer)];
+        HashSet<string> blocked = [with(comparer)];
+        foreach (string path in review.DeniedPaths)
+            RecordBlockedIdentity(path, previous, blocked);
+        foreach (var image in review.Images)
         {
-            foreach (string path in Directory
-                         .EnumerateFiles(
-                             rootDirectory,
-                             "*.dll",
-                             SearchOption.TopDirectoryOnly)
-                         .OrderBy(
-                             value => value,
-                             StringComparer.OrdinalIgnoreCase))
+            try
             {
-                byte[]? inspectedBytes = null;
-                byte[]? acceptedBytes = null;
-                byte[]? symbols = null;
-                bool retained = false;
-                try
+                string name = ReadIdentity(image.Assembly, out string[] references);
+                if (name.Equals(typeof(Brain).Assembly.GetName().Name, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!images.TryAdd(name, new(image.Path, name, image.Assembly, image.Symbols, references, [])))
                 {
-                    string fullPath = Path.GetFullPath(path);
-                    inspectedBytes = ReadStableImage(fullPath);
-                    SecurityAdmission.CheckCapturedImage(fullPath, inspectedBytes, log);
-                    string assemblyName = ReadAssemblyName(inspectedBytes);
-                    if (assemblyName.Equals(
-                            excludedAssemblyName,
-                            StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-
-                    acceptedBytes = [.. inspectedBytes];
-                    string pdbPath = Path.ChangeExtension(fullPath, ".pdb");
-                    symbols = File.Exists(pdbPath)
-                        ? TryReadStableImage(pdbPath)
-                        : null;
-                    if (!images.TryAdd(
-                            assemblyName,
-                            new(
-                                fullPath,
-                                assemblyName,
-                                acceptedBytes,
-                                symbols)))
-                    {
-                        throw new InvalidOperationException(
-                            $"More than one root assembly has simple name '{assemblyName}'.");
-                    }
-                    retained = true;
-                }
-                catch (BadImageFormatException)
-                {
-                }
-                catch (SecurityAdmissionException exception)
-                {
-                    RecordBlockedIdentity(path, inspectedBytes, previous, blockedNames);
-                    string summary = exception switch
-                    {
-                        SecurityBlockedException =>
-                            "A security verdict prevented activation of this extension source.",
-                        SecurityValidationFailedException =>
-                            "Security validation failed; this extension source was not admitted."
-                    };
-                    log.Error(
-                        exception.Message,
-                        source: Path.GetFileName(path),
-                        impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
-                        summary: summary);
-                }
-                catch (IOException exception)
-                {
-                    if (SecurityAdmission.IsAntivirusFileBlock(exception))
-                    {
-                        RecordBlockedIdentity(path, inspectedBytes, previous, blockedNames);
-                    }
-                    LogSourceReadFailure(path, exception, log);
-                }
-                catch (UnauthorizedAccessException exception)
-                {
-                    if (SecurityAdmission.IsAntivirusFileBlock(exception))
-                    {
-                        RecordBlockedIdentity(path, inspectedBytes, previous, blockedNames);
-                    }
-                    LogSourceReadFailure(path, exception, log);
-                }
-                finally
-                {
-                    SecurityAdmission.ClearTemporaryBuffer(inspectedBytes);
-                    if (!retained)
-                    {
-                        SecurityAdmission.ClearTemporaryBuffer(acceptedBytes);
-                        SecurityAdmission.ClearTemporaryBuffer(symbols);
-                    }
+                    blocked.Add(name);
+                    log.Error($"Duplicate extension assembly identity '{name}'.");
                 }
             }
-
-            log.Information(
-                $"Committed {images.Count} root managed assembly image(s) to one immutable RAM snapshot.");
-            RootAssemblySnapshot snapshot = new(images, Array.AsReadOnly([.. blockedNames]));
-            completed = true;
-            return snapshot;
-        }
-        finally
-        {
-            if (!completed)
+            catch (Exception error) when (error is BadImageFormatException or ImageRejectedException)
             {
-                foreach (RootAssemblyImage image in images.Values)
-                {
-                    SecurityAdmission.ClearTemporaryBuffer(image.Assembly);
-                    SecurityAdmission.ClearTemporaryBuffer(image.Symbols);
-                }
+                RecordBlockedIdentity(image.Path, previous, blocked);
+                log.Warning($"Extension image '{image.Path}' was ignored: {error.Message}");
             }
         }
+        foreach (string name in blocked) images.Remove(name);
+        var edges = images.ToDictionary(pair => pair.Key,
+            pair => (IReadOnlyList<string>)pair.Value.References, comparer);
+        var order = DependencyOrder.Resolve(edges, name => !blocked.Contains(name) &&
+            DependencyOrder.IsShared(name), log, "extensions", comparer);
+        foreach (string name in edges.Keys)
+        {
+            if (order.TryGetValue(name, out var dependencies))
+                images[name] = images[name] with { Dependencies = dependencies };
+            else
+            {
+                blocked.Add(name);
+                images.Remove(name);
+            }
+        }
+        return new(images, Array.AsReadOnly([.. blocked]));
     }
 
     private static void RecordBlockedIdentity(
         string path,
-        byte[]? inspectedBytes,
         RootAssemblySnapshot? previous,
         HashSet<string> blockedNames)
     {
-        if (inspectedBytes is not null)
-        {
-            try
-            {
-                blockedNames.Add(ReadAssemblyName(inspectedBytes));
-                return;
-            }
-            catch (BadImageFormatException)
-            {
-            }
-        }
         if (previous is not null)
         {
             bool matched = false;
@@ -2346,64 +1957,7 @@ internal sealed class RootAssemblySnapshot
         blockedNames.Add(Path.GetFileNameWithoutExtension(path));
     }
 
-    private static void LogSourceReadFailure(
-        string path,
-        Exception exception,
-        RuntimeLog log)
-    {
-        if (SecurityAdmission.IsAntivirusFileBlock(exception))
-        {
-            log.Error(
-                $"Antivirus denied source '{Path.GetFileName(path)}': {exception.Message}",
-                source: Path.GetFileName(path),
-                impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
-                summary: "The operating system blocked this extension source.");
-            return;
-        }
-        log.Warning(
-            $"Root assembly '{Path.GetFileName(path)}' could not be " +
-            $"captured into RAM: {exception.Message}");
-    }
-
-    private static byte[] ReadStableImage(string path)
-    {
-        using FileStream stream = new(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read | FileShare.Delete,
-            bufferSize: 64 * 1024,
-            FileOptions.SequentialScan);
-        byte[] image = GC.AllocateUninitializedArray<byte>(checked((int)stream.Length));
-        try
-        {
-            stream.ReadExactly(image);
-            return image;
-        }
-        catch
-        {
-            SecurityAdmission.ClearTemporaryBuffer(image);
-            throw;
-        }
-    }
-
-    private static byte[]? TryReadStableImage(string path)
-    {
-        try
-        {
-            return ReadStableImage(path);
-        }
-        catch (IOException)
-        {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
-
-    private static string ReadAssemblyName(byte[] image)
+    private static string ReadIdentity(byte[] image, out string[] references)
     {
         using MemoryStream stream = new(image, writable: false);
         using System.Reflection.PortableExecutable.PEReader pe = new(
@@ -2419,10 +1973,16 @@ internal sealed class RootAssemblySnapshot
         string name = metadata.GetString(
             metadata.GetAssemblyDefinition().Name);
         if (string.IsNullOrWhiteSpace(name))
-        {
-            throw new BadImageFormatException(
-                "The root managed assembly has no simple name.");
-        }
+            throw new BadImageFormatException("The extension assembly has no simple name.");
+        var tags = ManagedAssemblyMetadata.Read(metadata);
+        if (tags.ContainsKey("CCHL.Role") ||
+            name.Equals(RuntimeImageAdmission.ProviderName, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(tags.GetValueOrDefault(RuntimeExtensionMetadataKeys.Role),
+                RuntimeExtensionMetadataKeys.ImagePolicyRole, StringComparison.OrdinalIgnoreCase))
+            throw new ImageRejectedException($"'{name}' is reserved for the root directory.");
+        references = [.. metadata.AssemblyReferences
+            .Select(handle => metadata.GetString(metadata.GetAssemblyReference(handle).Name))
+            .Distinct(StringComparer.OrdinalIgnoreCase)];
         return name;
     }
 }
@@ -2553,6 +2113,28 @@ internal sealed class RootAssemblyResolver : IDisposable
             _roots.Add(simpleName, root);
             try
             {
+                HashSet<string> local = [with(StringComparer.OrdinalIgnoreCase)];
+                Queue<string> pending = new(image.References);
+                while (pending.TryDequeue(out string? name))
+                {
+                    if (!local.Add(name) || _rootNames.Contains(name) || !snapshot.TryGet(name, out var helper))
+                        continue;
+                    foreach (string input in helper.References) pending.Enqueue(input);
+                }
+                foreach (string dependency in image.Dependencies)
+                {
+                    if (!local.Contains(dependency)) continue;
+                    if (_rootNames.Contains(dependency))
+                    {
+                        if (!_roots.TryGetValue(dependency, out var provider) ||
+                            FindLoaded(provider.Context, dependency) is null)
+                            throw new FileLoadException($"Extension provider '{dependency}' has not loaded.");
+                        continue;
+                    }
+                    if (FindLoaded(root.Context, dependency) is null &&
+                        snapshot.TryGet(dependency, out var helper))
+                        LoadImage(root.Context, helper);
+                }
                 return LoadImage(root.Context, image);
             }
             catch
@@ -2698,7 +2280,6 @@ internal sealed class RootAssemblyResolver : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, typeof(RootAssemblyResolver));
     }
 }
-
 
 
 internal static class RuntimePlatformAssemblyPolicy

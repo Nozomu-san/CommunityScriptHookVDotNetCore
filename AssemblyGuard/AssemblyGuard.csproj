@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Platforms>x64</Platforms>
+    <AssemblyTitle>Assembly Security Manager</AssemblyTitle>
+    <Authors>Nozomu-san</Authors>
+    <AssemblyVersion>19.12.2026.0</AssemblyVersion>
+    <FileVersion>19.12.2026.0</FileVersion>
+  </PropertyGroup>
+  <Target Name="PostBuild" AfterTargets="PostBuildEvent">
+    <Exec Command="copy /Y &quot;$(TargetPath)&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V\$(TargetFileName)&quot; || exit /b 1&#xA;copy /Y &quot;$(TargetPath)&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V Enhanced\$(TargetFileName)&quot; || exit /b 1" />
+  </Target>
+  <ItemGroup>
+    <Reference Include="CommunityScriptHookVDotNetCore">
+      <HintPath>..\CommunityScriptHookVDotNetCore\bin\x64\Release\net11.0\CommunityScriptHookVDotNetCore.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>

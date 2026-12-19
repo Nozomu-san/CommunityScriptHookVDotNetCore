@@ -49,11 +49,6 @@ internal readonly record struct EncryptedPoolDecodeProfile(
     PoolDecodeRotationOrder RotationOrder,
     nuint MinimumReadableSize);
 
-internal readonly record struct TailBoomProfile(
-    string Expression,
-    int DisplacementOffset,
-    int TailBoomOffsetDelta);
-
 internal sealed class GameMemoryProfile
 {
     private GameMemoryProfile(
@@ -71,10 +66,6 @@ internal sealed class GameMemoryProfile
         EncryptedPoolDecodeProfile pedPoolDecode,
         EncryptedPoolDecodeProfile objectPoolDecode,
         EncryptedPoolDecodeProfile scriptGuidPoolDecode,
-        int pedDamageFlagsOffset,
-        uint pureInvincibilityMask,
-        uint reactionInvincibilityMask,
-        TailBoomProfile tailBoom,
         nuint scriptGuidMinimumReadableSize,
         nuint vehicleAllocatorMinimumReadableSize)
     {
@@ -92,10 +83,6 @@ internal sealed class GameMemoryProfile
         PedPoolDecode = pedPoolDecode;
         ObjectPoolDecode = objectPoolDecode;
         ScriptGuidPoolDecode = scriptGuidPoolDecode;
-        PedDamageFlagsOffset = pedDamageFlagsOffset;
-        PureInvincibilityMask = pureInvincibilityMask;
-        ReactionInvincibilityMask = reactionInvincibilityMask;
-        TailBoom = tailBoom;
         ScriptGuidMinimumReadableSize = scriptGuidMinimumReadableSize;
         VehicleAllocatorMinimumReadableSize = vehicleAllocatorMinimumReadableSize;
     }
@@ -114,14 +101,11 @@ internal sealed class GameMemoryProfile
     internal EncryptedPoolDecodeProfile PedPoolDecode { get; }
     internal EncryptedPoolDecodeProfile ObjectPoolDecode { get; }
     internal EncryptedPoolDecodeProfile ScriptGuidPoolDecode { get; }
-    internal int PedDamageFlagsOffset { get; }
-    internal uint PureInvincibilityMask { get; }
-    internal uint ReactionInvincibilityMask { get; }
-    internal TailBoomProfile TailBoom { get; }
     internal nuint ScriptGuidMinimumReadableSize { get; }
     internal nuint VehicleAllocatorMinimumReadableSize { get; }
 
     internal bool IsEnhanced => Edition is LocalGameEdition.Enhanced;
+
 
     internal static GameMemoryProfile Resolve(LocalGameEdition edition) =>
         edition switch
@@ -158,13 +142,6 @@ internal sealed class GameMemoryProfile
         default,
         default,
         default,
-        0x188,
-        1u << 8,
-        1u << 9,
-        new(
-            "B3 03 22 D3 48 8B CF E8 ? ? ? ? 48 8B CF F3 0F 11 86 ? ? ? ?",
-            19,
-            8),
         0x30,
         0x70);
 
@@ -230,13 +207,6 @@ internal sealed class GameMemoryProfile
             45,
             PoolDecodeRotationOrder.SecondaryThenDynamic,
             0x30),
-        0x188,
-        1u << 8,
-        1u << 9,
-        new(
-            "F3 0F 11 86 ? ? ? ? F3 0F 10 8F ? ? ? ? B1",
-            12,
-            8),
         0x30,
         0x70);
 }

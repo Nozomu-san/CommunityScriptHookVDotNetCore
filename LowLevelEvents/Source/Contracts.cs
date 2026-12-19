@@ -6,6 +6,33 @@ public interface ILowLevelSubscription<T> : IDisposable
 {
     ulong DroppedCount { get; }
     bool TryRead([MaybeNullWhen(false)] out T value);
+    ValueTask<bool> WaitToReadAsync(CancellationToken cancellationToken = default);
+}
+
+public sealed class LowLevelEventDemand<T>(ILowLevelSubscription<T> subscription) : IDisposable
+{
+    private Task<bool>? _readable;
+    private bool _disposed;
+    public ulong DroppedCount => subscription.DroppedCount;
+
+    public bool TryRead([MaybeNullWhen(false)] out T value)
+    {
+        value = default;
+        if (_disposed) return false;
+        _readable ??= subscription.WaitToReadAsync().AsTask();
+        if (!_readable.IsCompletedSuccessfully || !_readable.Result) return false;
+        if (subscription.TryRead(out value)) return true;
+        _readable = null;
+        return false;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        subscription.Dispose();
+        _readable = null;
+    }
 }
 
 public interface ILowLevelEventContinuity

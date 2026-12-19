@@ -34,6 +34,7 @@ type InputExtension() =
                 let instance = new InputRuntime()
                 context.Services.Register<IScriptHookInput>(instance)
                 context.Services.Register<IInputActions>(instance)
+                context.Services.RegisterRuntimeOnly<IRuntimeControlInputSource>(instance)
                 runtime <- Some instance
                 Task.CompletedTask
 

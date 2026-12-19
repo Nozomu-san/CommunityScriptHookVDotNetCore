@@ -3,23 +3,8 @@ namespace Script4Reload.Source
 open System
 open System.Diagnostics
 open System.IO
+open System.Threading.Tasks
 open CommunityScriptHookVDotNetCore.Source
-
-type internal IManualReloadInput =
-    inherit IDisposable
-    abstract IsDown: bool
-    abstract WasPressed: bool
-
-[<Sealed>]
-type internal ManualReloadInput(context: RuntimeExtensionContext, inputText: string) =
-    let actions =
-        context.Services.GetRequired<ScriptHookInput.Source.IInputActions>()
-    let action = actions.CreateSingle("Script4Reload.Manual", inputText)
-
-    interface IManualReloadInput with
-        member _.IsDown = action.State.IsDown
-        member _.WasPressed = action.State.WasPressed
-        member _.Dispose() = action.Dispose()
 
 [<Sealed>]
 type Scripts4Lifecycle
@@ -30,392 +15,269 @@ type Scripts4Lifecycle
         log: ReloadLog
     ) =
 
-    let settleWindow = TimeSpan.FromMilliseconds 150.0
+    let settleWindow = TimeSpan.FromMilliseconds 250.0
     let mutable watcher: ReloadWatcher option = None
-    let mutable manualInput: IManualReloadInput option = None
+    let mutable source: IRuntimeControlInputSource option = None
+    let mutable input: IRuntimeControlInput option = None
+    let mutable armed = false
+    let mutable inputRejected = false
+    let mutable inputMissingReported = false
     let mutable activeOperation: ScriptLifecycleTransitionOperationId option = None
-    let mutable lastOperationState: ScriptLifecycleTransitionOperationState option = None
-    let mutable synchronizedDirty = false
-    let mutable lastDirtyTimestamp = 0L
-    let mutable manualNoticeShown = false
+    let mutable reconciled = false
+    let mutable dirty = false
+    let mutable dirtyAt = 0L
     let mutable pendingChangeCount = 0
+    let mutable manualNoticeShown = false
+    let mutable spamWarned = false
+    let mutable unsupportedWarned = false
     let mutable explicitReloadPending = false
     let mutable explicitRestartPending: string array option = None
     let mutable shutdown = false
-    let mutable selfUnloadConfirmationPending = false
-    let mutable operationReconciled = false
-    let mutable manualInputWaitStarted = 0L
-    let mutable manualInputWaitWarningShown = false
-    let mutable manualInputRejected = false
-    let mutable manualInputArmed = false
 
-    let selfSourceExists() =
-        File.Exists(Path.Combine(context.ExtensionsDirectory, "Script4Reload.dll"))
+    let mutable configuration = config
+    let mutable effectiveMode = config.Mode
+    let mutable missingObserved = false
+    let mutable hybridAfterRecovery = false
+    let mutable sourceFilePresent = true
+    let mutable presenceKnown = false
+    let mutable lastIniWrite = DateTime.MinValue
+    let mutable nextIniCheck = 0L
+    let iniPath = Path.Combine(context.ExtensionsDirectory, "Script4Reload.ini")
+    let mutable presenceTask: Task<bool> option = None
+    let mutable nextPresenceCheck = 0L
+    let autoEnabled() = effectiveMode <> ReloadMode.Manual
+    let manualEnabled() = effectiveMode <> ReloadMode.Synchronized
 
-    let reconcileOperation() =
-        if not operationReconciled then
-            operationReconciled <- true
-            host.SnapshotOperations()
-            |> Seq.filter (fun snapshot ->
-                String.Equals(snapshot.Plan.RequestedBy, "Script4Reload",
-                              StringComparison.OrdinalIgnoreCase))
-            |> Seq.tryLast
-            |> Option.iter (fun snapshot ->
-                activeOperation <- Some snapshot.Id
-                lastOperationState <- None)
+    let markDirty count =
+        dirty <- true
+        dirtyAt <- Stopwatch.GetTimestamp()
+        pendingChangeCount <- pendingChangeCount + count
 
-    let formatOperationId (value: ScriptLifecycleTransitionOperationId) =
-        value.Value.ToString "D"
+    let isBusy() =
+        activeOperation.IsSome || explicitReloadPending || explicitRestartPending.IsSome ||
+        (host.SnapshotOperations() |> Seq.exists (fun snapshot -> not snapshot.IsTerminal))
 
-    let describe (values: seq<string>) =
-        values
-        |> Seq.filter (String.IsNullOrWhiteSpace >> not)
-        |> String.concat ", "
+    let releaseInput() =
+        input |> Option.iter (fun value -> value.Dispose())
+        input <- None
+        source <- None
+        armed <- false
 
-    let acquireManualInput() =
-        if config.Mode = ReloadMode.Manual && manualInput.IsNone &&
-           not shutdown && not manualInputRejected then
-            try
-                context.Dependencies.Require("input.actions")
-                let input = new ManualReloadInput(context, config.ReloadInput)
-                manualInput <- Some(input :> IManualReloadInput)
-                manualInputWaitStarted <- 0L
-                manualInputWaitWarningShown <- false
-                log.Information($"Manual reload input is active: {config.ReloadInput}.")
-            with
-            | :? InvalidOperationException as failure ->
-                if manualInputWaitStarted = 0L then
-                    manualInputWaitStarted <- Stopwatch.GetTimestamp()
-                    log.Information(
-                        "Manual reload is waiting for the input.actions " +
-                        "capability; Script4Reload will retry on the next frame.")
-                elif not manualInputWaitWarningShown &&
-                     Stopwatch.GetElapsedTime(manualInputWaitStarted) >=
-                         TimeSpan.FromSeconds 2.0 then
-                    manualInputWaitWarningShown <- true
-                    log.Warning(
-                        "Manual reload input has not become available: " +
-                        failure.Message)
-            | :? ArgumentException as failure ->
-                manualInputRejected <- true
-                log.Error(
-                    $"Invalid manual reload input '{config.ReloadInput}': " +
-                    failure.Message)
-            | :? FormatException as failure ->
-                manualInputRejected <- true
-                log.Error(
-                    $"Invalid manual reload input '{config.ReloadInput}': " +
-                    failure.Message)
+    let updatePresence() =
+        let now = Stopwatch.GetTimestamp()
+        match presenceTask with
+        | Some task when task.IsCompleted ->
+            if task.IsCompletedSuccessfully then
+                sourceFilePresent <- task.Result
+                presenceKnown <- true
+            presenceTask <- None
+        | _ -> ()
+        if presenceTask.IsNone && now >= nextPresenceCheck then
+            nextPresenceCheck <- now + Stopwatch.Frequency / 2L
+            presenceTask <- Some(Task.Run(fun () ->
+                ReloadConfiguration.inputExists context.ExtensionsDirectory))
 
-    let releaseManualInput() =
-        manualInput
-        |> Option.iter (fun value ->
-            try
-                value.Dispose()
-            with _ -> ())
-        manualInput <- None
-        manualInputArmed <- false
+    let acquireInput() =
+        updatePresence()
+        let now = Stopwatch.GetTimestamp()
+        if presenceKnown && now >= nextIniCheck then
+            nextIniCheck <- now + Stopwatch.Frequency / 2L
+            let stamp = File.GetLastWriteTimeUtc(iniPath)
+            if stamp <> lastIniWrite then
+                let previous = configuration
+                let updated, _ = ReloadConfiguration.loadOrCreate context.ExtensionsDirectory sourceFilePresent
+                configuration <- updated
+                log.Configure(updated.LogEnabled)
+                lastIniWrite <- File.GetLastWriteTimeUtc(iniPath)
+                hybridAfterRecovery <- false
+                if updated.ReloadInput <> previous.ReloadInput then
+                    releaseInput()
+                    inputRejected <- false
+        let mutable provider = Unchecked.defaultof<IRuntimeControlInputSource>
+        let providerAvailable = context.Services.TryGet<IRuntimeControlInputSource>(&provider)
+        if presenceKnown && not sourceFilePresent && not providerAvailable then
+            if not missingObserved then
+                missingObserved <- true
+                configuration <- fst (ReloadConfiguration.loadOrCreate context.ExtensionsDirectory false)
+                log.Configure(configuration.LogEnabled)
+                lastIniWrite <- File.GetLastWriteTimeUtc(iniPath)
+                markDirty 0
+            if not inputMissingReported then
+                inputMissingReported <- true
+                log.Notice("ScriptHookInput.dll not found. Reload attempts is moved to Synchronized mode.")
+        elif presenceKnown && not sourceFilePresent && source.IsSome then
+            if not missingObserved then
+                missingObserved <- true
+                configuration <- fst (ReloadConfiguration.loadOrCreate context.ExtensionsDirectory false)
+                log.Configure(configuration.LogEnabled)
+                lastIniWrite <- File.GetLastWriteTimeUtc(iniPath)
+                markDirty 0
+            if not inputMissingReported then
+                inputMissingReported <- true
+                log.Notice("ScriptHookInput.dll not found. Reload attempts is moved to Synchronized mode.")
 
-    let requestPlan (plan: ScriptLifecycleTransitionPlan) (changedFiles: int) =
-        if activeOperation.IsSome || shutdown then
-            false
+        if providerAvailable && (sourceFilePresent || not missingObserved) then
+            if missingObserved then
+                missingObserved <- false
+                hybridAfterRecovery <- true
+                configuration <- fst (ReloadConfiguration.loadOrCreate context.ExtensionsDirectory true)
+                log.Configure(configuration.LogEnabled)
+                lastIniWrite <- File.GetLastWriteTimeUtc(iniPath)
+                effectiveMode <- ReloadMode.Hybrid
+                log.Information("ScriptHookInput is available. Reload mode is Hybrid.")
+            else effectiveMode <- if hybridAfterRecovery then ReloadMode.Hybrid else configuration.Mode
+            if source |> Option.exists (fun old -> Object.ReferenceEquals(old, provider)) |> not then
+                releaseInput()
+                source <- Some provider
+                inputRejected <- false
+                inputMissingReported <- false
+            if input.IsNone && not inputRejected then
+                try input <- Some(provider.Create(configuration.ReloadInput))
+                with failure ->
+                    inputRejected <- true
+                    log.Warning($"Invalid reload input '{configuration.ReloadInput}': {failure.Message}")
         else
-            let ownedPlan =
-                ScriptLifecycleTransitionPlan(plan.Reason, plan.TargetPackages,
-                                              "Script4Reload", changedFiles)
+            releaseInput()
+            effectiveMode <- ReloadMode.Synchronized
+
+    let request reason (targets: string array) =
+        if activeOperation.IsSome || shutdown then false
+        else
+            let automatic = reason = ScriptLifecycleTransitionReason.AutomaticReload
+            let starting, completed =
+                if automatic then "Synchronizing modding ecosystem...", "Synchronization complete."
+                else "Reloading modding ecosystem...", "Ecosystem Manual Reload is complete."
             try
-                let operation = host.RequestTransition ownedPlan
-                activeOperation <- Some operation
-                lastOperationState <- None
-                log.Information(
-                    $"lifecycle transition '{formatOperationId operation}' requested; " +
-                    $"reason={plan.Reason}.")
+                let plan = ScriptLifecycleTransitionPlan(reason, targets, "Script4Reload", pendingChangeCount, starting, completed)
+                let id = host.RequestTransition(plan)
+                activeOperation <- Some id
+                spamWarned <- false
+                dirty <- false
+                pendingChangeCount <- 0
+                manualNoticeShown <- false
+                log.Information($"Lifecycle transition '{id.Value:D}' requested: {reason}.")
                 true
-            with :? InvalidOperationException ->
+            with :? InvalidOperationException as failure ->
+                log.Error(failure.Message)
                 false
 
-    let request reason changedFiles =
-        requestPlan (ScriptLifecycleTransitionPlan(reason)) changedFiles
-
-    let writeOperationResult (snapshot: ScriptLifecycleTransitionOperationSnapshot) =
-        let result = snapshot.Result
-        if not (isNull result) then
-            let summary =
-                $"Epoch={result.LifecycleEpoch} " +
-                "Restarted=[" + describe result.RestartedInPlacePackages +
-                "] Replaced=[" + describe result.BinaryReplacedPackages +
-                "] Libraries=[" + describe result.RefreshedLibraries +
-                "] Added=[" + describe result.AddedPackages +
-                "] Removed=[" + describe result.RemovedPackages +
-                "] Failed=[" + describe result.FailedPackages + "]."
-
-            if result.Succeeded then
-                log.Information summary
-            else
-                log.Error summary
-
-        if not (String.IsNullOrWhiteSpace snapshot.Diagnostic) then
-            match snapshot.State with
-            | ScriptLifecycleTransitionOperationState.Failed ->
-                log.Error snapshot.Diagnostic
-            | ScriptLifecycleTransitionOperationState.Cancelled ->
-                log.Information snapshot.Diagnostic
-            | _ -> log.Information snapshot.Diagnostic
+    let reconcileOperation() =
+        if not reconciled then
+            reconciled <- true
+            host.SnapshotOperations()
+            |> Seq.filter (fun snapshot -> String.Equals(snapshot.Plan.RequestedBy, "Script4Reload", StringComparison.OrdinalIgnoreCase))
+            |> Seq.tryLast
+            |> Option.iter (fun snapshot -> activeOperation <- Some snapshot.Id)
 
     let advanceOperation() =
         match activeOperation with
-        | None -> ()
-        | Some operationId ->
-            let current =
-                host.SnapshotOperations()
-                |> Seq.tryFind (fun value -> value.Id = operationId)
-
-            match current with
-            | None ->
-                log.Error(
-                    $"global reload '{formatOperationId operationId}' " +
-                    "disappeared before reaching a terminal state.")
+        | Some id ->
+            match host.SnapshotOperations() |> Seq.tryFind (fun snapshot -> snapshot.Id = id) with
+            | Some snapshot when snapshot.IsTerminal ->
+                let result = snapshot.Result
+                if not (isNull result) then
+                    let describe (values: seq<string>) = String.concat ", " values
+                    let summary =
+                        $"Epoch={result.LifecycleEpoch} Restarted=[{describe result.RestartedInPlacePackages}] Replaced=[{describe result.BinaryReplacedPackages}] Added=[{describe result.AddedPackages}] Removed=[{describe result.RemovedPackages}] Failed=[{describe result.FailedPackages}]."
+                    log.Information(summary)
+                if not (String.IsNullOrWhiteSpace snapshot.Diagnostic) then log.Information(snapshot.Diagnostic)
+                host.Acknowledge(id)
                 activeOperation <- None
-                lastOperationState <- None
-            | Some snapshot ->
-                if lastOperationState <> Some snapshot.State then
-                    lastOperationState <- Some snapshot.State
-                    log.Information(
-                        $"global reload '{formatOperationId operationId}' " +
-                        $"state -> {snapshot.State}.")
-
-                if snapshot.IsTerminal then
-                    writeOperationResult snapshot
-                    let result = snapshot.Result
-                    if snapshot.State = ScriptLifecycleTransitionOperationState.Completed &&
-                       not (isNull result) && result.Succeeded &&
-                       snapshot.Plan.Reason = ScriptLifecycleTransitionReason.AutomaticReload &&
-                       snapshot.Plan.SourceChangeCount > 0 then
-                        let count = snapshot.Plan.SourceChangeCount
-                        log.Success($"Changes in {count} DLL file(s) have been synchronized.")
-                    if snapshot.State = ScriptLifecycleTransitionOperationState.Completed &&
-                       not (isNull result) && result.Succeeded then
-                        watcher |> Option.iter (fun value -> value.AcceptObserved())
-                        manualNoticeShown <- false
-                        pendingChangeCount <- 0
-                    host.Acknowledge operationId
-                    activeOperation <- None
-                    lastOperationState <- None
+                spamWarned <- false
+            | None ->
+                log.Warning("The active lifecycle transition is no longer available.")
+                activeOperation <- None
+                spamWarned <- false
+            | _ -> ()
+        | None -> ()
 
     let advanceWatcher() =
-        match watcher with
-        | None -> ()
-        | Some value ->
-            match value.ConsumeError() with
+        watcher |> Option.iter (fun value ->
+            let count, failure = value.Drain()
+            if count > 0 then
+                nextPresenceCheck <- 0L
+                markDirty count
+            match failure with
             | Some message ->
-                log.Warning(
-                    "The reload watcher lost reliable event history: " + message)
-                if value.Recover() then
-                    synchronizedDirty <- true
-                    lastDirtyTimestamp <- Stopwatch.GetTimestamp()
-                    log.Information(
-                        "The reload watcher was recreated; a full CSHVDNC " +
-                        "reconcile will be requested after stabilization.")
-                else
-                    log.Error("The reload watcher could not be recreated.")
-            | None -> ()
+                log.Warning("Reload watcher lost filesystem events: " + message)
+                markDirty 0
+                if not (value.Recover()) then
+                    log.Error("Reload watcher is unavailable. Use manual reload if supported.")
+            | None -> ())
 
-            if value.ConsumeSignal() then
-                synchronizedDirty <- true
-                lastDirtyTimestamp <- Stopwatch.GetTimestamp()
-
-    let inspectChanges() =
-        match watcher with
-        | None -> 0
-        | Some value -> value.InspectChanges()
-
-    let retryInspection (exceptionValue: exn) =
-        synchronizedDirty <- true
-        lastDirtyTimestamp <- Stopwatch.GetTimestamp()
-        log.Information("A changed DLL is not yet readable: " + exceptionValue.Message)
-
-    let advanceManualDetection() =
-        if config.Mode = ReloadMode.Manual &&
-           synchronizedDirty && lastDirtyTimestamp <> 0L &&
-           Stopwatch.GetElapsedTime(lastDirtyTimestamp) >= settleWindow then
+    let advanceInput frame =
+        acquireInput()
+        input |> Option.iter (fun control ->
             try
-                let count = inspectChanges()
-                pendingChangeCount <- count
-                if count = 0 then
-                    manualNoticeShown <- false
-                elif not manualNoticeShown && selfSourceExists() then
-                    log.Success(
-                        $"Detected changes in {count} DLL file(s). " +
-                        $"Press {config.ReloadInput} to reload.")
-                    manualNoticeShown <- true
-                synchronizedDirty <- false
-            with
-            | :? IOException as failure -> retryInspection failure
-            | :? UnauthorizedAccessException as failure -> retryInspection failure
-
-    let advanceSynchronized() =
-        if config.Mode = ReloadMode.Synchronized &&
-           synchronizedDirty && activeOperation.IsNone &&
-           lastDirtyTimestamp <> 0L &&
-           Stopwatch.GetElapsedTime(lastDirtyTimestamp) >= settleWindow then
-            try
-                let count = inspectChanges()
-                if not (selfSourceExists()) then
-                    log.Warning(
-                        "Script4Reload.dll is missing. Synchronized mode is " +
-                        "unloading Script4Reload; reloading will be unavailable " +
-                        "for the rest of this GTA V session.")
-                    if request ScriptLifecycleTransitionReason.AutomaticReload 0 then
-                        synchronizedDirty <- false
-                elif count > 0 then
-                    if request ScriptLifecycleTransitionReason.AutomaticReload count then
-                        synchronizedDirty <- false
-                else
-                    synchronizedDirty <- false
-            with
-            | :? IOException as failure -> retryInspection failure
-            | :? UnauthorizedAccessException as failure -> retryInspection failure
-
-    let advanceManualInput() =
-        if config.Mode = ReloadMode.Manual then
-            acquireManualInput()
-            match manualInput with
-            | Some input ->
-                try
-                    if not input.IsDown then
-                        manualInputArmed <- true
-                    if input.WasPressed && manualInputArmed then
-                        manualInputArmed <- false
-                        let transitionBusy =
-                            activeOperation.IsSome ||
-                            explicitReloadPending ||
-                            explicitRestartPending.IsSome ||
-                            (host.SnapshotOperations()
-                             |> Seq.exists (fun snapshot -> not snapshot.IsTerminal))
-                        if transitionBusy then
-                            ()
-                        elif selfSourceExists() then
-                            selfUnloadConfirmationPending <- false
-                            try
-                                pendingChangeCount <- inspectChanges()
-                            with
-                            | :? IOException as failure -> retryInspection failure
-                            | :? UnauthorizedAccessException as failure -> retryInspection failure
-                            explicitReloadPending <- true
-                        elif selfUnloadConfirmationPending then
-                            selfUnloadConfirmationPending <- false
-                            explicitReloadPending <- true
-                            log.Warning(
-                                "Script4Reload self-unload confirmed; reloading " +
-                                "will be unavailable for the rest of this GTA V session.")
-                        else
-                            selfUnloadConfirmationPending <- true
-                            log.Warning(
-                                $"Script4Reload.dll is missing. Press {config.ReloadInput} " +
-                                "again to unload Script4Reload and disable " +
-                                "reloading for the rest of this GTA V session.")
-                with exceptionValue ->
-                    log.Warning(
-                        "Manual input became unavailable and will be reacquired: " +
-                        exceptionValue.Message)
-                    releaseManualInput()
-            | None -> ()
-
-    let advanceExplicitRestart() =
-        match explicitRestartPending with
-        | Some targets when activeOperation.IsNone ->
-            let packages = if targets.Length = 0 then null else targets
-            let plan = ScriptLifecycleTransitionPlan(
-                ScriptLifecycleTransitionReason.ManualRestart, packages)
-            if requestPlan plan 0 then
-                explicitRestartPending <- None
-        | _ -> ()
-
-    let advanceExplicitReload() =
-        if explicitReloadPending && activeOperation.IsNone &&
-           explicitRestartPending.IsNone then
-            if request ScriptLifecycleTransitionReason.ManualReload pendingChangeCount then
-                explicitReloadPending <- false
-                synchronizedDirty <- false
+                let state = control.Read(frame)
+                if not state.IsAvailable then armed <- false
+                elif not state.IsDown then
+                    armed <- true
+                    unsupportedWarned <- false
+                elif armed then
+                    armed <- false
+                    if not (manualEnabled()) then
+                        if not unsupportedWarned then
+                            unsupportedWarned <- true
+                            log.Notice("Manual Reload Key not supported in this reload mode.")
+                    elif isBusy() then
+                        if not spamWarned then
+                            spamWarned <- true
+                            log.Notice($"Warning: Do not press {configuration.ReloadInput} till reload completes.")
+                    else
+                        explicitReloadPending <- true
+            with failure ->
+                log.Warning("Reload input became unavailable: " + failure.Message)
+                releaseInput())
 
     member _.Initialize() =
-        if shutdown then
-            raise (ObjectDisposedException(nameof Scripts4Lifecycle))
-
-        watcher <- Some(
-            new ReloadWatcher(
-                context.RootDirectory,
-                context.ExtensionsDirectory,
-                context.ScriptsDirectory))
-        match config.Mode with
-        | ReloadMode.Manual ->
-            log.Information(
-                $"Script4Reload Manual mode is active with input " +
-                $"'{config.ReloadInput}'.")
-        | ReloadMode.Synchronized ->
-            synchronizedDirty <- true
-            lastDirtyTimestamp <- Stopwatch.GetTimestamp()
-            log.Information(
-                "Script4Reload Synchronized mode is active for root extensions, extensions, and scripts4. " +
-                "Filesystem events only mark disk state dirty; CSHVDNC owns capture, " +
-                "validation, RAM staging, and dependency-scoped transitions.")
+        if shutdown then raise (ObjectDisposedException(nameof Scripts4Lifecycle))
+        watcher <- Some(new ReloadWatcher(context.ExtensionsDirectory, context.ScriptsDirectory))
+        log.Information($"Script4Reload {config.Mode} mode is active.")
+        if autoEnabled() then markDirty 0
 
     member _.RequestExplicitReload(reason: string) =
-        if shutdown then
-            false
+        if shutdown || not (manualEnabled()) || activeOperation.IsSome || explicitReloadPending || explicitRestartPending.IsSome then false
         else
             explicitReloadPending <- true
-            log.Information(
-                if String.IsNullOrWhiteSpace reason then
-                    "An explicit reload was requested."
-                else
-                    $"An explicit reload was requested: {reason.Trim()}.")
             true
 
     member _.RequestExplicitRestart(targetPackages: string array) =
-        if shutdown then
-            false
+        if shutdown || not (manualEnabled()) || activeOperation.IsSome || explicitReloadPending || explicitRestartPending.IsSome then false
         else
-            let targets =
-                if isNull targetPackages then [||]
-                else targetPackages
-                     |> Array.filter (String.IsNullOrWhiteSpace >> not)
-                     |> Array.map (fun value -> value.Trim())
-                     |> Array.distinct
-            explicitRestartPending <- Some targets
-            log.Information(
-                "A lifecycle restart was requested; disk sources will be " +
-                "validated before selecting restart, reload, load-new or unload-only.")
+            explicitRestartPending <- Some(
+                if isNull targetPackages || targetPackages.Length = 0 then null
+                else targetPackages |> Array.filter (String.IsNullOrWhiteSpace >> not) |> Array.distinct)
             true
 
-    member _.AdvanceFrame(_: RuntimeExtensionFrameContext) =
+    member _.AdvanceFrame(frame: RuntimeExtensionFrameContext) =
         if not shutdown then
             reconcileOperation()
             advanceOperation()
-            if activeOperation.IsNone then
-                advanceWatcher()
-                match config.Mode with
-                | ReloadMode.Manual ->
-                    advanceManualDetection()
-                    advanceManualInput()
-                | ReloadMode.Synchronized -> ()
-
-                advanceExplicitRestart()
-                advanceExplicitReload()
-
-                if activeOperation.IsNone && config.Mode = ReloadMode.Synchronized then
-                    advanceSynchronized()
+            advanceWatcher()
+            advanceInput frame
+            if activeOperation.IsNone &&
+                not (host.SnapshotOperations() |> Seq.exists (fun snapshot -> not snapshot.IsTerminal)) then
+                match explicitRestartPending with
+                | Some targets ->
+                    explicitRestartPending <- None
+                    request ScriptLifecycleTransitionReason.ManualRestart targets |> ignore
+                | None when explicitReloadPending ->
+                    explicitReloadPending <- false
+                    request ScriptLifecycleTransitionReason.ManualReload null |> ignore
+                | None when dirty && Stopwatch.GetElapsedTime(dirtyAt) >= settleWindow ->
+                    if autoEnabled() then
+                        if not (request ScriptLifecycleTransitionReason.AutomaticReload null) then
+                            dirty <- false
+                            pendingChangeCount <- 0
+                    elif not manualNoticeShown then
+                        manualNoticeShown <- true
+                        log.Information($"DLL sources changed. Press {configuration.ReloadInput} to reload.")
+                | _ -> ()
 
     member _.Shutdown() =
         if not shutdown then
             shutdown <- true
-            releaseManualInput()
-            watcher
-            |> Option.iter (fun value -> (value :> IDisposable).Dispose())
+            releaseInput()
+            watcher |> Option.iter (fun value -> (value :> IDisposable).Dispose())
             watcher <- None
-            synchronizedDirty <- false
-            explicitReloadPending <- false
-            explicitRestartPending <- None
-            selfUnloadConfirmationPending <- false
-            manualNoticeShown <- false
-            pendingChangeCount <- 0

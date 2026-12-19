@@ -48712,7 +48712,6 @@ public static partial class StandardNatives
         NativeAny p0)
         => InvokeVoid(6749,
             NativeArgument.Any(p0));
-
 }
 
 #pragma warning restore IDE1006

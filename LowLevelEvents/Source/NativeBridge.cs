@@ -1,7 +1,6 @@
 #pragma warning disable SYSLIB1054
 #pragma warning disable CA2101
 
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -10,7 +9,61 @@ namespace LowLevelEvents.Source;
 internal sealed class NativeBridge : IDisposable
 {
     private const string ModuleName = "CEventGenerator.asi";
-    private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(3);
+    [DllImport(ModuleName, EntryPoint = "CEG_ActivateV1", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern uint Activate();
+
+    [DllImport(ModuleName, EntryPoint = "CEG_GetDiagnosticMode", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern uint GetDiagnosticMode();
+
+    [DllImport(ModuleName, EntryPoint = "CEG_GetDiagnosticScanState", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern uint GetDiagnosticScanState();
+
+    [DllImport(ModuleName, EntryPoint = "CEG_GetDiagnosticCompletionSignal", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern nint GetDiagnosticCompletionSignal();
+
+    [DllImport(ModuleName, EntryPoint = "CEG_CopyHiddenEvidence", CharSet = CharSet.Unicode,
+        CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern uint CopyHiddenEvidence([Out] StringBuilder? output, uint capacity);
+
+    internal static EventWaitHandle? OpenDiagnosticSignal()
+    {
+        try
+        {
+            nint signal = GetDiagnosticCompletionSignal();
+            if (signal == 0) return null;
+            return new EventWaitHandle(false, EventResetMode.ManualReset)
+            { SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(signal, ownsHandle: false) };
+        }
+        catch (EntryPointNotFoundException) { return null; }
+    }
+
+    internal static string? ReadHiddenEvidence()
+    {
+        try
+        {
+            if (DiagnosticScanState() != 2) return null;
+            uint required = CopyHiddenEvidence(null, 0);
+            if (required is <= 1 or > 16384) return null;
+            StringBuilder report = new((int)required);
+            return CopyHiddenEvidence(report, required) == required ? report.ToString() : null;
+        }
+        catch (EntryPointNotFoundException) { return null; }
+    }
+
+    internal static uint DiagnosticScanState()
+    {
+        try { return GetDiagnosticScanState(); }
+        catch (EntryPointNotFoundException) { return IsDiagnosticMode() ? 1u : 0u; }
+    }
+
+    internal static bool IsCompanionAvailable(string rootDirectory) =>
+        File.Exists(Path.Combine(rootDirectory, ModuleName)) && GetModuleHandle(ModuleName) != 0;
+
+    internal static bool IsDiagnosticMode()
+    {
+        try { return GetDiagnosticMode() == 1; }
+        catch (EntryPointNotFoundException) { return false; }
+    }
 
     private enum LocatorFailure : uint
     {
@@ -36,11 +89,15 @@ internal sealed class NativeBridge : IDisposable
     }
 
     private readonly nint _buffer;
+    private readonly EventWaitHandle _signal;
+    [DllImport(ModuleName, EntryPoint = "CEG_GetQueueSignalV1", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern nint GetQueueSignal();
+    internal WaitHandle Signal => _signal;
     private readonly GameEventDescriptor[] _catalog;
     private readonly Dictionary<string, GameEventDescriptor> _catalogByName;
     private bool _disposed;
 
-    private NativeBridge()
+    private static void ValidateAbi()
     {
         uint abiVersion = GetAbiVersion();
         if (abiVersion != NativeAbi.BridgeAbiVersion)
@@ -64,10 +121,20 @@ internal sealed class NativeBridge : IDisposable
                 "CEventGenerator event-record size is incompatible with LowLevelEvents.");
         }
 
+    }
+
+    private NativeBridge()
+    {
         _catalog = LoadCatalog();
         _catalogByName = _catalog.ToDictionary(
             descriptor => descriptor.Name,
             StringComparer.Ordinal);
+        nint signal = GetQueueSignal();
+        if (signal == 0) throw new InvalidOperationException("CEG queue notification is unavailable.");
+        _signal = new(false, EventResetMode.AutoReset)
+        {
+            SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(signal, ownsHandle: false)
+        };
         _buffer = Marshal.AllocHGlobal(NativeAbi.RecordSize);
     }
 
@@ -128,61 +195,50 @@ internal sealed class NativeBridge : IDisposable
     }
 
 
-    internal static async Task<NativeBridge> OpenAsync(
+    internal static async Task<NativeBridge?> OpenAsync(
         string rootDirectory,
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(rootDirectory);
 
-        string companionPath = Path.Combine(rootDirectory, ModuleName);
-        if (!File.Exists(companionPath))
+        if (!IsCompanionAvailable(rootDirectory))
+            throw new InvalidOperationException("CEventGenerator.asi became unavailable before activation.");
+
+        ValidateAbi();
+        cancellationToken.ThrowIfCancellationRequested();
+        LowLevelEventBridgeStatus activation = (LowLevelEventBridgeStatus)await Task.Run(Activate, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (activation is LowLevelEventBridgeStatus.HookNotFound || Status is LowLevelEventBridgeStatus.HookNotFound)
+            return null;
+        if (activation is LowLevelEventBridgeStatus.Uninitialized or LowLevelEventBridgeStatus.Initializing)
         {
-            throw new FileNotFoundException(
-                "LowLevelEvents requires CEventGenerator.asi in the GTA root directory.",
-                companionPath);
+            for (int attempts = 0; attempts < 200 && Status is
+                LowLevelEventBridgeStatus.Uninitialized or LowLevelEventBridgeStatus.Initializing; attempts++)
+                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+            if (Status == LowLevelEventBridgeStatus.HookNotFound) return null;
         }
 
-        if (GetModuleHandle(ModuleName) == 0)
+        if (Status != LowLevelEventBridgeStatus.Ready)
         {
+            LocatorFailure locatorFailure =
+                (LocatorFailure)GetLocatorFailure();
+            GameEdition edition = (GameEdition)GetGameEdition();
             throw new InvalidOperationException(
-                "CEventGenerator.asi exists but was not loaded into the GTA process by the ASI loader.");
+                $"CEventGenerator status={Status}; edition={edition}; build={GameBuild}; " +
+                $"failure={locatorFailure}; ABI={GetAbiVersion()}; revision={GetLocatorRevision()}; " +
+                $"receiver shape candidates: reaction/group={GetPedMatchCount()}, " +
+                $"global={GetGlobalMatchCount()}, damage={GetDamageMatchCount()}; " +
+                $"shared-callee={GetEnhancedReceiverCorrelation()}; " +
+                $"Enhanced anchors: count={GetCEventCountAnchorCount()}, " +
+                $"stack={GetCEventStackAnchorCount()}, type={GetEventTypeAnchorCount()}; " +
+                $"layout: count=0x{GetCEventCountOffset():X}, " +
+                $"stack=0x{GetCEventStackOffset():X}, type=0x{GetEventTypeVFuncOffset():X}; " +
+                "signature scan only.");
         }
 
         NativeBridge bridge = new();
         try
         {
-            Stopwatch timeout = Stopwatch.StartNew();
-            while (Status is LowLevelEventBridgeStatus.Uninitialized or
-                   LowLevelEventBridgeStatus.Initializing)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (timeout.Elapsed >= ReadyTimeout)
-                {
-                    throw new TimeoutException(
-                        "CEventGenerator did not become ready before the LowLevelEvents initialization deadline.");
-                }
-
-                await Task.Delay(10, cancellationToken).ConfigureAwait(false);
-            }
-
-            if (Status != LowLevelEventBridgeStatus.Ready)
-            {
-                LocatorFailure locatorFailure =
-                    (LocatorFailure)GetLocatorFailure();
-                GameEdition edition = (GameEdition)GetGameEdition();
-                throw new InvalidOperationException(
-                    $"CEventGenerator status={Status}; edition={edition}; build={GameBuild}; " +
-                    $"failure={locatorFailure}; ABI={GetAbiVersion()}; revision={GetLocatorRevision()}; " +
-                    $"receiver shape candidates: reaction/group={GetPedMatchCount()}, " +
-                    $"global={GetGlobalMatchCount()}, damage={GetDamageMatchCount()}; " +
-                    $"shared-callee={GetEnhancedReceiverCorrelation()}; " +
-                    $"Enhanced anchors: count={GetCEventCountAnchorCount()}, " +
-                    $"stack={GetCEventStackAnchorCount()}, type={GetEventTypeAnchorCount()}; " +
-                    $"layout: count=0x{GetCEventCountOffset():X}, " +
-                    $"stack=0x{GetCEventStackOffset():X}, type=0x{GetEventTypeVFuncOffset():X}; " +
-                    "signature scan only.");
-            }
-
             if (PerformanceFrequency == 0)
             {
                 throw new InvalidOperationException(
@@ -272,6 +328,7 @@ internal sealed class NativeBridge : IDisposable
         }
 
         _disposed = true;
+        _signal.Dispose();
         Marshal.FreeHGlobal(_buffer);
     }
 
@@ -303,12 +360,6 @@ internal sealed class NativeBridge : IDisposable
         CallingConvention = CallingConvention.Cdecl,
         ExactSpelling = true)]
     private static extern uint GetLocatorRevision();
-
-
-
-
-
-
 
 
     [DllImport(
@@ -445,147 +496,6 @@ internal sealed class NativeBridge : IDisposable
         CallingConvention = CallingConvention.Cdecl,
         ExactSpelling = true)]
     private static extern uint GetEventTypeVFuncOffset();
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
     [DllImport(

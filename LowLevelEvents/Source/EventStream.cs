@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
+using CommunityScriptHookVDotNetCore.Source;
 using LocalNativeMemories.Source;
 
 namespace LowLevelEvents.Source;
@@ -27,6 +28,8 @@ internal sealed class EventStream :
 
     private readonly NativeBridge _bridge;
     private readonly ILocalEntityIdentity _identity;
+    private readonly IRuntimeEventPublisher? _publisher;
+    private readonly HashSet<uint> _brokerEventIds = [];
     private readonly Lock _subscriptionGate = new();
     private readonly Dictionary<Subscription<RawLowLevelEvent>, HashSet<uint>>
         _rawSubscriptions = [];
@@ -97,10 +100,12 @@ internal sealed class EventStream :
 
     internal EventStream(
         NativeBridge bridge,
-        ILocalEntityIdentity identity)
+        ILocalEntityIdentity identity,
+        IRuntimeEventPublisher? publisher)
     {
         _bridge = bridge ?? throw new ArgumentNullException(nameof(bridge));
         _identity = identity ?? throw new ArgumentNullException(nameof(identity));
+        _publisher = publisher;
         _lastNativeDroppedCount = NativeBridge.DroppedCount;
     }
 
@@ -123,7 +128,10 @@ internal sealed class EventStream :
 
     public IReadOnlyList<GameEventDescriptor> Catalog => _bridge.Catalog;
 
-    public LowLevelEventDiagnostics Diagnostics => new(
+    private sealed record DiagnosticView(LowLevelEventDiagnostics Value);
+    private DiagnosticView? _diagnosticView;
+    public LowLevelEventDiagnostics Diagnostics => Volatile.Read(ref _diagnosticView)?.Value ?? default;
+    private LowLevelEventDiagnostics BuildDiagnostics() => new(
         _continuityRevision,
         _continuityLossCount,
         NativeBridge.DroppedCount,
@@ -236,6 +244,34 @@ internal sealed class EventStream :
         }
     }
 
+    internal bool TryConfigureBrokerCapturePolicy(IReadOnlyCollection<uint> eventIds)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(eventIds);
+        lock (_subscriptionGate)
+        {
+            if (_brokerEventIds.SetEquals(eventIds))
+            {
+                return true;
+            }
+            HashSet<uint> previous = [.. _brokerEventIds];
+            _brokerEventIds.Clear();
+            _brokerEventIds.UnionWith(eventIds);
+            try
+            {
+                RefreshNativeCapturePolicyLocked();
+                return true;
+            }
+            catch (InvalidOperationException)
+            {
+                _brokerEventIds.Clear();
+                _brokerEventIds.UnionWith(previous);
+                RefreshNativeCapturePolicyLocked();
+                return false;
+            }
+        }
+    }
+
     private void RefreshNativeCapturePolicyLocked()
     {
         Dictionary<uint, uint> rules = [];
@@ -303,6 +339,11 @@ internal sealed class EventStream :
             }
         }
 
+        foreach (uint eventId in _brokerEventIds)
+        {
+            AddRule(rules, eventId, AllDispatchStreamMask);
+        }
+
         foreach (HashSet<uint> catalogIds in _catalogSubscriptions.Values)
         {
             foreach (uint catalogEventId in catalogIds)
@@ -316,7 +357,10 @@ internal sealed class EventStream :
         _bridge.ReplaceCatalogCaptureStreamMasks(catalogRules);
     }
 
-    internal void Advance(ulong _)
+    internal bool HasPendingIdentities => Volatile.Read(ref _hasPendingIdentities) != 0;
+    private int _hasPendingIdentities;
+    internal WaitHandle Signal => _bridge.Signal;
+    internal void Advance(ulong hostFrameIndex)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         _frameEntityHandles.Clear();
@@ -341,6 +385,20 @@ internal sealed class EventStream :
             }
             lowLevelEvent = ResolveEventIdentities(lowLevelEvent);
 
+            _publisher?.Publish(new ScriptEventRecord(
+                lowLevelEvent.Sequence,
+                lowLevelEvent.PerformanceCounter,
+                lowLevelEvent.GameBuild,
+                lowLevelEvent.EventId,
+                lowLevelEvent.CatalogEventId,
+                lowLevelEvent.EventName,
+                (uint)lowLevelEvent.Stream,
+                lowLevelEvent.RelatedEntityHandle,
+                lowLevelEvent.DispatchEntityHandle,
+                hostFrameIndex,
+                lowLevelEvent.Arguments,
+                lowLevelEvent.ProbeData));
+
             if (lowLevelEvent.EventId == NativeAbi.EntityDamageMetadataEventId)
             {
                 if (TryDecodeDamage(lowLevelEvent, out PendingDamageEvent pendingDamage))
@@ -360,6 +418,8 @@ internal sealed class EventStream :
             ProcessWeaponEvent(lowLevelEvent);
             _subscriberDroppedCount += PublishRaw(lowLevelEvent);
         }
+        Volatile.Write(ref _hasPendingIdentities, _pendingDamageEvents.Count + _pendingAimEvents.Count + _pendingWhizzedByEvents.Count + _pendingWeaponEvents.Count == 0 ? 0 : 1);
+        Volatile.Write(ref _diagnosticView, new DiagnosticView(BuildDiagnostics()));
     }
 
     private static int ResolveNativeDrainBudget()
@@ -1664,6 +1724,18 @@ internal sealed class EventStream :
         private int _head;
         private int _count;
         private bool _disposed;
+        private TaskCompletionSource<bool>? _readable;
+
+        public ValueTask<bool> WaitToReadAsync(CancellationToken cancellationToken = default)
+        {
+            lock (_gate)
+            {
+                if (_disposed) return ValueTask.FromResult(false);
+                if (_count != 0) return ValueTask.FromResult(true);
+                _readable ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+                return new(_readable.Task.WaitAsync(cancellationToken));
+            }
+        }
 
         public ulong DroppedCount =>
             unchecked((ulong)Interlocked.Read(ref _dropped));
@@ -1689,13 +1761,7 @@ internal sealed class EventStream :
 
         internal bool Publish(T value)
         {
-            if (!_gate.TryEnter())
-            {
-                Interlocked.Increment(ref _dropped);
-                return false;
-            }
-
-            try
+            lock (_gate)
             {
                 if (_disposed)
                 {
@@ -1709,11 +1775,9 @@ internal sealed class EventStream :
 
                 _records[(_head + _count) % _records.Length] = value;
                 ++_count;
+                _readable?.TrySetResult(true);
+                _readable = null;
                 return true;
-            }
-            finally
-            {
-                _gate.Exit();
             }
         }
 
@@ -1722,6 +1786,8 @@ internal sealed class EventStream :
             lock (_gate)
             {
                 _disposed = true;
+                _readable?.TrySetResult(false);
+                _readable = null;
                 Array.Clear(_records);
                 _head = 0;
                 _count = 0;
@@ -1740,6 +1806,8 @@ internal sealed class EventStream :
                 }
 
                 _disposed = true;
+                _readable?.TrySetResult(false);
+                _readable = null;
                 Array.Clear(_records);
                 _head = 0;
                 _count = 0;

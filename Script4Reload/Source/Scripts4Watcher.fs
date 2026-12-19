@@ -1,140 +1,75 @@
 namespace Script4Reload.Source
 
 open System
-open System.IO
-open System.Threading
 open System.Collections.Generic
-open System.Security.Cryptography
+open System.IO
 
 [<Sealed>]
-type ReloadWatcher(rootDirectory: string, extensionsRoot: string, scriptsRoot: string) =
-    let roots =
-        [|
-            Path.GetFullPath rootDirectory
-            Path.GetFullPath extensionsRoot
-            Path.GetFullPath scriptsRoot
-        |]
-        |> Array.distinctBy (fun value -> value.ToUpperInvariant())
-
+type internal ReloadWatcher(extensionsDirectory: string, scriptsDirectory: string) =
     let gate = obj()
+    let changed = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    let mutable error: string option = None
+    let mutable disposed = false
+    let mutable watchers: FileSystemWatcher array = [||]
 
-    let captureFiles() =
-        let result = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        for root in roots do
-            for path in Directory.EnumerateFiles(root, "*.dll", SearchOption.TopDirectoryOnly) do
-                use stream = new FileStream(
-                    path, FileMode.Open, FileAccess.Read,
-                    FileShare.Read ||| FileShare.Delete)
-                result[Path.GetFullPath(path)] <-
-                    Convert.ToHexString(SHA256.HashData(stream))
-        result
+    let signal (path: string) =
+        if Path.GetExtension(path).Equals(".dll", StringComparison.OrdinalIgnoreCase) ||
+           not (Path.HasExtension(path)) then
+            lock gate (fun () ->
+                if not disposed then changed.Add(path) |> ignore)
 
-    let mutable committed: Dictionary<string, string> option = None
-    let mutable observed: Dictionary<string, string> option = None
-    let mutable watchers : FileSystemWatcher array = [||]
-    let mutable dirty = 0
-    let mutable errorMessage: string option = None
-
-    let markDirty() =
-        Interlocked.Exchange(&dirty, 1) |> ignore
-
-    let signal (_: obj) (_: FileSystemEventArgs) =
-        markDirty()
-
-    let renamed (_: obj) (_: RenamedEventArgs) =
-        markDirty()
-
-    let disableWatchers() =
-        for watcher in watchers do
-            watcher.EnableRaisingEvents <- false
-
-    let error (_: obj) (args: ErrorEventArgs) =
+    let reportError (args: ErrorEventArgs) =
         lock gate (fun () ->
-            errorMessage <- Some(args.GetException().Message)
-            disableWatchers())
-        markDirty()
+            if not disposed then error <- Some(args.GetException().Message))
 
-    let createWatcher root =
-        let value = new FileSystemWatcher(root, "*.dll")
-        value.IncludeSubdirectories <- false
-        value.NotifyFilter <-
-            NotifyFilters.FileName |||
-            NotifyFilters.LastWrite |||
-            NotifyFilters.Size
-        value.Changed.AddHandler(FileSystemEventHandler signal)
-        value.Created.AddHandler(FileSystemEventHandler signal)
-        value.Deleted.AddHandler(FileSystemEventHandler signal)
-        value.Renamed.AddHandler(RenamedEventHandler renamed)
-        value.Error.AddHandler(ErrorEventHandler error)
-        value.EnableRaisingEvents <- true
-        value
-
-    let replaceWatchers() =
-        for watcher in watchers do
-            watcher.EnableRaisingEvents <- false
-            watcher.Dispose()
-        watchers <- roots |> Array.map createWatcher
-
-    do
-        replaceWatchers()
+    let openWatcher directory =
+        Directory.CreateDirectory(directory) |> ignore
+        let watcher = new FileSystemWatcher(directory, "*")
         try
-            committed <- Some(captureFiles())
-        with
-        | :? IOException
-        | :? UnauthorizedAccessException -> ()
+            watcher.IncludeSubdirectories <- true
+            watcher.NotifyFilter <- NotifyFilters.FileName ||| NotifyFilters.DirectoryName ||| NotifyFilters.LastWrite ||| NotifyFilters.Size ||| NotifyFilters.CreationTime
+            watcher.Changed.Add(fun args ->
+                if Path.GetExtension(args.FullPath).Equals(".dll", StringComparison.OrdinalIgnoreCase) then signal args.FullPath)
+            watcher.Created.Add(fun args -> signal args.FullPath)
+            watcher.Deleted.Add(fun args -> signal args.FullPath)
+            watcher.Renamed.Add(fun args -> signal args.OldFullPath; signal args.FullPath)
+            watcher.Error.Add(reportError)
+            watcher.EnableRaisingEvents <- true
+            watcher
+        with _ ->
+            watcher.Dispose()
+            reraise()
 
-    member _.InspectChanges() =
-        let current = captureFiles()
-        match committed with
-        | None ->
-            committed <- Some current
-            observed <- None
-            0
-        | Some previous ->
-            let paths = HashSet<string>(previous.Keys, StringComparer.OrdinalIgnoreCase)
-            paths.UnionWith(current.Keys)
-            let changed =
-                paths
-                |> Seq.sumBy (fun path ->
-                    match previous.TryGetValue(path), current.TryGetValue(path) with
-                    | (true, before), (true, after) when before = after -> 0
-                    | _ -> 1)
-            observed <- Some current
-            changed
+    let closeWatchers() =
+        for watcher in watchers do watcher.Dispose()
+        watchers <- [||]
 
-    member _.AcceptObserved() =
-        observed |> Option.iter (fun snapshot -> committed <- Some snapshot)
-        observed <- None
+    let startWatchers() =
+        try
+            for directory in [| extensionsDirectory; scriptsDirectory |] do
+                watchers <- Array.append watchers [| openWatcher directory |]
+        with _ ->
+            closeWatchers()
+            reraise()
 
-    member _.ConsumeSignal() =
-        Interlocked.Exchange(&dirty, 0) <> 0
+    do startWatchers()
 
-    member _.ConsumeError() =
+    member _.Drain() =
         lock gate (fun () ->
-            let value = errorMessage
-            errorMessage <- None
-            value)
+            let count = changed.Count
+            changed.Clear()
+            let failure = error
+            error <- None
+            count, failure)
 
     member _.Recover() =
-        lock gate (fun () ->
-            try
-                replaceWatchers()
-                errorMessage <- None
-                true
-            with exceptionValue ->
-                for watcher in watchers do
-                    try
-                        watcher.EnableRaisingEvents <- false
-                        watcher.Dispose()
-                    with _ -> ()
-                watchers <- [||]
-                errorMessage <- Some exceptionValue.Message
-                false)
+        closeWatchers()
+        try
+            startWatchers()
+            true
+        with _ -> false
 
     interface IDisposable with
         member _.Dispose() =
-            lock gate (fun () ->
-                for watcher in watchers do
-                    watcher.EnableRaisingEvents <- false
-                    watcher.Dispose()
-                watchers <- [||])
+            lock gate (fun () -> disposed <- true)
+            closeWatchers()

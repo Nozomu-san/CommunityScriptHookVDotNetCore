@@ -4,8 +4,8 @@
     <Platforms>x64</Platforms>
     <AssemblyTitle>Script4 Reload Tool</AssemblyTitle>
     <Authors>Nozomu-san</Authors>
-    <AssemblyVersion>23.11.2026.0</AssemblyVersion>
-    <FileVersion>23.11.2026.0</FileVersion>
+    <AssemblyVersion>19.12.2026.0</AssemblyVersion>
+    <FileVersion>19.12.2026.0</FileVersion>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Source\AssemblyMetadata.fs" />
@@ -19,8 +19,8 @@
     <Reference Include="CommunityScriptHookVDotNetCore">
       <HintPath>..\CommunityScriptHookVDotNetCore\bin\x64\Release\net11.0\CommunityScriptHookVDotNetCore.dll</HintPath>
     </Reference>
-    <Reference Include="ScriptHookInput">
-      <HintPath>..\ScriptHookInput\bin\x64\Release\net11.0\ScriptHookInput.dll</HintPath>
-    </Reference>
   </ItemGroup>
+  <Target Name="PostBuild" AfterTargets="PostBuildEvent">
+    <Exec Command="copy /Y &quot;$(TargetPath)&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V\extensions\$(TargetFileName)&quot; || exit /b 1&#xA;copy /Y &quot;$(TargetPath)&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V Enhanced\extensions\$(TargetFileName)&quot; || exit /b 1" />
+  </Target>
 </Project>

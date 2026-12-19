@@ -1,6 +1,9 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+
 using CommunityScriptHookVDotNetCore.Source;
+[assembly: InternalsVisibleTo("StandardGameOperations")]
 
 [assembly: AssemblyMetadata("CSHVDNC.Role", "RuntimeExtension")]
 [assembly: AssemblyMetadata("CSHVDNC.Id", "LocalNativeMemories")]
@@ -9,7 +12,7 @@ using CommunityScriptHookVDotNetCore.Source;
     "LocalNativeMemories.Source.LocalNativeMemoriesExtension")]
 [assembly: AssemblyMetadata(
     "CSHVDNC.Provides",
-    "memory.local;memory.entity.pools;memory.entity.identity;memory.ped;memory.vehicle")]
+    "memory.local;memory.entity.pools;memory.entity.identity;memory.entity.address")]
 [assembly: AssemblyMetadata(
     "CSHVDNC.Requires",
     "host.game-thread.function;host.game-thread.function.guarded")]
@@ -17,11 +20,13 @@ using CommunityScriptHookVDotNetCore.Source;
 namespace LocalNativeMemories.Source;
 
 internal sealed class LocalNativeMemoriesExtension :
-    IScript4RuntimeExtension, IRuntimeExtensionAdmissionProbe
+    IScript4RuntimeExtension, IRuntimeExtensionAdmissionProbe, IRuntimeExtensionCapabilityProbe,
+    IRuntimeDiagnosticOnlyExtension, IRuntimeQuiescenceParticipant
 {
     private LocalMemoryService? _memory;
     private EntityPools? _pools;
     private PoolAdmission? _admission;
+    private RuntimeFileLog? _log;
 
     public Task InitializeAsync(
         RuntimeExtensionContext context,
@@ -36,44 +41,74 @@ internal sealed class LocalNativeMemoriesExtension :
                 "LocalNativeMemories is already initialized.");
         }
 
+        OpenLog(context);
+
         LocalGameEdition edition = LocalProcess.ResolveEdition();
         GameMemoryProfile profile = GameMemoryProfile.Resolve(edition);
         IGameThreadFunctionTransport gameThread =
             context.Services.GetRequired<IGameThreadFunctionTransport>();
         LocalMemoryService memory = new();
         EntityAddressResolver addressResolver = new(memory, profile);
-        PoolBackendResolver poolBackends = new(memory, profile);
         PoolVerification poolVerification = new(memory, profile);
+        PoolBackendResolver poolBackends = new(memory, profile, poolVerification);
         EntityPools pools = new(
             memory,
             poolBackends,
             poolVerification,
             gameThread);
-        PedMemory peds = new(profile, memory, addressResolver);
-        VehicleMemory vehicles = new(profile, memory, addressResolver);
 
+        context.Services.TryGet<IGameThreadReferenceTransport>(out var referencesTransport);
+        context.Services.RegisterRuntimeOnly<ILocalEntityReferences>(new EntityReferences(memory, profile, addressResolver, referencesTransport));
         context.Services.RegisterRuntimeOnly<ILocalMemory>(memory);
         context.Services.RegisterRuntimeOnly<ILocalEntityPools>(pools);
         context.Services.RegisterRuntimeOnly<ILocalEntityIdentity>(pools);
-        context.Services.RegisterRuntimeOnly<IPedLocalMemory>(peds);
-        context.Services.RegisterRuntimeOnly<IVehicleLocalMemory>(vehicles);
+        context.Services.RegisterRuntimeOnly<ILocalEntityAddress>(addressResolver);
 
         _memory = memory;
         _pools = pools;
-        IRuntimeInformationSink information =
-            context.Services.GetRequired<IRuntimeInformationSink>();
         _admission = new PoolAdmission(
             pools,
-            information,
+            addressResolver,
+            _log,
             context.Services.GetRequired<IRuntimeDiagnosticSink>());
         return Task.CompletedTask;
+    }
+
+    private void OpenLog(RuntimeExtensionContext context)
+    {
+        const string source = "LocalNativeMemories";
+        string directory = context.ExtensionsDirectory;
+        try
+        {
+            RuntimeIniResult settings = RuntimeIni.LoadOrCreate(
+                Path.Combine(directory, source + ".ini"),
+                [new("LogEnabled", "true", RuntimeIni.NormalizeBoolean)]);
+            _log = RuntimeFileLog.Open(source, Path.Combine(directory, source + ".log"),
+                settings.GetBoolean("LogEnabled"));
+            if (RuntimeFileLog.IsAvailable && !_log.IsOpen)
+                context.Services.GetRequired<IRuntimeWarningSink>().Warning(
+                    "Could not open the LocalNativeMemories diagnostic log.", source);
+        }
+        catch (Exception exception)
+        {
+            context.Services.GetRequired<IRuntimeWarningSink>().Warning(
+                $"LocalNativeMemories logging configuration failed: {exception.Message}", source);
+        }
     }
 
     public bool AdvanceAdmissionFrame(RuntimeExtensionFrameContext context) =>
         _admission?.Advance(context.HostFrameIndex) ?? false;
 
+    public bool IsDiagnosticOnly => _admission?.IsDiagnosticOnly == true;
+    public bool IsCapabilityAvailable(string capability) => _admission?.IsAdmitted == true;
+
     public void AdvanceHostFrame(RuntimeExtensionFrameContext context)
     {
+        if (IsDiagnosticOnly)
+        {
+            _admission?.AdvanceDiagnostics();
+            return;
+        }
         EntityPools? pools = _pools;
         if (pools is not null && pools.HasPendingWork)
         {
@@ -81,12 +116,15 @@ internal sealed class LocalNativeMemoriesExtension :
         }
     }
 
-    public Task ShutdownAsync()
+    public Task QuiesceAsync() => _admission?.QuiesceAsync() ?? Task.CompletedTask;
+
+    public async Task ShutdownAsync()
     {
+        await QuiesceAsync().ConfigureAwait(false);
         _admission = null;
         _pools = null;
         _memory = null;
-        return Task.CompletedTask;
+        Interlocked.Exchange(ref _log, null)?.Dispose();
     }
 }
 

@@ -25,7 +25,7 @@ type Script4ReloadExtension() =
                 invalidOp "Script4Reload is already initialized."
 
             let config, diagnostic =
-                ReloadConfiguration.loadOrCreate context.ExtensionsDirectory
+                ReloadConfiguration.loadOrCreate context.ExtensionsDirectory (ReloadConfiguration.inputExists context.ExtensionsDirectory)
             let diagnostics =
                 context.Services.GetRequired<IRuntimeDiagnosticSink>()
             let log =
@@ -81,6 +81,9 @@ type Script4ReloadExtension() =
                     match lifecycle with
                     | Some value -> value.RequestExplicitRestart(targetPackages)
                     | None -> false)
+
+    interface IRuntimeReloadFrameParticipant with
+        member this.AdvanceReloadFrame(context) = this.AdvanceCore(context)
 
     interface IScript4RuntimeExtension with
         member this.InitializeAsync(context, cancellationToken) =

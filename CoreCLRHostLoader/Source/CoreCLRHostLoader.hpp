@@ -7,6 +7,8 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include "IniEngine.hpp"
+#include "../../GenericFileOperations/Source/Contracts.hpp"
 
 #include <array>
 #include <cstddef>
@@ -32,11 +34,138 @@ namespace CoreCLRHostLoader
     template <typename T>
     using HostResult = std::expected<T, std::wstring>;
 
-    enum class LogLevel
+    using LogLevel = GenericFileOperations::Severity;
+    using LogResult = GenericFileOperations::Status;
+    using LogRecord = GenericFileOperations::Record;
+    using LogStatus = GenericFileOperations::LogStatus;
+    using LogMode = GenericFileOperations::LogMode;
+
+    struct LogRequest final
     {
-        Information,
-        Warning,
-        Error
+        std::uint32_t Size = sizeof(LogRequest);
+        std::uint32_t Count{};
+        const wchar_t* Directory{};
+        const wchar_t* Source{};
+        const wchar_t* Section = L"";
+        IniEntryV1* Entries{};
+        std::uint64_t Sink{};
+        std::uint32_t Changed{};
+        LogResult Result = LogResult::Unavailable;
+    };
+
+    struct HostServices final
+    {
+        std::uint32_t Size = sizeof(HostServices);
+        std::uint32_t Version = 1;
+        std::uint32_t (WINAPI* IsAvailable)() noexcept{};
+        IniStatus (WINAPI* SyncIni)(IniRequestV1*) noexcept{};
+        IniStatus (WINAPI* OpenLog)(LogRequest*) noexcept{};
+        LogResult (WINAPI* PublishLog)(std::uint64_t, LogLevel, const wchar_t*, std::uint32_t,
+            std::uint64_t*) noexcept{};
+        GenericFileOperations::ReadFn ReadLog{};
+        GenericFileOperations::CloseFn CloseLog{};
+        GenericFileOperations::GetLogStatusFn GetLogStatus{};
+    };
+
+    static_assert(sizeof(LogRequest) == 56);
+    static_assert(sizeof(HostServices) == 64);
+    static_assert(offsetof(LogRequest, Sink) == 40);
+    static_assert(std::is_standard_layout_v<HostServices> && std::is_standard_layout_v<LogRequest>);
+
+    inline const HostServices* GetServices() noexcept
+    {
+        using Get = const HostServices* (WINAPI*)(std::uint32_t, std::uint32_t) noexcept;
+        const auto module = GetModuleHandleW(L"CoreCLRHostLoader.asi");
+        if (!module) return nullptr;
+        const auto get = reinterpret_cast<Get>(GetProcAddress(module, "CCHL_GetServices"));
+        constexpr HostServices expected{};
+        return get ? get(expected.Size, expected.Version) : nullptr;
+    }
+
+    enum class UserNotificationColor : std::uint32_t
+    {
+        Green, Blue, Purple, Yellow, Red, Orange, White
+    };
+
+    inline constexpr std::uint32_t UserNotificationCapacity = 361;
+
+    inline bool PostUserNotification(UserNotificationColor color, std::wstring_view message) noexcept
+    {
+        if (message.empty() || message.size() >= UserNotificationCapacity) return false;
+        using Post = std::uint32_t(WINAPI*)(std::uint32_t, const wchar_t*, std::uint32_t) noexcept;
+        const auto module = GetModuleHandleW(L"CoreCLRHostLoader.asi");
+        if (!module) return false;
+        const auto post = reinterpret_cast<Post>(GetProcAddress(module, "CCHL_PostUserNotification"));
+        return post && post(std::to_underlying(color), message.data(), static_cast<std::uint32_t>(message.size())) == 1;
+    }
+
+    inline LogResult SetLogMirror(std::uint64_t sink, bool enabled = true) noexcept
+    {
+        const auto module = GetModuleHandleW(L"CoreCLRHostLoader.asi");
+        const auto set = module ? reinterpret_cast<GenericFileOperations::SetMirrorFn>(
+            GetProcAddress(module, "CCHL_SetLogMirror")) : nullptr;
+        return set ? set(sink, enabled ? 1u : 0u) : LogResult::Unavailable;
+    }
+
+    inline LogResult FlushLog(std::uint64_t sink) noexcept
+    {
+        const auto module = GetModuleHandleW(L"CoreCLRHostLoader.asi");
+        const auto flush = module ? reinterpret_cast<GenericFileOperations::FlushFn>(
+            GetProcAddress(module, "CCHL_FlushFileLog")) : nullptr;
+        return flush ? flush(sink) : LogResult::Unavailable;
+    }
+
+    class ToolLog final
+    {
+    public:
+        ToolLog() noexcept = default;
+        ToolLog(const ToolLog&) = delete;
+        ToolLog& operator=(const ToolLog&) = delete;
+        ~ToolLog() { Close(); }
+
+        IniStatus Open(const wchar_t* source) noexcept
+        {
+            LogRequest request{};
+            request.Source = source;
+            return Open(request);
+        }
+        IniStatus Open(LogRequest& request) noexcept
+        {
+            if (_sink) return IniStatus::Busy;
+            _services = GetServices();
+            if (!_services) return IniStatus::Unavailable;
+            const auto status = _services->OpenLog(&request);
+            if (status == IniStatus::Success) _sink = request.Sink;
+            return status;
+        }
+        bool Available() const noexcept { return _sink && _services->IsAvailable(); }
+        LogResult Write(LogLevel level, std::wstring_view text) const noexcept
+        {
+            if (!Available()) return LogResult::Unavailable;
+            if (text.size() > UINT32_MAX) return LogResult::CapacityExceeded;
+            return _services->PublishLog(_sink, level, text.data(), static_cast<std::uint32_t>(text.size()), nullptr);
+        }
+        template<typename Factory>
+        LogResult WriteLazy(LogLevel level, Factory&& message) const noexcept
+        {
+            if (!Available()) return LogResult::Unavailable;
+            try { return Write(level, std::forward<Factory>(message)()); }
+            catch (...) { return LogResult::Unavailable; }
+        }
+        LogResult Mirror(bool enabled = true) const noexcept
+        { return Available() ? SetLogMirror(_sink, enabled) : LogResult::Unavailable; }
+        LogResult Query(LogStatus& value) const noexcept
+        {
+            return Available() ? _services->GetLogStatus(_sink, &value) : LogResult::Unavailable;
+        }
+        LogResult Close() noexcept
+        {
+            return _sink ? _services->CloseLog(std::exchange(_sink, 0)) : LogResult::Success;
+        }
+
+    private:
+        const HostServices* _services{};
+        std::uint64_t _sink{};
     };
 
     enum class SessionState : std::uint32_t
@@ -46,7 +175,8 @@ namespace CoreCLRHostLoader
         Running,
         Stopping,
         Stopped,
-        Faulted
+        Faulted,
+        Abandoned
     };
 
     enum class HostCapability : std::uint64_t
@@ -55,7 +185,8 @@ namespace CoreCLRHostLoader
         NativeBridge = 1ull << 1,
         CooperativeShutdown = 1ull << 2,
         GameThreadFunctionBridge = 1ull << 3,
-        GameThreadGuardedFunctionBridge = 1ull << 4
+        GameThreadGuardedFunctionBridge = 1ull << 4,
+        GameThreadReferenceBridge = 1ull << 5
     };
 
     [[nodiscard]]
@@ -85,7 +216,9 @@ namespace CoreCLRHostLoader
     {
         ScriptNative = 0,
         Int32FunctionOnePointer = 1,
-        Int32FunctionOneGuardedObjectPointer = 2
+        Int32FunctionOneGuardedObjectPointer = 2,
+        BindNativeResult = 3,
+        ResolveBoundNative = 4
     };
 
     struct HostPaths final
@@ -93,7 +226,6 @@ namespace CoreCLRHostLoader
         std::filesystem::path Module;
         std::filesystem::path Directory;
         std::filesystem::path Configuration;
-        std::filesystem::path Log;
     };
 
     enum class RuntimeChannel : std::uint8_t
@@ -106,6 +238,7 @@ namespace CoreCLRHostLoader
     {
         RuntimeChannel Channel = RuntimeChannel::Release;
         std::wstring BrainAssembly;
+        std::wstring BrainAssemblySetting;
         bool LogEnabled = true;
     };
 
@@ -154,7 +287,8 @@ namespace CoreCLRHostLoader
             HostCapability::NativeBridge |
             HostCapability::CooperativeShutdown |
             HostCapability::GameThreadFunctionBridge |
-            HostCapability::GameThreadGuardedFunctionBridge);
+            HostCapability::GameThreadGuardedFunctionBridge |
+            HostCapability::GameThreadReferenceBridge);
         HANDLE ReadyEvent = nullptr;
         HANDLE FrameRequestedEvent = nullptr;
         HANDLE FrameCompletedEvent = nullptr;
@@ -186,11 +320,14 @@ namespace CoreCLRHostLoader
     static_assert(offsetof(BrainRunRequest, NativeCall) == 72);
     static_assert(offsetof(BrainRunRequest, PerformanceFrequency) == 80);
 
+    [[nodiscard]] std::optional<std::wstring> DecodeUtf8(std::string_view bytes);
+
     [[nodiscard]]
     HostResult<HostState> InitializeHostState(HMODULE module) noexcept;
 
-    [[nodiscard]]
-    HostResult<void> SaveHostConfiguration(const HostState& state) noexcept;
+    bool ServicesReady() noexcept;
+    void ShutdownHostFiles() noexcept;
+    const HostServices& ServiceTable() noexcept;
 
     [[nodiscard]]
     HostResult<bool> CacheManagedBrainSelection(
@@ -200,12 +337,24 @@ namespace CoreCLRHostLoader
     [[nodiscard]]
     HostResult<bool> CacheRuntimeChannelSelection(
         const std::filesystem::path& configurationPath,
+        RuntimeChannel expected,
         RuntimeChannel channel) noexcept;
 
-    void WriteLog(LogLevel level, std::wstring_view message) noexcept;
+    bool LoggingAvailable() noexcept;
+    void SubmitLog(LogLevel level, std::wstring_view message) noexcept;
+    bool HostAcceptingWork() noexcept;
+    void RevokeHostAuthority() noexcept;
+    void RunHost(HMODULE module) noexcept;
+    void RegisterScript(HMODULE module, void (*entry)());
+    void UnregisterScript(HMODULE module);
+    void YieldScript();
+    void RenderHudOverlay() noexcept;
+    void ExecuteNative(NativeCallMailbox& request) noexcept;
+
+#define CCHL_LOG(level, message) do { if (::CoreCLRHostLoader::LoggingAvailable()) { try { ::CoreCLRHostLoader::SubmitLog((level), (message)); } catch (...) {} } } while (false)
 
     [[nodiscard]]
-    HostResult<std::optional<ManagedBrain>> DiscoverManagedBrain(
+    HostResult<ManagedBrain> DiscoverManagedBrain(
         const HostState& state) noexcept;
 
     [[nodiscard]]

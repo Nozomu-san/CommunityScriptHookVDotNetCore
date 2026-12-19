@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
+using CommunityScriptHookVDotNetCore.Source;
 using Alloc8orStandardNatives.Source;
 
 namespace StandardGameOperations.Source;
@@ -10,13 +12,20 @@ internal sealed class NativeBindings
     private readonly ulong _getLastDamageBone;
     private readonly ulong _getAmmoInClip;
     private readonly ulong _getNearbyPeds;
+    private readonly IStandardNatives _natives;
+    private readonly IManualNativeInvoker _manual;
+    private readonly INativeSequence _sequence;
 
     internal NativeBindings(
         IStandardNatives natives,
-        IKnownNativeInvoker known)
+        IKnownNativeInvoker known,
+        IManualNativeInvoker manual, INativeSequence sequence)
     {
         ArgumentNullException.ThrowIfNull(natives);
         _known = known ?? throw new ArgumentNullException(nameof(known));
+        _natives = natives;
+        _manual = manual ?? throw new ArgumentNullException(nameof(manual));
+        _sequence = sequence ?? throw new ArgumentNullException(nameof(sequence));
         _getLastImpact = ResolveCallable(
             natives.Catalog,
             _known,
@@ -159,6 +168,25 @@ internal sealed class NativeBindings
         }
 
         return [.. result];
+    }
+
+
+    internal bool TryGetSafePedPosition(Vector3 origin, bool onlyOnPavement,
+        int flags, out Vector3 position)
+    {
+        position = default;
+        if (!IsFinite(origin)) return false;
+        ulong hash = ResolveCallable(_natives.Catalog, _known, "GET_SAFE_COORD_FOR_PED");
+        KnownNativeVector3Output output = new();
+        KnownNativeArgument[] args =
+        [
+            KnownNativeArgument.Float32(origin.X), KnownNativeArgument.Float32(origin.Y),
+            KnownNativeArgument.Float32(origin.Z), KnownNativeArgument.Boolean(onlyOnPavement),
+            KnownNativeArgument.Vector3Output(output), KnownNativeArgument.Int32(flags)
+        ];
+        if (!_known.Invoke(hash, args).AsBoolean() || !IsFinite(output.Value)) return false;
+        position = output.Value;
+        return true;
     }
 
     private static ulong ResolveCallable(

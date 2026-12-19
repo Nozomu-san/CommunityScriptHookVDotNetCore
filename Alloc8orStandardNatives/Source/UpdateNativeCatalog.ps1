@@ -226,11 +226,30 @@ public static class CatalogCompiler
 
         RequireFile(legacyPath);
         RequireFile(enhancedPath);
+        byte[] sourceFingerprint = ComputeSourceFingerprint(legacyPath, enhancedPath);
+        if (File.Exists(dataPath) && File.Exists(standardPath))
+        {
+            try
+            {
+                CatalogImage existing = ReadGeneratedCatalog(dataPath);
+                if (existing.FormatVersion == FormatVersion &&
+                    existing.SourceFingerprint.Equals(Convert.ToHexString(sourceFingerprint), StringComparison.Ordinal))
+                {
+                    ValidateCatalog(existing.Records);
+                    AssertEquivalent(ReadAndMerge(legacyPath, enhancedPath), existing.Records);
+                    EnsureInputUnchanged(legacyPath, enhancedPath, sourceFingerprint);
+                    string generatedSource = RenderStandardNatives(existing.Records);
+                    bool changed = WriteAtomic(standardPath, generatedSource);
+                    Console.WriteLine($"NativeCatalogData.cs unchanged; StandardNatives.cs {(changed ? "updated" : "unchanged")}.");
+                    PrintProofSamples(existing.Records);
+                    return 0;
+                }
+            }
+            catch (InvalidDataException)
+            {
+            }
+        }
         List<NativeRecord> records = ReadAndMerge(legacyPath, enhancedPath);
-
-        byte[] sourceFingerprint = ComputeSourceFingerprint(
-            legacyPath,
-            enhancedPath);
         CatalogBuild catalog = BuildCatalog(records, sourceFingerprint);
 
         CatalogImage roundTrip = DecodeCatalog(
@@ -244,6 +263,7 @@ public static class CatalogCompiler
         AssertEquivalent(records, renderedRoundTrip.Records);
 
         string standardSource = RenderStandardNatives(records);
+        EnsureInputUnchanged(legacyPath, enhancedPath, sourceFingerprint);
         bool dataChanged = WriteAtomic(dataPath, dataSource);
         bool standardChanged = WriteAtomic(standardPath, standardSource);
 
@@ -256,6 +276,12 @@ public static class CatalogCompiler
             $"{CountGeneratedMethods(records)} generated public methods.");
         PrintProofSamples(records);
         return 0;
+    }
+
+    private static void EnsureInputUnchanged(string legacyPath, string enhancedPath, byte[] fingerprint)
+    {
+        if (!ComputeSourceFingerprint(legacyPath, enhancedPath).AsSpan().SequenceEqual(fingerprint))
+            throw new IOException("Catalog inputs changed during generation.");
     }
 
     private static void RequireFile(string path)
@@ -1158,13 +1184,16 @@ public static class CatalogCompiler
             .AppendLine("public static partial class StandardNatives")
             .AppendLine("{");
 
+        bool emitted = false;
         foreach (NativeRecord record in records)
         {
             foreach (GeneratedMethod method in GetGeneratedMethods(record))
             {
                 RenderGeneratedMethod(builder, record, method);
+                emitted = true;
             }
         }
+        if (emitted) builder.Length -= Environment.NewLine.Length;
         builder.AppendLine("}")
             .AppendLine()
             .AppendLine("#pragma warning restore IDE1006");
@@ -1350,7 +1379,8 @@ public static class CatalogCompiler
     {
         byte[] updated = Utf8.GetBytes(content);
         if (File.Exists(path) &&
-            File.ReadAllBytes(path).AsSpan().SequenceEqual(updated))
+            File.ReadAllText(path, Utf8).ReplaceLineEndings("\n").Equals(
+                content.ReplaceLineEndings("\n"), StringComparison.Ordinal))
         {
             return false;
         }
@@ -1620,49 +1650,43 @@ public static class CatalogCompiler
 }
 '@
 
+if (-not [string]::IsNullOrWhiteSpace($InspectName) -and
+    -not [string]::IsNullOrWhiteSpace($InspectHash)) {
+    throw 'Specify either -InspectName or -InspectHash, not both.'
+}
+
+$tempDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ('ASN-' + [Guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $tempDirectory
 try {
-    if (-not [string]::IsNullOrWhiteSpace($InspectName) -and
-        -not [string]::IsNullOrWhiteSpace($InspectHash)) {
-        throw 'Specify either -InspectName or -InspectHash, not both.'
-    }
-
-    $typeName = 'Alloc8orStandardNatives.CatalogTool.CatalogCompiler'
-    if ($null -eq ($typeName -as [type])) {
-        $compilerOptions = @(
-            '/langversion:preview',
-            '/nullable:enable',
-            '/optimize+',
-            '/checked+',
-            '/warnaserror+'
-        )
-
-        $arguments = @{
-            TypeDefinition = $compilerSource
-            Language = 'CSharp'
-            CompilerOptions = $compilerOptions
-            ErrorAction = 'Stop'
-        }
-
-        $referenceDirectory = Join-Path $PSHOME 'ref'
-        if (Test-Path -LiteralPath $referenceDirectory -PathType Container) {
-            $references = @(
-                Get-ChildItem -LiteralPath $referenceDirectory -Filter '*.dll' -File |
-                    ForEach-Object { $_.FullName }
-            )
-            if ($references.Count -gt 0) {
-                $arguments.ReferencedAssemblies = $references
-            }
-        }
-        Add-Type @arguments
-    }
-
-    [Alloc8orStandardNatives.CatalogTool.CatalogCompiler]::Run(
-        $PSScriptRoot,
-        $InspectName,
-        $InspectHash,
-        $VerifyOnly.IsPresent
-    ) | Out-Null
+    $project = @'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <LangVersion>15.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <CheckForOverflowUnderflow>true</CheckForOverflowUnderflow>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>
+'@
+    $program = @'
+internal static class Entry
+{
+    private static int Main(string[] args) =>
+        Alloc8orStandardNatives.CatalogTool.CatalogCompiler.Run(
+            args[0], args[1].Length == 5 ? null : args[1][5..],
+            args[2].Length == 5 ? null : args[2][5..],
+            bool.Parse(args[3]));
+}
+'@
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText((Join-Path $tempDirectory 'CatalogTool.csproj'), $project, $utf8)
+    [System.IO.File]::WriteAllText((Join-Path $tempDirectory 'CatalogCompiler.cs'), $compilerSource, $utf8)
+    [System.IO.File]::WriteAllText((Join-Path $tempDirectory 'Program.cs'), $program, $utf8)
+    & dotnet run --project (Join-Path $tempDirectory 'CatalogTool.csproj') --configuration Release -- $PSScriptRoot ("name=$InspectName") ("hash=$InspectHash") ($VerifyOnly.IsPresent.ToString())
+    if ($LASTEXITCODE -ne 0) { throw "Catalog generator failed with exit code $LASTEXITCODE." }
 }
 finally {
-    Pause
+    Remove-Item -LiteralPath $tempDirectory -Recurse -Force
 }

@@ -27,27 +27,7 @@ internal static class NativeAbi
     internal const uint BridgeCapabilityEventGatedDynamicCorrelation = 1u << 21;
     internal const uint RequiredBridgeCapabilities =
         BridgeCapabilityCatalogIdentity |
-        BridgeCapabilityRuntimeEventVirtualLayout |
-        BridgeCapabilityLocatorDiagnostics |
-        BridgeCapabilityDispatchCalleeDiagnostics |
-        BridgeCapabilityDispatchTopologyDiagnostics |
-        BridgeCapabilityDispatchForwardDiagnostics |
-        BridgeCapabilityEventConsumerDiagnostics |
-        BridgeCapabilityLeafConsumerRecovery |
-        BridgeCapabilityEventConsumerTailChain |
-        BridgeCapabilityIndirectTailResolution |
-        BridgeCapabilityRegisterTailResolution |
-        BridgeCapabilityMemoryTailResolution |
-        BridgeCapabilityFanoutDiagnostics |
-        BridgeCapabilityVirtualSlotDiagnostics |
-        BridgeCapabilityTailSlotDiagnostics |
-        BridgeCapabilityConvergedDiagnostics |
-        BridgeCapabilityVirtualSemanticDiagnostics |
-        BridgeCapabilityVirtualInputDiagnostics |
-        BridgeCapabilityAllInDiagnostics |
-        BridgeCapabilityDynamicGroundTruth |
-        BridgeCapabilityDynamicPathAbi |
-        BridgeCapabilityEventGatedDynamicCorrelation;
+        BridgeCapabilityRuntimeEventVirtualLayout;
     internal const int RecordSize = 1048;
     internal const int ArgumentCapacity = 48;
     internal const int ProbeCapacity = 576;

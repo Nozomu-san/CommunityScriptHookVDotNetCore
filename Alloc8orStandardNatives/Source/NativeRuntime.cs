@@ -259,9 +259,15 @@ public interface INativeCatalog
         [NotNullWhen(true)] out NativeDescriptor? descriptor);
 }
 
-public sealed class KnownNativeInt32Output
+public sealed class KnownNativeInt32Output(int initialValue)
 {
-    public int Value { get; internal set; }
+    public KnownNativeInt32Output() : this(0)
+    {
+    }
+
+    public int InitialValue { get; } = initialValue;
+    public int Value { get; internal set; } = initialValue;
+    public bool Changed => Value != InitialValue;
 }
 
 public sealed class KnownNativeInt32BufferOutput
@@ -935,7 +941,7 @@ internal sealed class Int32OutputBinding(
     internal override int ByteSize => sizeof(int);
 
     internal override void Initialize(nint address) =>
-        Marshal.WriteInt32(address, 0);
+        Marshal.WriteInt32(address, _output.InitialValue);
 
     internal override void Capture(nint address) =>
         _output.Value = Marshal.ReadInt32(address);
@@ -1042,7 +1048,12 @@ internal readonly struct NativeArgument
     internal static NativeArgument Float32<T>(T value)
         where T : INumberBase<T>
     {
-        float normalized = float.CreateChecked(value);
+        if (!T.IsFinite(value))
+            throw new ArgumentOutOfRangeException(nameof(value), "A GTA Float32 argument must be finite.");
+
+        float normalized = value is decimal exact
+            ? (float)decimal.Round(exact, 3, MidpointRounding.AwayFromZero)
+            : float.CreateChecked(Math.Round(double.CreateChecked(value), 3, MidpointRounding.AwayFromZero));
         if (!float.IsFinite(normalized))
         {
             throw new ArgumentOutOfRangeException(
@@ -1354,10 +1365,15 @@ internal sealed class NativeGateway(
                 _ => 1
             };
 
-            RawNativeCallResult result = transport.Invoke(
-                descriptor.Hash,
-                rawArguments,
-                resultCount);
+            RawNativeCallResult result;
+            if (ScriptResourceContext.Owner is { } owner && descriptor.Name is
+                "CREATE_PED" or "CREATE_VEHICLE" or "CREATE_OBJECT" or "CREATE_OBJECT_NO_OFFSET")
+            {
+                if (owner is not IScriptResourceCreation creation)
+                    return Failure(NativeExecutionStatus.NativeAdmissionUnavailable);
+                result = creation.CreateEntity(descriptor.Name, descriptor.Hash, rawArguments);
+            }
+            else result = transport.Invoke(descriptor.Hash, rawArguments, resultCount);
 
             if (result.Status is RawNativeCallStatus.Success &&
                 outputAllocations is not null)

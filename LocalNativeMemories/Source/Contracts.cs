@@ -87,13 +87,11 @@ public readonly record struct EntityPoolsSnapshot(
         Peds.UnresolvedCount + Vehicles.UnresolvedCount + Objects.UnresolvedCount;
 }
 
-public readonly record struct PedLocalInvincibilityState(
-    bool PureInvincibility,
-    bool ReactionInvincibility);
-
 public interface ILocalMemory
 {
     LocalDataResult<nint> FindPattern(string expression);
+
+    LocalDataResult<nint[]> FindPatterns(string expression, int maximumMatches);
 
     LocalDataResult<nint> ResolveRipRelative(
         nint instruction,
@@ -112,6 +110,8 @@ public interface ILocalMemory
     LocalDataStatus WriteUInt32(nint address, uint value);
     LocalDataResult<ulong> ReadUInt64(nint address);
     LocalDataResult<int> ReadInt32(nint address);
+    LocalDataResult<int> ReadScriptGlobalInt32(int index);
+    LocalDataStatus TryReplaceScriptGlobalInt32(int index, int expected, int replacement);
     LocalDataResult<nint> ReadPointer(nint address);
     LocalDataResult<float> ReadSingle(nint address);
     LocalDataStatus WriteSingle(nint address, float value);
@@ -155,16 +155,22 @@ public interface ILocalEntityIdentity
     LocalEntityIdentityStatistics Statistics { get; }
 }
 
-public interface IPedLocalMemory
+public interface ILocalEntityIdentityNotifications
 {
-    LocalDataResult<PedLocalInvincibilityState> ReadInvincibility(
-        int pedHandle);
-    LocalDataStatus SetReactionInvincibility(int pedHandle, bool value);
+    event Action? IdentityChanged;
 }
 
-public interface IVehicleLocalMemory
+public interface ILocalEntityAddress
 {
-    LocalDataStatus SetTailBoomHealth(
-        int vehicleHandle,
-        float health);
+    LocalDataResult<nint> Resolve(int handle);
+}
+
+public interface ILocalEntityReferences
+{
+    bool IsAvailable { get; }
+    CommunityScriptHookVDotNetCore.Source.GameThreadReferenceResult Create(
+        ulong hash, IReadOnlyList<ulong> arguments, nint slot);
+    CommunityScriptHookVDotNetCore.Source.GameThreadReferenceResult Resolve(
+        ulong hash, int handle, nint slot,
+        CommunityScriptHookVDotNetCore.Source.GameThreadReferenceOperation operation, ulong rejectPredicate);
 }

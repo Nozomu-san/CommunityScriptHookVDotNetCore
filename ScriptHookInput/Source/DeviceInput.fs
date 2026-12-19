@@ -74,17 +74,30 @@ module private NativeDeviceInput =
     [<DllImport("xinput9_1_0.dll", EntryPoint = "XInputGetState", ExactSpelling = true)>]
     extern uint32 XInputGetState910(uint32 userIndex, XInputState& state)
 
+    [<DllImport("user32.dll", ExactSpelling = true)>]
+    extern int16 GetKeyState(int virtualKey)
+
+    [<DllImport("user32.dll", ExactSpelling = true)>]
+    extern nativeint GetKeyboardLayout(uint32 thread)
+
+    [<DllImport("user32.dll", EntryPoint = "MapVirtualKeyExW", ExactSpelling = true)>]
+    extern uint32 MapVirtualKeyEx(uint32 code, uint32 mapType, nativeint layout)
+
+    [<DllImport("user32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)>]
+    extern int ToUnicodeEx(uint32 key, uint32 scan, byte[] keyboard, [<Out>] char[] text, int capacity, uint32 flags, nativeint layout)
+
     let isKeyDown virtualKey =
         (int (GetAsyncKeyState virtualKey) &&& 0x8000) <> 0
 
-    let isCurrentProcessForeground() =
+    let foregroundThread() =
         let window = GetForegroundWindow()
-        if window = 0n then
-            false
+        if window = 0n then 0u
         else
             let mutable processId = 0u
-            GetWindowThreadProcessId(window, &processId) |> ignore
-            processId = GetCurrentProcessId()
+            let thread = GetWindowThreadProcessId(window, &processId)
+            if processId = GetCurrentProcessId() then thread else 0u
+
+    let isCurrentProcessForeground() = foregroundThread() <> 0u
 
     let tryGetControllerState index =
         let mutable state = XInputState()
@@ -104,6 +117,35 @@ module private NativeDeviceInput =
             with
             | :? DllNotFoundException
             | :? EntryPointNotFoundException -> ValueNone
+
+[<AbstractClass; Sealed>]
+type KeyboardTextInput private () =
+    static member IsForeground() = NativeDeviceInput.isCurrentProcessForeground()
+
+    static member Capture(keyboard: byte array) =
+        ArgumentNullException.ThrowIfNull(keyboard)
+        if keyboard.Length <> 256 then invalidArg (nameof keyboard) "A keyboard snapshot requires 256 entries."
+        let thread = NativeDeviceInput.foregroundThread()
+        if thread = 0u then 0n
+        else
+            keyboard[0] <- 0uy
+            for key in 1 .. 255 do
+                keyboard[key] <- if NativeDeviceInput.isKeyDown key then 0x80uy else 0uy
+            for key in [|0x14; 0x90; 0x91|] do
+                keyboard[key] <- keyboard[key] ||| byte (int (NativeDeviceInput.GetKeyState key) &&& 1)
+            if NativeDeviceInput.foregroundThread() <> thread then
+                Array.Clear(keyboard)
+                0n
+            else NativeDeviceInput.GetKeyboardLayout(thread)
+
+    static member Translate(key: int, keyboard: byte array, text: char array, layout: nativeint) =
+        ArgumentNullException.ThrowIfNull(keyboard)
+        ArgumentNullException.ThrowIfNull(text)
+        if keyboard.Length <> 256 || text.Length = 0 || key < 1 || key > 255 || layout = 0n then 0
+        elif NativeDeviceInput.foregroundThread() = 0u then 0
+        else
+            let scan = NativeDeviceInput.MapVirtualKeyEx(uint32 key, 0u, layout)
+            NativeDeviceInput.ToUnicodeEx(uint32 key, scan, keyboard, text, text.Length, 4u, layout)
 
 [<Sealed>]
 type internal DeviceInputReader() =

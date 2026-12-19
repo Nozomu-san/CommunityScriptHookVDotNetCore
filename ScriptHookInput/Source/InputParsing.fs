@@ -190,6 +190,17 @@ module private BindingSyntax =
             | "ESC" -> "Escape"
             | "RETURN" -> "Enter"
             | "CTRL" -> "Control"
+            | "LCTRL" | "LCONTROL" -> "LeftControl"
+            | "RCTRL" | "RCONTROL" -> "RightControl"
+            | "LALT" -> "LeftAlt"
+            | "RALT" -> "RightAlt"
+            | "LSHIFT" -> "LeftShift"
+            | "RSHIFT" -> "RightShift"
+            | "PGUP" | "PAGE UP" | "PRIOR" -> "PageUp"
+            | "PGDN" | "PAGE DOWN" | "NEXT" -> "PageDown"
+            | "BS" | "BACK" -> "Backspace"
+            | "DEL" -> "Delete"
+            | "INS" -> "Insert"
             | value when value.Length = 1 && value[0] >= '0' && value[0] <= '9' ->
                 "D" + value
             | _ -> name
@@ -379,6 +390,11 @@ type InputBindingCodec private () =
 
         let values = tokens |> Array.map BindingSyntax.parse
         System.Array.AsReadOnly(values) :> IReadOnlyList<InputBinding>
+
+    static member ParseChord(text: string) : IReadOnlyList<InputBinding> =
+        if String.IsNullOrWhiteSpace text then
+            raise (FormatException("An input chord cannot be empty."))
+        InputBindingCodec.ParseMany(text.Replace('+', ','))
 
     static member Format(binding: InputBinding) = BindingSyntax.format binding
 

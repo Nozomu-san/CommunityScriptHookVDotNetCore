@@ -7,15 +7,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cwctype>
 #include <exception>
-#include <limits>
+#include <format>
+#include <memory>
 #include <map>
 #include <span>
 #include <utility>
 #include <vector>
-
-#pragma comment(lib, "Rometadata.lib")
 
 namespace CoreCLRHostLoader
 {
@@ -30,43 +28,13 @@ namespace CoreCLRHostLoader
         constexpr std::wstring_view EntryMethodKey =
             L"CCHL.EntryMethod";
 
-        template <typename T>
-        class ComOwner final
+        struct ReleaseInterface final
         {
-        public:
-            explicit ComOwner(T* value = nullptr) noexcept
-                : m_value(value)
-            {
-            }
-
-            ~ComOwner()
-            {
-                if (m_value != nullptr)
-                {
-                    m_value->Release();
-                }
-            }
-
-            ComOwner(const ComOwner&) = delete;
-            ComOwner& operator=(const ComOwner&) = delete;
-            ComOwner(ComOwner&&) = delete;
-            ComOwner& operator=(ComOwner&&) = delete;
-
-            [[nodiscard]]
-            T* Get() const noexcept
-            {
-                return m_value;
-            }
-
-            [[nodiscard]]
-            T* operator->() const noexcept
-            {
-                return m_value;
-            }
-
-        private:
-            T* m_value;
+            void operator()(IUnknown* value) const noexcept { value->Release(); }
         };
+
+        template <typename T>
+        using ComOwner = std::unique_ptr<T, ReleaseInterface>;
 
         class MetadataEnumeration final
         {
@@ -134,48 +102,13 @@ namespace CoreCLRHostLoader
                     return false;
                 }
 
-                std::uint32_t length = 0;
-                if (!ReadCompressedUInt(length) ||
-                    m_offset > m_bytes.size() ||
-                    length > m_bytes.size() - m_offset ||
-                    length > static_cast<std::uint32_t>(
-                        (std::numeric_limits<int>::max)()))
-                {
+                std::uint32_t length{};
+                if (!ReadCompressedUInt(length) || length > m_bytes.size() - m_offset)
                     return false;
-                }
-
-                if (length == 0)
-                {
-                    value.clear();
-                    return true;
-                }
-
-                const int required = MultiByteToWideChar(
-                    CP_UTF8,
-                    MB_ERR_INVALID_CHARS,
-                    reinterpret_cast<const char*>(
-                        m_bytes.data() + m_offset),
-                    static_cast<int>(length),
-                    nullptr,
-                    0);
-                if (required <= 0)
-                {
-                    return false;
-                }
-
-                value.assign(static_cast<std::size_t>(required), L'\0');
-                if (MultiByteToWideChar(
-                        CP_UTF8,
-                        MB_ERR_INVALID_CHARS,
-                        reinterpret_cast<const char*>(
-                            m_bytes.data() + m_offset),
-                        static_cast<int>(length),
-                        value.data(),
-                        required) != required)
-                {
-                    return false;
-                }
-
+                const auto segment = m_bytes.subspan(m_offset, length);
+                auto decoded = DecodeUtf8({reinterpret_cast<const char*>(segment.data()), segment.size()});
+                if (!decoded) return false;
+                value = std::move(*decoded);
                 m_offset += length;
                 return true;
             }
@@ -243,17 +176,9 @@ namespace CoreCLRHostLoader
             std::map<std::wstring, std::wstring, std::less<>>;
 
         [[nodiscard]]
-        bool IsDllPath(const std::filesystem::path& path) noexcept
+        bool IsDllPath(const std::filesystem::path& path)
         {
-            std::wstring extension = path.extension().wstring();
-            std::ranges::transform(
-                extension,
-                extension.begin(),
-                [](wchar_t character)
-                {
-                    return std::towlower(character);
-                });
-            return extension == L".dll";
+            return CompareStringOrdinal(path.extension().c_str(), -1, L".dll", -1, TRUE) == CSTR_EQUAL;
         }
 
         [[nodiscard]]
@@ -421,43 +346,36 @@ namespace CoreCLRHostLoader
             return found == values.end() ? nullptr : &found->second;
         }
 
-        [[nodiscard]]
-        HostResult<std::optional<ManagedBrain>> InspectCandidate(
-            const std::filesystem::path& path)
+        struct DiscoveryStats final
         {
-            void* rawDispenser = nullptr;
-            HRESULT status = MetaDataGetDispenser(
-                CLSID_CorMetaDataDispenser,
-                IID_IMetaDataDispenser,
-                &rawDispenser);
-            if (FAILED(status) || rawDispenser == nullptr)
-            {
-                return std::unexpected(
-                    L"Windows metadata services could not be initialized.");
-            }
-            ComOwner dispenser(
-                static_cast<IMetaDataDispenser*>(rawDispenser));
+            std::size_t Files{};
+            std::size_t Assemblies{};
+            std::size_t Rejected{};
+        };
 
-            IUnknown* rawScope = nullptr;
-            const std::wstring pathText = path.wstring();
-            status = dispenser->OpenScope(
-                pathText.c_str(),
-                0,
-                IID_IMetaDataImport,
-                &rawScope);
-            if (FAILED(status) || rawScope == nullptr)
+        [[nodiscard]]
+        HostResult<std::optional<ManagedBrain>> InspectCandidate(IMetaDataDispenser& dispenser,
+            const std::filesystem::path& path, DiscoveryStats& stats, bool configured)
+        {
+            ++stats.Files;
+            IUnknown* rawScope{};
+            auto status = dispenser.OpenScope(path.c_str(), 0, IID_IMetaDataImport, &rawScope);
+            if (FAILED(status) || !rawScope)
             {
-                return std::optional<ManagedBrain>{};
+                if (configured)
+                    return std::unexpected(std::format(L"Cannot open metadata for {} (HRESULT 0x{:08X}).",
+                        path.filename().wstring(), static_cast<std::uint32_t>(status)));
+                return std::nullopt;
             }
-            ComOwner scope(rawScope);
+            ComOwner<IUnknown> scope(rawScope);
 
             void* rawImport = nullptr;
             status = scope->QueryInterface(IID_IMetaDataImport, &rawImport);
             if (FAILED(status) || rawImport == nullptr)
             {
-                return std::optional<ManagedBrain>{};
+                return std::nullopt;
             }
-            ComOwner metadata(static_cast<IMetaDataImport*>(rawImport));
+            ComOwner<IMetaDataImport> metadata(static_cast<IMetaDataImport*>(rawImport));
 
             void* rawAssemblyImport = nullptr;
             status = scope->QueryInterface(
@@ -465,20 +383,21 @@ namespace CoreCLRHostLoader
                 &rawAssemblyImport);
             if (FAILED(status) || rawAssemblyImport == nullptr)
             {
-                return std::optional<ManagedBrain>{};
+                return std::nullopt;
             }
-            ComOwner assemblyMetadata(
+            ComOwner<IMetaDataAssemblyImport> assemblyMetadata(
                 static_cast<IMetaDataAssemblyImport*>(rawAssemblyImport));
 
             mdAssembly assemblyToken = mdAssemblyNil;
             status = assemblyMetadata->GetAssemblyFromScope(&assemblyToken);
             if (FAILED(status) || assemblyToken == mdAssemblyNil)
             {
-                return std::optional<ManagedBrain>{};
+                return std::nullopt;
             }
 
+            ++stats.Assemblies;
             auto values = ReadAssemblyMetadata(
-                metadata.Get(),
+                metadata.get(),
                 assemblyToken,
                 path);
             if (!values)
@@ -489,7 +408,7 @@ namespace CoreCLRHostLoader
             const std::wstring* role = FindValue(*values, RoleKey);
             if (role == nullptr || *role != L"ManagedBrain")
             {
-                return std::optional<ManagedBrain>{};
+                return std::nullopt;
             }
 
             const std::wstring* contractId =
@@ -525,7 +444,7 @@ namespace CoreCLRHostLoader
             brain.AssemblyName = path.stem().wstring();
             brain.EntryType = *entryType;
             brain.EntryMethod = *entryMethod;
-            return std::optional<ManagedBrain>(std::move(brain));
+            return brain;
         }
 
         [[nodiscard]]
@@ -545,113 +464,86 @@ namespace CoreCLRHostLoader
         }
     }
 
-    HostResult<std::optional<ManagedBrain>> DiscoverManagedBrain(
-        const HostState& state) noexcept
+    HostResult<ManagedBrain> DiscoverManagedBrain(const HostState& state) noexcept
     {
         try
         {
+            if (!HostAcceptingWork()) return std::unexpected(L"Host authority was revoked.");
+            void* rawDispenser{};
+            const auto status = MetaDataGetDispenser(
+                CLSID_CorMetaDataDispenser, IID_IMetaDataDispenser, &rawDispenser);
+            if (FAILED(status) || !rawDispenser)
+                return std::unexpected(std::format(L"Windows metadata services unavailable (HRESULT 0x{:08X}).",
+                    static_cast<std::uint32_t>(status)));
+            ComOwner<IMetaDataDispenser> dispenser(static_cast<IMetaDataDispenser*>(rawDispenser));
+            const auto& directory = state.Paths.Directory;
+            DiscoveryStats stats{};
+            std::wstring inspectedName;
             if (!state.Configuration.BrainAssembly.empty())
             {
-                const std::filesystem::path configured =
-                    state.Paths.Directory /
-                    (state.Configuration.BrainAssembly + L".dll");
-                auto inspected = InspectCandidate(configured);
-                if (!inspected)
+                const auto name = state.Configuration.BrainAssembly + L".dll";
+                const auto path = directory / name;
+                std::error_code error;
+                if (std::filesystem::is_regular_file(path, error))
                 {
-                    WriteLog(LogLevel::Warning, inspected.error());
+                    inspectedName = name;
+                    auto result = InspectCandidate(*dispenser, path, stats, true);
+                    if (!result)
+                    {
+                        ++stats.Rejected;
+                        CCHL_LOG(LogLevel::Warning, result.error());
+                    }
+                    else if (*result) return std::move(**result);
+                    else CCHL_LOG(LogLevel::Warning, L"No managed brain declaration in " + name + L".");
                 }
-                else if (*inspected)
-                {
-                    return inspected;
-                }
-                else
-                {
-                    WriteLog(
-                        LogLevel::Warning,
-                        L"The configured managed brain is missing or no longer "
-                        L"declares the required contract. Discovery will run again.");
-                }
+                else CCHL_LOG(LogLevel::Warning, L"Configured brain DLL missing or inaccessible: " + path.wstring());
             }
 
             std::vector<ManagedBrain> candidates;
             std::error_code error;
-            for (const auto& entry : std::filesystem::directory_iterator(
-                     state.Paths.Directory,
-                     std::filesystem::directory_options::skip_permission_denied,
-                     error))
+            std::filesystem::directory_iterator current(directory, error);
+            const std::filesystem::directory_iterator end;
+            for (; !error && current != end; current.increment(error))
             {
-                if (error)
+                if (!HostAcceptingWork()) return std::unexpected(L"Host authority was revoked.");
+                const auto& path = current->path();
+                if (!IsDllPath(path)) continue;
+                if (!inspectedName.empty() && CompareStringOrdinal(path.filename().c_str(), -1,
+                    inspectedName.c_str(), -1, TRUE) == CSTR_EQUAL) continue;
+                std::error_code fileError;
+                if (!current->is_regular_file(fileError))
                 {
-                    break;
-                }
-                if (!entry.is_regular_file(error) ||
-                    !IsDllPath(entry.path()))
-                {
+                    if (fileError) CCHL_LOG(LogLevel::Warning, L"Cannot inspect DLL: " + path.filename().wstring());
                     continue;
                 }
-
-                auto inspected = InspectCandidate(entry.path());
-                if (!inspected)
+                auto result = InspectCandidate(*dispenser, path, stats, false);
+                if (!result)
                 {
-                    WriteLog(LogLevel::Warning, inspected.error());
-                    continue;
+                    ++stats.Rejected;
+                    CCHL_LOG(LogLevel::Warning, result.error());
                 }
-                if (*inspected)
-                {
-                    candidates.push_back(std::move(**inspected));
-                }
+                else if (*result) candidates.push_back(std::move(**result));
             }
-
             if (error)
-            {
-                return std::unexpected(
-                    L"The host directory could not be scanned for a managed brain.");
-            }
+                return std::unexpected(std::format(L"Cannot scan {} for a managed brain (error {}).",
+                    directory.wstring(), error.value()));
             if (candidates.empty())
-            {
-                return std::optional<ManagedBrain>{};
-            }
-            if (candidates.size() != 1)
-            {
-                return std::unexpected(
-                    L"More than one compatible managed brain was found: " +
-                    JoinCandidateNames(
-                        std::span<const ManagedBrain>(candidates)) +
-                    L". Select one with [Brain] Assembly in "
-                    L"CoreCLRHostLoader.ini.");
-            }
-            return std::optional<ManagedBrain>(
-                std::move(candidates.front()));
+                return std::unexpected(std::format(
+                    L"No compatible managed brain was found. Directory: {}. DLLs checked: {}. "
+                    L"Managed assemblies: {}. Inspection errors: {}. "
+                    L"Place the managed brain DLL and its matching .runtimeconfig.json beside the host ASI.",
+                    directory.wstring(), stats.Files, stats.Assemblies, stats.Rejected));
+            if (candidates.size() > 1)
+                return std::unexpected(std::format(
+                    L"More than one compatible managed brain was found: {}. "
+                    L"Select one with [Brain] Assembly in CoreCLRHostLoader.ini.",
+                    JoinCandidateNames(candidates)));
+            return std::move(candidates.front());
         }
         catch (const std::exception& exception)
         {
-            const int required = MultiByteToWideChar(
-                CP_UTF8,
-                0,
-                exception.what(),
-                -1,
-                nullptr,
-                0);
-            std::wstring message;
-            if (required > 1)
-            {
-                std::wstring buffer(
-                    static_cast<std::size_t>(required),
-                    L'\0');
-                if (MultiByteToWideChar(
-                        CP_UTF8,
-                        0,
-                        exception.what(),
-                        -1,
-                        buffer.data(),
-                        required) == required)
-                {
-                    buffer.pop_back();
-                    message = std::move(buffer);
-                }
-            }
-            return std::unexpected(
-                L"Managed-brain discovery failed: " + message);
+            return std::unexpected(L"Managed-brain discovery failed: " +
+                DecodeUtf8(exception.what()).value_or(L"Invalid diagnostic text."));
         }
         catch (...)
         {

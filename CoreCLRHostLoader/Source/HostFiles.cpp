@@ -1,1021 +1,430 @@
 #include "CoreCLRHostLoader.hpp"
-
+#include "IniEngine.hpp"
+#include "../../GenericFileOperations/Source/Client.hpp"
+#include <atomic>
 #include <algorithm>
-#include <chrono>
-#include <cwchar>
-#include <ctime>
-#include <cwctype>
-#include <exception>
-#include <fstream>
-#include <mutex>
-#include <optional>
-#include <sstream>
-#include <utility>
+#include <format>
+#include <span>
+#include <vector>
 
 namespace CoreCLRHostLoader
 {
     namespace
     {
-        struct ParsedConfiguration final
+        GenericFileOperations::Client Logger;
+        HMODULE HostModule{};
+        std::atomic<std::uint64_t> LogSink{};
+        std::atomic<bool> GfoPresent{};
+        std::atomic<bool> Ready{};
+
+        constexpr const wchar_t* Channels[]{L"Release", L"Preview"};
+        constexpr const wchar_t* Booleans[]{L"true", L"false"};
+
+        std::uint32_t WINAPI ValidateAssembly(const wchar_t* text) noexcept
         {
-            HostConfiguration Value;
-            bool IsValid = false;
-            bool NeedsRewrite = false;
-        };
-
-        enum class ConfigurationSection
-        {
-            None,
-            Runtime,
-            Brain,
-            Unknown
-        };
-
-        std::mutex g_logMutex;
-        std::ofstream g_log;
-
-        [[nodiscard]]
-        std::wstring Trim(std::wstring value)
-        {
-            const auto isSpace = [](wchar_t character)
-            {
-                return std::iswspace(character) != 0;
-            };
-
-            value.erase(
-                value.begin(),
-                std::ranges::find_if_not(value, isSpace));
-            value.erase(
-                std::ranges::find_if_not(
-                    value.rbegin(),
-                    value.rend(),
-                    isSpace).base(),
-                value.end());
-            return value;
+            std::wstring_view value(text);
+            if (value.empty()) return 1;
+            if (value.size() >= 4 && CompareStringOrdinal(value.data() + value.size() - 4, 4, L".dll", 4, TRUE) == CSTR_EQUAL)
+                value.remove_suffix(4);
+            if (value.empty() || value == L"." || value == L".." || value.size() > 240 || value.back() == L' ' || value.back() == L'.') return 0;
+            return value.find_first_of(L"<>:\"/\\|?*") == std::wstring_view::npos &&
+                std::ranges::none_of(value, [](wchar_t ch) { return ch < 32; });
         }
 
-        [[nodiscard]]
-        bool EqualsIgnoreCase(
-            std::wstring_view left,
-            std::wstring_view right) noexcept
-        {
-            return std::ranges::equal(
-                left,
-                right,
-                [](wchar_t leftCharacter, wchar_t rightCharacter)
-                {
-                    return std::towlower(leftCharacter) ==
-                        std::towlower(rightCharacter);
-                });
-        }
-
-        [[nodiscard]]
-        bool EndsWithIgnoreCase(
-            std::wstring_view value,
-            std::wstring_view suffix) noexcept
-        {
-            return std::ranges::ends_with(
-                value,
-                suffix,
-                [](wchar_t leftCharacter, wchar_t rightCharacter)
-                {
-                    return std::towlower(leftCharacter) ==
-                        std::towlower(rightCharacter);
-                });
-        }
-
-        [[nodiscard]]
-        bool IsSimpleAssemblyName(std::wstring_view value) noexcept
-        {
-            if (value.empty() || value == L"." || value == L".." ||
-                value.size() > 240 || value.back() == L' ' || value.back() == L'.')
-            {
-                return false;
-            }
-
-            constexpr std::wstring_view Invalid = L"<>:\"/\\|?*";
-            return std::ranges::none_of(value, [](wchar_t character)
-            {
-                return character < 0x20;
-            }) && value.find_first_of(Invalid) == std::wstring_view::npos;
-        }
-
-        [[nodiscard]]
-        std::string WideToUtf8(std::wstring_view value)
-        {
-            if (value.empty())
-            {
-                return {};
-            }
-
-            const int required = WideCharToMultiByte(
-                CP_UTF8,
-                WC_ERR_INVALID_CHARS,
-                value.data(),
-                static_cast<int>(value.size()),
-                nullptr,
-                0,
-                nullptr,
-                nullptr);
-            if (required <= 0)
-            {
-                return {};
-            }
-
-            std::string result(static_cast<std::size_t>(required), '\0');
-            if (WideCharToMultiByte(
-                    CP_UTF8,
-                    WC_ERR_INVALID_CHARS,
-                    value.data(),
-                    static_cast<int>(value.size()),
-                    result.data(),
-                    required,
-                    nullptr,
-                    nullptr) != required)
-            {
-                return {};
-            }
-            return result;
-        }
-
-        [[nodiscard]]
-        std::wstring Utf8ToWide(std::string_view value)
-        {
-            if (value.empty())
-            {
-                return {};
-            }
-
-            const int required = MultiByteToWideChar(
-                CP_UTF8,
-                MB_ERR_INVALID_CHARS,
-                value.data(),
-                static_cast<int>(value.size()),
-                nullptr,
-                0);
-            if (required <= 0)
-            {
-                return {};
-            }
-
-            std::wstring result(static_cast<std::size_t>(required), L'\0');
-            if (MultiByteToWideChar(
-                    CP_UTF8,
-                    MB_ERR_INVALID_CHARS,
-                    value.data(),
-                    static_cast<int>(value.size()),
-                    result.data(),
-                    required) != required)
-            {
-                return {};
-            }
-            return result;
-        }
-
-        [[nodiscard]]
-        std::wstring LogLevelName(LogLevel level)
-        {
-            switch (level)
-            {
-            case LogLevel::Information:
-                return L"Information";
-            case LogLevel::Warning:
-                return L"Warning";
-            case LogLevel::Error:
-                return L"Error";
-            }
-            return L"Unknown";
-        }
-
-        [[nodiscard]]
-        std::wstring Timestamp()
-        {
-            using namespace std::chrono;
-
-            const system_clock::time_point now = system_clock::now();
-            const auto millisecondsPart =
-                duration_cast<milliseconds>(now.time_since_epoch()) % 1000;
-            const std::time_t time = system_clock::to_time_t(now);
-
-            std::tm local{};
-            localtime_s(&local, &time);
-
-            wchar_t buffer[32]{};
-            swprintf_s(
-                buffer,
-                L"%02d:%02d:%02d:%03lld",
-                local.tm_hour,
-                local.tm_min,
-                local.tm_sec,
-                static_cast<long long>(millisecondsPart.count()));
-            return buffer;
-        }
-
-        [[nodiscard]]
         HostResult<std::filesystem::path> ModulePath(HMODULE module)
         {
             std::wstring buffer(512, L'\0');
-            for (;;)
+            while (buffer.size() <= 32768)
             {
-                const DWORD length = GetModuleFileNameW(
-                    module,
-                    buffer.data(),
-                    static_cast<DWORD>(buffer.size()));
-                if (length == 0)
-                {
-                    return std::unexpected(
-                        L"GetModuleFileNameW failed with error " +
-                        std::to_wstring(GetLastError()) + L".");
-                }
-
-                if (length < buffer.size() - 1)
-                {
-                    buffer.resize(length);
-                    return std::filesystem::path(std::move(buffer));
-                }
-
-                if (buffer.size() >= 32768)
-                {
-                    return std::unexpected(
-                        L"The CoreCLRHostLoader module path is too long.");
-                }
-                buffer.resize(buffer.size() * 2);
+                const DWORD size = GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
+                if (!size) return std::unexpected(L"Host module path unavailable.");
+                if (size < buffer.size()) { buffer.resize(size); return std::filesystem::path(std::move(buffer)); }
+                if (buffer.size() == 32768) break;
+                buffer.resize(std::min<std::size_t>(buffer.size() * 2, 32768));
             }
+            return std::unexpected(L"Host module path is too long.");
         }
 
-        [[nodiscard]]
-        HostResult<void> OpenLog(const std::filesystem::path& path)
+        void NotifyNativeTools(const std::filesystem::path& directory, const char* callback, bool requireReady) noexcept
         {
-            std::scoped_lock lock(g_logMutex);
-            g_log.close();
-            g_log.clear();
-            g_log.open(path, std::ios::binary | std::ios::trunc);
-            if (!g_log.is_open())
+            try
             {
-                return std::unexpected(
-                    L"CoreCLRHostLoader.log could not be created.");
-            }
-            return {};
-        }
-
-        void CloseLog() noexcept
-        {
-            std::scoped_lock lock(g_logMutex);
-            g_log.close();
-            g_log.clear();
-        }
-
-        [[nodiscard]]
-        HostResult<std::string> ReadUtf8File(const std::filesystem::path& path)
-        {
-            std::ifstream stream(path, std::ios::binary);
-            if (!stream.is_open())
-            {
-                return std::unexpected(L"The file could not be opened.");
-            }
-
-            std::ostringstream content;
-            content << stream.rdbuf();
-            if (!stream.good() && !stream.eof())
-            {
-                return std::unexpected(L"The file could not be read.");
-            }
-            return content.str();
-        }
-
-        [[nodiscard]]
-        HostResult<void> WriteUtf8Atomically(
-            const std::filesystem::path& destination,
-            std::string_view content)
-        {
-            std::filesystem::path temporary = destination;
-            temporary += L".tmp";
-            const std::wstring temporaryText = temporary.wstring();
-            const std::wstring destinationText = destination.wstring();
-            DeleteFileW(temporaryText.c_str());
-
-            HANDLE file = CreateFileW(
-                temporaryText.c_str(),
-                GENERIC_WRITE,
-                0,
-                nullptr,
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
-                nullptr);
-            if (file == INVALID_HANDLE_VALUE)
-            {
-                return std::unexpected(
-                    L"The temporary file could not be created.");
-            }
-
-            bool success = true;
-            std::size_t offset = 0;
-            while (offset < content.size())
-            {
-                const std::size_t remaining = content.size() - offset;
-                const DWORD requested = static_cast<DWORD>(
-                    (std::min<std::size_t>)(remaining, MAXDWORD));
-                DWORD written = 0;
-                if (WriteFile(
-                        file,
-                        content.data() + offset,
-                        requested,
-                        &written,
-                        nullptr) == FALSE ||
-                    written == 0)
+                using HostCallback = void (WINAPI*)() noexcept;
+                std::error_code error;
+                for (std::filesystem::directory_iterator entry(directory, error), end;
+                    !error && entry != end && (!requireReady || ServicesReady()); entry.increment(error))
                 {
-                    success = false;
-                    break;
-                }
-                offset += written;
-            }
-
-            if (success)
-            {
-                success = FlushFileBuffers(file) != FALSE;
-            }
-            CloseHandle(file);
-
-            if (!success)
-            {
-                DeleteFileW(temporaryText.c_str());
-                return std::unexpected(
-                    L"The temporary file could not be written.");
-            }
-
-            if (MoveFileExW(
-                    temporaryText.c_str(),
-                    destinationText.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == FALSE)
-            {
-                DeleteFileW(temporaryText.c_str());
-                return std::unexpected(
-                    L"The destination file could not be replaced.");
-            }
-            return {};
-        }
-
-        [[nodiscard]]
-        std::optional<std::wstring> HideIniComments(
-            std::wstring_view original)
-        {
-            std::wstring visible(original);
-            if (!visible.empty() && visible.front() == 0xFEFF)
-            {
-                visible.front() = L' ';
-            }
-            bool blockComment = false;
-            bool lineComment = false;
-            for (std::size_t i = 0; i < original.size();)
-            {
-                const wchar_t current = original[i];
-                const wchar_t next = i + 1 < original.size()
-                    ? original[i + 1] : L'\0';
-                if (lineComment)
-                {
-                    if (current == L'\r' || current == L'\n')
-                    {
-                        lineComment = false;
-                    }
-                    else
-                    {
-                        visible[i] = L' ';
-                        ++i;
+                    const auto& path = entry->path();
+                    if (CompareStringOrdinal(path.extension().c_str(), -1, L".asi", -1, TRUE) != CSTR_EQUAL)
                         continue;
-                    }
-                }
-                if (blockComment)
-                {
-                    if (current == L'*' && next == L'/')
+                    HMODULE module{};
+                    if (!GetModuleHandleExW(0, path.c_str(), &module)) continue;
+                    struct ModuleReference
                     {
-                        visible[i] = visible[i + 1] = L' ';
-                        i += 2;
-                        blockComment = false;
-                        continue;
-                    }
-                    if (current != L'\r' && current != L'\n')
-                    {
-                        visible[i] = L' ';
-                    }
-                    ++i;
-                    continue;
+                        HMODULE Value;
+                        ~ModuleReference() { FreeLibrary(Value); }
+                    } reference{module};
+                    if (module == HostModule) continue;
+                    const auto notify = reinterpret_cast<HostCallback>(GetProcAddress(module, callback));
+                    if (notify) notify();
                 }
-                if (current == L'/' && next == L'*')
-                {
-                    visible[i] = visible[i + 1] = L' ';
-                    i += 2;
-                    blockComment = true;
-                    continue;
-                }
-                if (current == L';' || current == L'#' ||
-                    (current == L'/' && next == L'/'))
-                {
-                    visible[i] = L' ';
-                    if (current == L'/')
-                    {
-                        visible[i + 1] = L' ';
-                        i += 2;
-                    }
-                    else
-                    {
-                        ++i;
-                    }
-                    lineComment = true;
-                    continue;
-                }
-                ++i;
             }
-            return blockComment ? std::nullopt :
-                std::optional<std::wstring>(std::move(visible));
+            catch (...) { }
         }
-        [[nodiscard]]
-        std::optional<std::pair<std::size_t, std::size_t>>
-        FindConfigurationValue(
-            std::wstring_view visible,
-            ConfigurationSection targetSection,
-            std::wstring_view targetKey)
+
+        IniStatus SyncSettings(const std::filesystem::path& path, IniEntryV1* entries, std::uint32_t count,
+            const wchar_t* section, bool& enabled, std::uint32_t& changed)
         {
-            ConfigurationSection section = ConfigurationSection::None;
-            std::optional<std::pair<std::size_t, std::size_t>> result;
-            std::size_t offset = 0;
-            while (offset < visible.size())
+            if (count >= MaximumIniEntries || (count && !entries) || !section) return IniStatus::InvalidSchema;
+            const bool present = GfoPresent.load(std::memory_order_acquire);
+            wchar_t output[8]{};
+            std::vector<IniEntryV1> schema;
+            schema.reserve(static_cast<std::size_t>(count) + static_cast<std::size_t>(present));
+            for (const auto& item : std::span<const IniEntryV1>(entries, count))
             {
-                const std::size_t end = visible.find_first_of(L"\r\n", offset);
-                const std::size_t lineEnd = end == std::wstring_view::npos
-                    ? visible.size() : end;
-                const std::wstring_view line = visible.substr(
-                    offset, lineEnd - offset);
-                const std::wstring trimmed = Trim(std::wstring(line));
-                if (trimmed.size() >= 2 && trimmed.front() == L'[' &&
-                    trimmed.back() == L']')
-                {
-                    const std::wstring name = Trim(
-                        trimmed.substr(1, trimmed.size() - 2));
-                    section = EqualsIgnoreCase(name, L"Brain")
-                        ? ConfigurationSection::Brain
-                        : EqualsIgnoreCase(name, L"Runtime")
-                            ? ConfigurationSection::Runtime
-                            : ConfigurationSection::Unknown;
-                }
-                else if (section == targetSection)
-                {
-                    const std::size_t separator = line.find(L'=');
-                    if (separator != std::wstring_view::npos &&
-                        EqualsIgnoreCase(
-                            Trim(std::wstring(line.substr(0, separator))),
-                            targetKey))
-                    {
-                        if (result)
-                        {
-                            return std::nullopt;
-                        }
-                        const std::wstring_view right = line.substr(separator + 1);
-                        const std::size_t first = right.find_first_not_of(
-                            L" \t\v\f\r\n");
-                        if (first == std::wstring_view::npos)
-                        {
-                            const std::size_t where = offset + separator + 1;
-                            result = std::pair(where, where);
-                        }
-                        else
-                        {
-                            const std::size_t last = right.find_last_not_of(
-                                L" \t\v\f\r\n");
-                            result = std::pair(
-                                offset + separator + 1 + first,
-                                offset + separator + 2 + last);
-                        }
-                    }
-                }
-                if (end == std::wstring_view::npos)
-                {
-                    break;
-                }
-                offset = end + 1;
-                if (visible[end] == L'\r' && offset < visible.size() &&
-                    visible[offset] == L'\n')
-                {
-                    ++offset;
-                }
+                if (!item.Key || !item.Section ||
+                    (CompareStringOrdinal(item.Key, -1, L"LogEnabled", -1, TRUE) == CSTR_EQUAL &&
+                    CompareStringOrdinal(item.Section, -1, section, -1, TRUE) == CSTR_EQUAL))
+                    return IniStatus::InvalidSchema;
+                schema.push_back(item);
+            }
+            if (present)
+            {
+                auto& flag = schema.emplace_back();
+                flag.Section = section;
+                flag.Key = L"LogEnabled";
+                flag.DefaultValue = L"true";
+                flag.Flags = IniCaseInsensitive | IniRequireRead;
+                flag.Choices = Booleans;
+                flag.ChoiceCount = std::size(Booleans);
+                flag.Output = output;
+                flag.OutputCapacity = std::size(output);
+            }
+            IniRequestV1 request{};
+            request.Path = path.c_str();
+            request.Entries = schema.data();
+            request.Count = static_cast<std::uint32_t>(schema.size());
+            const auto status = SyncIni(request, present ? nullptr : section);
+            changed = request.Changed;
+            enabled = present && std::wstring_view(output) == L"true";
+            return status;
+        }
+
+        LogResult OpenSink(const std::filesystem::path& directory, const wchar_t* source,
+            bool enabled, std::uint64_t& sink, bool mirror = false)
+        {
+            sink = 0;
+            if (!HostAcceptingWork() || !GfoPresent.load(std::memory_order_acquire)) return LogResult::Unavailable;
+            auto path = directory / (std::wstring(source) + L".log");
+            using Flags = GenericFileOperations::OpenFlags;
+            auto flags = enabled ? std::to_underlying(Flags::FileEnabled) |
+                std::to_underlying(Flags::ResetFile) : std::to_underlying(Flags::MemoryOnly);
+            if (mirror && Logger.MirrorAvailable()) flags |= std::to_underlying(Flags::MirrorEnabled);
+            const auto result = Logger.Functions().Open(source, path.c_str(), flags, &sink);
+            if (sink && !HostAcceptingWork())
+            {
+                Logger.Functions().Close(std::exchange(sink, 0));
+                return LogResult::Unavailable;
             }
             return result;
         }
 
-        [[nodiscard]]
-        ParsedConfiguration ParseConfiguration(std::string_view text)
+        IniStatus WINAPI OpenLog(LogRequest* request) noexcept
         {
-            ParsedConfiguration parsed{};
-            ConfigurationSection section = ConfigurationSection::None;
-            std::optional<RuntimeChannel> runtimeValue;
-            std::optional<bool> logValue;
-            std::optional<std::wstring> brainValue;
-            bool runtimeInvalid = false;
-            bool logInvalid = false;
-            bool brainInvalid = false;
-            bool structureInvalid = false;
-            bool seenRuntimeSection = false;
-            bool seenBrainSection = false;
-
-            std::wstring wide = Utf8ToWide(text);
-            if (wide.empty() && !text.empty())
+            if (!request || request->Size != sizeof(LogRequest)) return IniStatus::InvalidSchema;
+            request->Sink = 0;
+            request->Changed = 0;
+            request->Result = LogResult::Unavailable;
+            if (!ServicesReady()) return IniStatus::Unavailable;
+            try
             {
-                return parsed;
+                if (!request->Source) return IniStatus::InvalidSchema;
+                const std::wstring_view source(request->Source);
+                if (source.empty() || source.size() >= GenericFileOperations::SourceCapacity ||
+                    source.front() == L' ' || source.back() == L'.' || source.back() == L' ' ||
+                    source.find_first_of(L"<>:\"/\\|?*") != std::wstring_view::npos ||
+                    std::ranges::any_of(source, [](wchar_t c) { return c < 32; }))
+                    return IniStatus::InvalidSchema;
+                std::filesystem::path directory;
+                if (request->Directory) directory = std::filesystem::path(request->Directory).lexically_normal();
+                else
+                {
+                    const auto module = ModulePath(HostModule);
+                    if (!module) return IniStatus::Unavailable;
+                    directory = module->parent_path();
+                }
+                if (!directory.is_absolute()) return IniStatus::InvalidSchema;
+                bool enabled{};
+                auto path = directory / (std::wstring(source) + L".ini");
+                const auto status = SyncSettings(path, request->Entries, request->Count, request->Section,
+                    enabled, request->Changed);
+                if (status != IniStatus::Success) return status;
+                request->Result = OpenSink(directory, request->Source, enabled, request->Sink);
+                return IniStatus::Success;
             }
-            if (!wide.empty() && wide.front() == 0xFEFF)
-            {
-                wide.erase(wide.begin());
-            }
-
-            auto visible = HideIniComments(wide);
-            if (!visible)
-            {
-                return parsed;
-            }
-            std::wstringstream lines(*visible);
-            std::wstring line;
-            while (std::getline(lines, line))
-            {
-                if (!line.empty() && line.back() == L'\r')
-                {
-                    line.pop_back();
-                }
-                line = Trim(std::move(line));
-                if (line.empty() || line.front() == L';' || line.front() == L'#')
-                {
-                    continue;
-                }
-
-                if (line.size() >= 2 && line.front() == L'[' && line.back() == L']')
-                {
-                    const std::wstring name =
-                        Trim(line.substr(1, line.size() - 2));
-                    if (EqualsIgnoreCase(name, L"Runtime"))
-                    {
-                        structureInvalid |= seenRuntimeSection;
-                        seenRuntimeSection = true;
-                        section = ConfigurationSection::Runtime;
-                    }
-                    else if (EqualsIgnoreCase(name, L"Brain"))
-                    {
-                        structureInvalid |= seenBrainSection;
-                        seenBrainSection = true;
-                        section = ConfigurationSection::Brain;
-                    }
-                    else
-                    {
-                        structureInvalid = true;
-                        section = ConfigurationSection::Unknown;
-                    }
-                    continue;
-                }
-                if (line.front() == L'[' || line.back() == L']')
-                {
-                    structureInvalid = true;
-                    section = ConfigurationSection::Unknown;
-                    continue;
-                }
-
-                const std::size_t equals = line.find(L'=');
-                if (equals == std::wstring::npos || equals == 0 ||
-                    section == ConfigurationSection::None ||
-                    section == ConfigurationSection::Unknown)
-                {
-                    structureInvalid = true;
-                    continue;
-                }
-
-                const std::wstring key = Trim(line.substr(0, equals));
-                std::wstring value = Trim(line.substr(equals + 1));
-
-                if (section == ConfigurationSection::Runtime &&
-                    EqualsIgnoreCase(key, L"Channel"))
-                {
-                    if (runtimeValue || runtimeInvalid)
-                    {
-                        runtimeValue.reset();
-                        runtimeInvalid = true;
-                        continue;
-                    }
-                    if (EqualsIgnoreCase(value, L"Release"))
-                    {
-                        runtimeValue = RuntimeChannel::Release;
-                    }
-                    else if (EqualsIgnoreCase(value, L"Preview"))
-                    {
-                        runtimeValue = RuntimeChannel::Preview;
-                    }
-                    else
-                    {
-                        runtimeInvalid = true;
-                    }
-                    continue;
-                }
-
-                if (section == ConfigurationSection::Runtime &&
-                    EqualsIgnoreCase(key, L"LogEnabled"))
-                {
-                    if (logValue || logInvalid)
-                    {
-                        logValue.reset();
-                        logInvalid = true;
-                        continue;
-                    }
-                    if (EqualsIgnoreCase(value, L"true"))
-                    {
-                        logValue = true;
-                    }
-                    else if (EqualsIgnoreCase(value, L"false"))
-                    {
-                        logValue = false;
-                    }
-                    else
-                    {
-                        logInvalid = true;
-                    }
-                    continue;
-                }
-
-                if (section == ConfigurationSection::Brain &&
-                    EqualsIgnoreCase(key, L"Assembly"))
-                {
-                    if (brainValue || brainInvalid)
-                    {
-                        brainValue.reset();
-                        brainInvalid = true;
-                        continue;
-                    }
-                    if (EndsWithIgnoreCase(value, L".dll"))
-                    {
-                        value.resize(value.size() - 4);
-                    }
-                    if (!value.empty() && !IsSimpleAssemblyName(value))
-                    {
-                        brainInvalid = true;
-                        continue;
-                    }
-                    brainValue = std::move(value);
-                    continue;
-                }
-                structureInvalid = true;
-            }
-
-            parsed.Value.Channel = !runtimeInvalid && runtimeValue
-                ? *runtimeValue
-                : RuntimeChannel::Release;
-            parsed.Value.LogEnabled = !logInvalid && logValue
-                ? *logValue
-                : true;
-            parsed.Value.BrainAssembly = !brainInvalid && brainValue
-                ? std::move(*brainValue)
-                : std::wstring{};
-            parsed.NeedsRewrite =
-                structureInvalid ||
-                !seenRuntimeSection ||
-                !seenBrainSection ||
-                runtimeInvalid ||
-                logInvalid ||
-                brainInvalid ||
-                !runtimeValue ||
-                !logValue ||
-                !brainValue;
-            parsed.IsValid = true;
-            return parsed;
+            catch (...) { return IniStatus::Unavailable; }
         }
 
-        [[nodiscard]]
-        std::string RenderConfiguration(const HostConfiguration& configuration)
+        LogResult Publish(std::uint64_t sink, LogLevel level, const wchar_t* message,
+            std::uint32_t length, std::uint64_t* sequence) noexcept
         {
-            std::ostringstream output;
-            output
-                << "[Runtime]\r\n"
-                << "; Preview or Release.\r\n"
-                << "Channel="
-                << (configuration.Channel == RuntimeChannel::Preview
-                    ? "Preview"
-                    : "Release")
-                << "\r\n"
-                << "; If you wish to toggle your logs.\r\n"
-                << "LogEnabled="
-                << (configuration.LogEnabled ? "true" : "false")
-                << "\r\n"
-                << "[Brain]\r\n"
-                << "; Auto-generated a name if detected. Will use this on later boots.\r\n"
-                << "Assembly="
-                << WideToUtf8(configuration.BrainAssembly)
-                << "\r\n";
-            return output.str();
-        }
-
-    }
-
-    void WriteLog(LogLevel level, std::wstring_view message) noexcept
-    {
-        try
-        {
-            const std::wstring line =
-                L"[" + Timestamp() + L"] [" + LogLevelName(level) +
-                L"] " + std::wstring(message) + L"\r\n";
-            const std::string utf8 = WideToUtf8(line);
-
-            std::scoped_lock lock(g_logMutex);
-            if (g_log.is_open())
+            if (sequence) *sequence = 0;
+            if (!sink || !GfoPresent.load(std::memory_order_acquire)) return LogResult::Unavailable;
+            if (length && !message) return LogResult::InvalidArgument;
+            std::uint32_t offset = 0;
+            do
             {
-                g_log.write(
-                    utf8.data(),
-                    static_cast<std::streamsize>(utf8.size()));
-                g_log.flush();
-            }
+                auto count = std::min(length - offset, GenericFileOperations::MessageCapacity - 1);
+                if (count < length - offset && IS_HIGH_SURROGATE(message[offset + count - 1]) &&
+                    IS_LOW_SURROGATE(message[offset + count])) --count;
+                const auto status = Logger.Functions().Publish(sink, level, message ? message + offset : nullptr,
+                    count, 0, nullptr, 0, offset ? nullptr : sequence);
+                if (status != LogResult::Success) return status;
+                offset += count;
+            } while (offset < length);
+            return LogResult::Success;
         }
-        catch (...)
+
+        void MirrorNativeDiagnostic(LogLevel level, const wchar_t* message, std::uint32_t length) noexcept
         {
+            if (!message || !length || level == LogLevel::Information) return;
+            try
+            {
+                std::wstring text = level == LogLevel::Error ? L"[Error] " : L"[Warning] ";
+                auto count = std::min<std::size_t>(length, UserNotificationCapacity - 1 - text.size());
+                if (count < length && count && IS_HIGH_SURROGATE(message[count - 1])) --count;
+                text.append(message, count);
+                static_cast<void>(PostUserNotification(level == LogLevel::Error ?
+                    UserNotificationColor::Red : UserNotificationColor::Yellow, text));
+            }
+            catch (...) {}
+        }
+
+        LogResult WINAPI PublishLog(std::uint64_t sink, LogLevel level, const wchar_t* message,
+            std::uint32_t length, std::uint64_t* sequence) noexcept
+        {
+            if (sequence) *sequence = 0;
+            if (!ServicesReady()) return LogResult::Unavailable;
+            const auto status = Publish(sink, level, message, length, sequence);
+            if (status == LogResult::Success) MirrorNativeDiagnostic(level, message, length);
+            return status;
+        }
+
+        LogResult WINAPI ReadLog(std::uint64_t* cursor, LogRecord* record, std::uint64_t* lost) noexcept
+        {
+            if (!ServicesReady() || !GfoPresent.load(std::memory_order_acquire)) return LogResult::Unavailable;
+            return Logger.Functions().Read(cursor, record, lost);
+        }
+
+        LogResult WINAPI CloseLog(std::uint64_t sink) noexcept
+        {
+            if (!GfoPresent.load(std::memory_order_acquire)) return LogResult::Unavailable;
+            return Logger.Functions().Close(sink);
+        }
+
+        LogResult WINAPI QueryLog(std::uint64_t sink, LogStatus* status) noexcept
+        {
+            if (!ServicesReady() || !GfoPresent.load(std::memory_order_acquire)) return LogResult::Unavailable;
+            return Logger.Query(sink, status);
+        }
+
+        IniStatus WINAPI SyncRequest(IniRequestV1* request) noexcept
+        {
+            if (!request || request->Size != sizeof(IniRequestV1)) return IniStatus::InvalidSchema;
+            if (!ServicesReady()) return IniStatus::Unavailable;
+            return SyncIni(*request, GfoPresent.load(std::memory_order_acquire) ? nullptr : L"");
+        }
+
+        std::uint32_t WINAPI Available() noexcept { return ServicesReady() ? 1u : 0u; }
+
+        HostResult<bool> Configure(const std::filesystem::path& path, HostConfiguration& configuration,
+            const wchar_t* channelReplacement = nullptr, const wchar_t* brainReplacement = nullptr,
+            const wchar_t* expectedChannel = nullptr, const wchar_t* expectedBrain = nullptr)
+        {
+            wchar_t channel[16]{}, assembly[256]{};
+            IniEntryV1 entries[2]{};
+            auto& runtime = entries[0];
+            runtime.Flags = IniCaseInsensitive | IniRequireRead;
+            runtime.Section = L"Runtime"; runtime.Key = L"Channel"; runtime.DefaultValue = L"Release";
+            runtime.Choices = Channels; runtime.ChoiceCount = std::size(Channels);
+            runtime.Output = channel; runtime.OutputCapacity = std::size(channel); runtime.Replacement = channelReplacement;
+            runtime.ExpectedValue = expectedChannel;
+            auto& brain = entries[1];
+            brain.Flags = IniAllowEmpty | IniRequireRead | IniCaseInsensitive;
+            brain.Section = L"Brain"; brain.Key = L"Assembly"; brain.DefaultValue = L"";
+            brain.Output = assembly; brain.OutputCapacity = std::size(assembly); brain.Validator = &ValidateAssembly;
+            brain.Replacement = brainReplacement; brain.ExpectedValue = expectedBrain;
+            std::uint32_t changed{};
+            const auto status = SyncSettings(path, entries, std::size(entries), L"Runtime", configuration.LogEnabled, changed);
+            if (status != IniStatus::Success)
+                return std::unexpected(std::format(L"INI synchronization failed (status {}).", std::to_underlying(status)));
+            configuration.Channel = std::wstring_view(channel) == L"Preview" ? RuntimeChannel::Preview : RuntimeChannel::Release;
+            configuration.BrainAssemblySetting = assembly;
+            configuration.BrainAssembly = assembly;
+            auto& name = configuration.BrainAssembly;
+            if (name.size() >= 4 && CompareStringOrdinal(name.data() + name.size() - 4, 4, L".dll", 4, TRUE) == CSTR_EQUAL)
+                name.resize(name.size() - 4);
+            return changed != 0;
         }
     }
 
-    HostResult<void> SaveHostConfiguration(const HostState& state) noexcept
+    extern "C" __declspec(dllexport) std::uint32_t WINAPI CCHL_FileLogAvailable() noexcept
+    { return ServicesReady() && GfoPresent.load(std::memory_order_acquire) ? 1u : 0u; }
+
+    extern "C" __declspec(dllexport) LogResult WINAPI CCHL_OpenFileLog(const wchar_t* source,
+        const wchar_t* path, std::uint32_t flags, std::uint64_t* sink) noexcept
     {
-        try
+        if (!sink) return LogResult::InvalidArgument;
+        *sink = 0;
+        if (!CCHL_FileLogAvailable()) return LogResult::Unavailable;
+        if (!Logger.MirrorAvailable()) flags &= ~std::to_underlying(GenericFileOperations::OpenFlags::MirrorEnabled);
+        return Logger.Functions().Open(source, path, flags, sink);
+    }
+
+    extern "C" __declspec(dllexport) LogResult WINAPI CCHL_PublishFileLog(std::uint64_t sink,
+        LogLevel level, const wchar_t* text, std::uint32_t length, std::uint64_t* sequence) noexcept
+    {
+        if (!ServicesReady()) return LogResult::Unavailable;
+        return Publish(sink, level, text, length, sequence);
+    }
+
+    extern "C" __declspec(dllexport) LogResult WINAPI CCHL_ReadFileLog(std::uint64_t* cursor,
+        LogRecord* record, std::uint64_t* lost) noexcept
+    { return ReadLog(cursor, record, lost); }
+
+    extern "C" __declspec(dllexport) LogResult WINAPI CCHL_CloseFileLog(std::uint64_t sink) noexcept
+    { return CloseLog(sink); }
+
+    extern "C" __declspec(dllexport) LogResult WINAPI CCHL_GetFileLogStatus(std::uint64_t sink, LogStatus* status) noexcept
+    { return QueryLog(sink, status); }
+
+    extern "C" __declspec(dllexport) LogResult WINAPI CCHL_FlushFileLog(std::uint64_t sink) noexcept
+    { return GfoPresent.load(std::memory_order_acquire) ? Logger.Flush(sink) : LogResult::Unavailable; }
+
+    extern "C" __declspec(dllexport) LogResult WINAPI CCHL_SetLogMirror(std::uint64_t sink, std::uint32_t enabled) noexcept
+    { return CCHL_FileLogAvailable() ? Logger.SetMirror(sink, enabled) : LogResult::Unavailable; }
+
+    extern "C" __declspec(dllexport) LogResult WINAPI CCHL_SubscribeFileLog(HANDLE signal,
+        std::uint64_t* id, std::uint64_t* cursor, std::uint32_t replay) noexcept
+    { return CCHL_FileLogAvailable() ? Logger.Subscribe(signal, id, cursor, replay) : LogResult::Unavailable; }
+
+    extern "C" __declspec(dllexport) LogResult WINAPI CCHL_UnsubscribeFileLog(std::uint64_t id) noexcept
+    { return GfoPresent.load(std::memory_order_acquire) ? Logger.Unsubscribe(id) : LogResult::Unavailable; }
+
+    std::optional<std::wstring> DecodeUtf8(std::string_view bytes)
+    {
+        if (bytes.empty()) return std::wstring{};
+        if (!std::in_range<int>(bytes.size())) return std::nullopt;
+        const auto length = static_cast<int>(bytes.size());
+        std::wstring text;
+        text.resize_and_overwrite(bytes.size(), [&](wchar_t* output, std::size_t) noexcept
         {
-            return WriteUtf8Atomically(
-                state.Paths.Configuration,
-                RenderConfiguration(state.Configuration));
-        }
-        catch (...)
+            return static_cast<std::size_t>(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                bytes.data(), length, output, length));
+        });
+        if (text.empty()) return std::nullopt;
+        return text;
+    }
+
+    bool ServicesReady() noexcept
+    {
+        return Ready.load(std::memory_order_acquire) && HostAcceptingWork();
+    }
+
+    const HostServices& ServiceTable() noexcept
+    {
+        static constexpr HostServices services{sizeof(HostServices), 1, &Available, &SyncRequest, &OpenLog,
+            &PublishLog, &ReadLog, &CloseLog, &QueryLog};
+        return services;
+    }
+
+    bool LoggingAvailable() noexcept { return LogSink.load(std::memory_order_acquire) != 0; }
+
+    void SubmitLog(LogLevel level, std::wstring_view message) noexcept
+    {
+        const auto sink = LogSink.load(std::memory_order_acquire);
+        if (sink && message.size() <= UINT32_MAX)
         {
-            return std::unexpected(
-                L"An exception occurred while writing CoreCLRHostLoader.ini.");
+            const auto length = static_cast<std::uint32_t>(message.size());
+            if (Publish(sink, level, message.data(), length, nullptr) == LogResult::Success)
+                MirrorNativeDiagnostic(level, message.data(), length);
         }
     }
 
-    HostResult<bool> CacheManagedBrainSelection(
-        HostState& state,
-        std::wstring_view assemblyName) noexcept
+    void ShutdownHostFiles() noexcept
     {
-        try
+        if (Ready.exchange(false, std::memory_order_acq_rel))
         {
-            if (assemblyName.empty() ||
-                !IsSimpleAssemblyName(std::wstring(assemblyName)))
+            try
             {
-                return std::unexpected(
-                    L"The discovered managed brain assembly name is invalid.");
+                const auto module = ModulePath(HostModule);
+                if (module) NotifyNativeTools(module->parent_path(), "CCHL_OnHostStopping", false);
             }
-
-            if (!state.Configuration.BrainAssembly.empty() &&
-                EqualsIgnoreCase(
-                    state.Configuration.BrainAssembly,
-                    assemblyName))
-            {
-                return false;
-            }
-
-            auto source = ReadUtf8File(state.Paths.Configuration);
-            if (!source)
-            {
-                return std::unexpected(
-                    L"CoreCLRHostLoader.ini could not be read for Brain caching: " +
-                    source.error());
-            }
-            ParsedConfiguration parsed = ParseConfiguration(*source);
-            if (!parsed.IsValid || parsed.NeedsRewrite)
-            {
-                return std::unexpected(
-                    L"CoreCLRHostLoader.ini has invalid or missing settings and "
-                    L"must be normalized on the next startup.");
-            }
-            std::wstring original = Utf8ToWide(*source);
-            if (original.empty() && !source->empty())
-            {
-                return std::unexpected(
-                    L"CoreCLRHostLoader.ini contains invalid UTF-8.");
-            }
-            auto visible = HideIniComments(original);
-            if (!visible)
-            {
-                return std::unexpected(
-                    L"CoreCLRHostLoader.ini contains an unclosed block comment.");
-            }
-            auto span = FindConfigurationValue(
-                *visible,
-                ConfigurationSection::Brain,
-                L"Assembly");
-            if (!span)
-            {
-                return std::unexpected(
-                    L"CoreCLRHostLoader.ini has no unambiguous [Brain] Assembly setting.");
-            }
-            original.replace(
-                span->first,
-                span->second - span->first,
-                assemblyName);
-            const std::string content = WideToUtf8(original);
-            if (content.empty() && !original.empty())
-            {
-                return std::unexpected(
-                    L"The Brain configuration could not be encoded as UTF-8.");
-            }
-            auto saved = WriteUtf8Atomically(state.Paths.Configuration, content);
-            if (!saved)
-            {
-                return std::unexpected(
-                    L"CoreCLRHostLoader.ini could not cache the managed brain "
-                    L"selection: " + saved.error());
-            }
-            state.Configuration.BrainAssembly = std::wstring(assemblyName);
-            return true;
+            catch (...) { }
         }
-        catch (const std::exception& exception)
-        {
-            return std::unexpected(
-                L"Managed brain selection caching failed: " +
-                Utf8ToWide(exception.what()));
-        }
-        catch (...)
-        {
-            return std::unexpected(
-                L"Managed brain selection caching failed with an unknown exception.");
-        }
-    }
-
-    HostResult<bool> CacheRuntimeChannelSelection(
-        const std::filesystem::path& configurationPath,
-        RuntimeChannel channel) noexcept
-    {
-        try
-        {
-            auto source = ReadUtf8File(configurationPath);
-            if (!source)
-            {
-                return std::unexpected(
-                    L"CoreCLRHostLoader.ini could not be read for runtime channel caching: " +
-                    source.error());
-            }
-            ParsedConfiguration parsed = ParseConfiguration(*source);
-            if (!parsed.IsValid || parsed.NeedsRewrite)
-            {
-                return std::unexpected(
-                    L"CoreCLRHostLoader.ini changed or became invalid; "
-                    L"the runtime channel cannot be cached safely.");
-            }
-            if (parsed.Value.Channel == channel)
-            {
-                return false;
-            }
-
-            std::wstring original = Utf8ToWide(*source);
-            if (original.empty() && !source->empty())
-            {
-                return std::unexpected(
-                    L"CoreCLRHostLoader.ini contains invalid UTF-8.");
-            }
-            auto visible = HideIniComments(original);
-            if (!visible)
-            {
-                return std::unexpected(
-                    L"CoreCLRHostLoader.ini contains an unclosed block comment.");
-            }
-            auto span = FindConfigurationValue(
-                *visible,
-                ConfigurationSection::Runtime,
-                L"Channel");
-            if (!span)
-            {
-                return std::unexpected(
-                    L"CoreCLRHostLoader.ini has no unambiguous [Runtime] Channel setting.");
-            }
-
-            original.replace(
-                span->first,
-                span->second - span->first,
-                channel == RuntimeChannel::Preview ? L"Preview" : L"Release");
-            const std::string content = WideToUtf8(original);
-            if (content.empty() && !original.empty())
-            {
-                return std::unexpected(
-                    L"The runtime channel configuration could not be encoded as UTF-8.");
-            }
-            auto saved = WriteUtf8Atomically(configurationPath, content);
-            if (!saved)
-            {
-                return std::unexpected(
-                    L"CoreCLRHostLoader.ini could not cache the selected runtime channel: " +
-                    saved.error());
-            }
-            return true;
-        }
-        catch (const std::exception& exception)
-        {
-            return std::unexpected(
-                L"Runtime channel caching failed: " + Utf8ToWide(exception.what()));
-        }
-        catch (...)
-        {
-            return std::unexpected(
-                L"Runtime channel caching failed with an unknown exception.");
-        }
+        CCHL_LOG(LogLevel::Information, L"Native host services stopped; closing host log.");
+        const auto sink = LogSink.exchange(0, std::memory_order_acq_rel);
+        if (sink) CloseLog(sink);
     }
 
     HostResult<HostState> InitializeHostState(HMODULE module) noexcept
     {
         try
         {
-            auto modulePath = ModulePath(module);
-            if (!modulePath)
-            {
-                return std::unexpected(modulePath.error());
-            }
-
+            auto location = ModulePath(module);
+            if (!location) return std::unexpected(location.error());
             HostState state{};
-            state.Paths.Module = std::move(*modulePath);
-            state.Paths.Directory = state.Paths.Module.parent_path();
-            state.Paths.Configuration =
-                state.Paths.Directory / L"CoreCLRHostLoader.ini";
-            state.Paths.Log =
-                state.Paths.Directory / L"CoreCLRHostLoader.log";
-
-            const bool configurationExists =
-                std::filesystem::exists(state.Paths.Configuration);
-            bool configurationNeedsWrite = !configurationExists;
-            bool configurationUsesDefaults = !configurationExists;
-
-            if (configurationExists)
-            {
-                auto content = ReadUtf8File(state.Paths.Configuration);
-                if (content)
-                {
-                    ParsedConfiguration parsed = ParseConfiguration(*content);
-                    if (parsed.IsValid)
-                    {
-                        state.Configuration = std::move(parsed.Value);
-                        configurationNeedsWrite = parsed.NeedsRewrite;
-                        configurationUsesDefaults = false;
-                    }
-                    else
-                    {
-                        configurationNeedsWrite = true;
-                        configurationUsesDefaults = true;
-                    }
-                }
-                else
-                {
-                    configurationNeedsWrite = true;
-                    configurationUsesDefaults = true;
-                }
-            }
-
-            if (configurationNeedsWrite)
-            {
-                if (configurationUsesDefaults)
-                {
-                    state.Configuration = HostConfiguration{};
-                }
-                auto saved = SaveHostConfiguration(state);
-                if (!saved)
-                {
-                    return std::unexpected(saved.error());
-                }
-            }
-
-            if (state.Configuration.LogEnabled)
-            {
-                auto opened = OpenLog(state.Paths.Log);
-                if (!opened)
-                {
-                    return std::unexpected(opened.error());
-                }
-            }
-            else
-            {
-                CloseLog();
-            }
-
-            WriteLog(
-                LogLevel::Information,
-                std::wstring(ProductName) + L" initialized.");
-            if (configurationNeedsWrite)
-            {
-                WriteLog(
-                    LogLevel::Warning,
-                    configurationUsesDefaults
-                        ? (configurationExists
-                            ? L"CoreCLRHostLoader.ini was replaced with the default configuration."
-                            : L"CoreCLRHostLoader.ini was created with the default configuration.")
-                        : L"CoreCLRHostLoader.ini was normalized while preserving valid settings.");
-            }
-            WriteLog(
-                LogLevel::Information,
-                L"Configuration is ready: " +
-                    state.Paths.Configuration.wstring());
+            HostModule = module;
+            state.Paths.Module = *location;
+            state.Paths.Directory = location->parent_path();
+            state.Paths.Configuration = state.Paths.Directory / L"CoreCLRHostLoader.ini";
+            const bool connected = Logger.Connect(state.Paths.Directory);
+            GfoPresent.store(connected, std::memory_order_release);
+            auto configured = Configure(state.Paths.Configuration, state.Configuration);
+            if (!configured) return std::unexpected(configured.error());
+            if (!HostAcceptingWork()) return std::unexpected(L"Host authority was revoked.");
+            std::uint64_t sink{};
+            if (OpenSink(state.Paths.Directory, ProductName.data(), state.Configuration.LogEnabled, sink, true) == LogResult::Success)
+                LogSink.store(sink, std::memory_order_release);
+            Ready.store(true, std::memory_order_release);
+            CCHL_LOG(LogLevel::Information, std::wstring(ProductName) + L" initialized.");
+            if (*configured) CCHL_LOG(LogLevel::Information, L"Host configuration synchronized.");
+            CCHL_LOG(LogLevel::Information, L"Configuration is ready: " + state.Paths.Configuration.wstring());
+            NotifyNativeTools(state.Paths.Directory, "CCHL_OnHostReady", true);
             return state;
         }
-        catch (const std::exception& exception)
+        catch (...) { return std::unexpected(L"Host file initialization failed."); }
+    }
+
+    HostResult<bool> CacheManagedBrainSelection(HostState& state, std::wstring_view assemblyName) noexcept
+    {
+        try
         {
-            return std::unexpected(
-                L"Host file initialization failed: " +
-                Utf8ToWide(exception.what()));
+            if (assemblyName.empty()) return std::unexpected(L"Invalid managed brain assembly name.");
+            const std::wstring name(assemblyName);
+            if (CompareStringOrdinal(state.Configuration.BrainAssembly.c_str(), -1, name.c_str(), -1, TRUE) == CSTR_EQUAL)
+                return false;
+            HostConfiguration current{};
+            auto cached = Configure(state.Paths.Configuration, current, nullptr, name.c_str(),
+                nullptr, state.Configuration.BrainAssemblySetting.c_str());
+            if (cached)
+            {
+                state.Configuration.BrainAssembly = current.BrainAssembly;
+                state.Configuration.BrainAssemblySetting = current.BrainAssemblySetting;
+            }
+            return cached;
         }
-        catch (...)
+        catch (...) { return std::unexpected(L"Managed brain selection caching failed."); }
+    }
+
+    HostResult<bool> CacheRuntimeChannelSelection(const std::filesystem::path& path, RuntimeChannel expected, RuntimeChannel channel) noexcept
+    {
+        try
         {
-            return std::unexpected(
-                L"Host file initialization failed with an unknown exception.");
+            HostConfiguration current{};
+            return Configure(path, current, channel == RuntimeChannel::Preview ? L"Preview" : L"Release", nullptr,
+                expected == RuntimeChannel::Preview ? L"Preview" : L"Release");
         }
+        catch (...) { return std::unexpected(L"Runtime channel caching failed."); }
     }
 }

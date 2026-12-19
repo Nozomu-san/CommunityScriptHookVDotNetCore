@@ -25,6 +25,12 @@ internal sealed partial class PackageManager
         ArgumentNullException.ThrowIfNull(plan);
         EnsureRuntimeThread();
         ThrowIfStopping();
+        if (_resources.HasCleanupFailure)
+        {
+            throw new InvalidOperationException(
+                "A resource cleanup failed; further reloads are prohibited " +
+                "until the game session is restarted.");
+        }
         IRuntimeExtensionReloadController extensionReload =
             _extensionReloadController
             ?? throw new InvalidOperationException(
@@ -34,7 +40,6 @@ internal sealed partial class PackageManager
         LifecycleTransitionOperation operation = new(
             id,
             plan,
-            _scriptsDirectory,
             _log,
             extensionReload,
             _diagnostics);
@@ -85,24 +90,6 @@ internal sealed partial class PackageManager
         }
         while (changed);
         return closure;
-    }
-
-    private string[] EnumerateDiskPackageNames() =>
-        [.. Directory
-            .EnumerateFiles(_scriptsDirectory, "*.dll", SearchOption.TopDirectoryOnly)
-            .Select(Path.GetFileNameWithoutExtension)
-            .OfType<string>()
-            .Where(static value => !string.IsNullOrWhiteSpace(value))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(static value => value, StringComparer.OrdinalIgnoreCase)];
-
-    private string[] CreateFullCaptureTargets(
-        IReadOnlyCollection<string> knownPackageNames)
-    {
-        HashSet<string> names = [with(knownPackageNames,
-            StringComparer.OrdinalIgnoreCase)];
-        names.UnionWith(EnumerateDiskPackageNames());
-        return [.. names.OrderBy(value => value, StringComparer.OrdinalIgnoreCase)];
     }
 
     private static Dictionary<string, string> Fingerprints(
@@ -166,70 +153,12 @@ internal sealed partial class PackageManager
         IEnumerable<string> names,
         bool reverse)
     {
-        HashSet<string> selected = [with(names,
-            StringComparer.OrdinalIgnoreCase)];
-        Dictionary<string, PackageDescriptor> descriptors = catalog.ToDictionary(
-            value => value.Name,
-            StringComparer.OrdinalIgnoreCase);
-        Dictionary<string, int> indegree = selected.ToDictionary(
-            value => value,
-            _ => 0,
-            StringComparer.OrdinalIgnoreCase);
-        Dictionary<string, List<string>> dependents = selected.ToDictionary(
-            value => value,
-            _ => new List<string>(),
-            StringComparer.OrdinalIgnoreCase);
-
-        foreach (string name in selected)
-        {
-            if (!descriptors.TryGetValue(
-                    name,
-                    out PackageDescriptor? descriptor))
-            {
-                continue;
-            }
-
-            foreach (string dependency in descriptor.DependencyPackageNames)
-            {
-                if (!selected.Contains(dependency))
-                {
-                    continue;
-                }
-                ++indegree[name];
-                dependents[dependency].Add(name);
-            }
-        }
-
-        SortedSet<string> ready = [with(indegree
-                .Where(value => value.Value == 0)
-                .Select(value => value.Key),
-            StringComparer.OrdinalIgnoreCase)];
-        List<string> ordered = [];
-        while (ready.Count != 0)
-        {
-            string name = ready.Min!;
-            ready.Remove(name);
-            ordered.Add(name);
-            foreach (string dependent in dependents[name].OrderBy(
-                         value => value,
-                         StringComparer.OrdinalIgnoreCase))
-            {
-                if (--indegree[dependent] == 0)
-                {
-                    ready.Add(dependent);
-                }
-            }
-        }
-
-        if (ordered.Count != selected.Count)
-        {
-            throw new InvalidDataException(
-                "The scripts4 package dependency graph is cyclic after validation.");
-        }
-        if (reverse)
-        {
-            ordered.Reverse();
-        }
+        HashSet<string> selected = [with(names, StringComparer.OrdinalIgnoreCase)];
+        List<string> ordered = [with(selected.Count)];
+        foreach (var item in catalog)
+            if (selected.Remove(item.Name)) ordered.Add(item.Name);
+        ordered.AddRange(selected.Order(StringComparer.OrdinalIgnoreCase));
+        if (reverse) ordered.Reverse();
         return [.. ordered];
     }
 
@@ -244,7 +173,7 @@ internal sealed partial class PackageManager
     }
 
     private StagedReloadImage ResolveCapturedImage(
-        CapturedReloadImage captured)
+        CapturedReloadImage captured, IReadOnlyCollection<string> unavailableRoots)
     {
         Dictionary<string, PackageDescriptor> merged = _catalog.ToDictionary(
             value => value.Name,
@@ -258,46 +187,11 @@ internal sealed partial class PackageManager
             merged[package.Descriptor.Name] = package.Descriptor;
         }
 
-        IReadOnlyList<PackageDescriptor> resolvedCatalog =
-            PackageDiscovery.ResolveDependencies(
-                [.. merged.Values.OrderBy(
-                    value => value.Name,
-                    StringComparer.OrdinalIgnoreCase)]);
-        HashSet<string> unavailableAssemblies = [with(
-            _unavailableRuntimeAssemblies,
-            StringComparer.OrdinalIgnoreCase)];
-        unavailableAssemblies.UnionWith(captured.BlockedAssemblyNames);
-        unavailableAssemblies.UnionWith(_catalog
-            .Where(package => !merged.ContainsKey(package.Name))
-            .Select(package => package.Name));
-        if (unavailableAssemblies.Count != 0)
-        {
-            HashSet<string> invalidSeeds = [with(resolvedCatalog
-                    .Where(package =>
-                        unavailableAssemblies.Contains(package.Name) ||
-                        package.ReferencedAssemblyNames.Any(reference =>
-                            unavailableAssemblies.Contains(reference)))
-                    .Select(package => package.Name),
-                StringComparer.OrdinalIgnoreCase)];
-            HashSet<string> invalid = ExpandDependentClosure(
-                invalidSeeds,
-                resolvedCatalog);
-            if (invalid.Count != 0)
-            {
-                foreach (string name in invalid.OrderBy(value => value, StringComparer.OrdinalIgnoreCase))
-                {
-                    _log.Error(
-                        $"Package '{name}' is excluded because a required " +
-                        "assembly failed security or availability admission.",
-                        source: name,
-                        impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
-                        summary:
-                            $"Package '{name}' cannot provide a lifecycle because a required assembly was blocked.");
-                }
-                resolvedCatalog = Array.AsReadOnly(
-                    [.. resolvedCatalog.Where(package => !invalid.Contains(package.Name))]);
-            }
-        }
+        var comparer = StringComparer.OrdinalIgnoreCase;
+        HashSet<string> blocked = [with(captured.BlockedAssemblyNames, comparer)];
+        var extensions = captured.ExtensionNames.Except(unavailableRoots, comparer).ToHashSet(comparer);
+        var resolvedCatalog = PackageDiscovery.ResolveDependencies(
+            [.. merged.Values], extensions, blocked, _log);
         Dictionary<string, PackageDescriptor> resolvedByName =
             resolvedCatalog.ToDictionary(
                 value => value.Name,
@@ -310,6 +204,7 @@ internal sealed partial class PackageManager
                     name,
                     out PackageDescriptor? descriptor))
             {
+                CapturedImage.Clear(package.Assemblies);
                 continue;
             }
 
@@ -460,12 +355,10 @@ internal sealed partial class PackageManager
     private sealed class LifecycleTransitionOperation(
         ScriptLifecycleTransitionOperationId id,
         ScriptLifecycleTransitionPlan plan,
-        string _scriptsDirectory,
         RuntimeLog _log,
         IRuntimeExtensionReloadController extensionReload,
         RuntimeDiagnosticHub diagnostics) : IDisposable
     {
-        private readonly string _scriptsDirectory = _scriptsDirectory;
         private readonly RuntimeLog _log = _log;
         private readonly IRuntimeExtensionReloadController _extensionReload = extensionReload;
         private RuntimeExtensionReloadPlan? _extensionPlan;
@@ -482,10 +375,12 @@ internal sealed partial class PackageManager
             [with(StringComparer.OrdinalIgnoreCase)];
         private string[] _binarySeeds = [];
         private HashSet<string> _originalPackageNames = [with(StringComparer.OrdinalIgnoreCase)];
-        private Task<CaptureAttempt>? _captureTask;
-        private Task<RootCaptureCandidate>? _rootCaptureTask;
+        private HashSet<string> _missingSourceNames = [with(StringComparer.OrdinalIgnoreCase)];
+
+        private Task<RuntimeImageBatch>? _captureTask;
         private Task<StagedReloadImage>? _resolveTask;
         private RootCaptureCandidate? _rootCandidate;
+        private string[] _capturedNames = [];
         private string? _pendingRemovalManifest;
         private StagedReloadImage? _staged;
         private Queue<string>? _stopQueue;
@@ -504,14 +399,21 @@ internal sealed partial class PackageManager
 
         public ScriptLifecycleTransitionOperationId Id { get; } = id;
 
-        public bool IsScript4ReloadSelfUnload =>
-            plan.RequestedBy is "Script4Reload" &&
+        public bool RequesterRetired =>
+            plan.RequestedBy is { } requester &&
             _extensionPlan is { } reload &&
-            reload.PreviousDescriptors.Any(item => item.Id is "Script4Reload") &&
-            !reload.NextDescriptors.Any(item => item.Id is "Script4Reload");
+            reload.PreviousDescriptors.Any(item => item.Id.Equals(requester, StringComparison.OrdinalIgnoreCase)) &&
+            !reload.NextDescriptors.Any(item => item.Id.Equals(requester, StringComparison.OrdinalIgnoreCase));
 
         public ScriptLifecycleTransitionOperationState State { get; private set; } =
             ScriptLifecycleTransitionOperationState.Queued;
+
+        private ScriptStopReason StopReasonFor(string name) =>
+            _originalPackageNames.Contains(name) && _missingSourceNames.Contains(name)
+                ? ScriptStopReason.SourceRemoved
+                : _targetSet.Contains(name)
+                    ? ScriptStopReason.BinaryReplacement
+                    : ScriptStopReason.LifecycleRestart;
 
         public ScriptLifecycleTransitionOperationSnapshot Snapshot => new(
             Id,
@@ -604,13 +506,12 @@ internal sealed partial class PackageManager
             _diagnostic = diagnostic;
             _staged = null;
             _pendingRemovalManifest = null;
+
             if (_stoppingPackage is not null)
             {
                 owner.AdoptPackageRetirement(
                     _stoppingPackage,
-                    _targetSet.Contains(_stoppingPackage.Name)
-                        ? ScriptStopReason.BinaryReplacement
-                        : ScriptStopReason.LifecycleRestart,
+                    StopReasonFor(_stoppingPackage.Name),
                     "lifecycle transition cancellation");
                 _stoppingPackage = null;
             }
@@ -654,27 +555,19 @@ internal sealed partial class PackageManager
             _lifetime.Dispose();
         }
 
-        private void StartCapture(PackageManager owner, bool retry = false)
+        private void StartCapture(PackageManager owner)
         {
+            if (!_barrierEntered)
+            {
+                _lifecycleEpoch = owner.BeginLifecycleTransition();
+                _barrierEntered = true;
+                if (!string.IsNullOrWhiteSpace(plan.StartingNotification))
+                    _diagnostics.Notify(plan.RequestedBy ?? "Runtime", plan.StartingNotification,
+                        RuntimeUserNotificationColor.Blue);
+            }
             State = ScriptLifecycleTransitionOperationState.CapturingImages;
             string[] knownPackages = [.. owner._catalog.Select(value => value.Name)];
-            CancellationToken cancellationToken = _lifetime.Token;
-            _captureTask = Task.Run(
-                async () =>
-                {
-                    if (retry)
-                        await Task.Delay(100, cancellationToken).ConfigureAwait(false);
-                    PackageDiscovery.EnsureFlatAssemblyLayout(_scriptsDirectory);
-                    string[] targets = owner.CreateFullCaptureTargets(knownPackages);
-                    return await PackageImageCapture.CaptureAsync(
-                        _scriptsDirectory,
-                        targets,
-                        _log,
-                        cancellationToken).ConfigureAwait(false);
-                },
-                cancellationToken);
-            _rootCaptureTask = _extensionReload.CaptureReloadCandidateAsync(
-                cancellationToken);
+            _captureTask = _extensionReload.CaptureReloadCandidateAsync(knownPackages, _lifetime.Token);
             _extensionPlan = null;
             _rootCandidate = null;
             _resolveTask = null;
@@ -689,61 +582,33 @@ internal sealed partial class PackageManager
                 {
                     return;
                 }
-                try
-                {
-                    staged = resolve.GetAwaiter().GetResult();
-                }
-                catch (Exception exception) when (
-                    exception is BadImageFormatException or InvalidDataException)
-                {
-                    _diagnostic = exception.Message;
-                    StartCapture(owner, retry: true);
-                    return;
-                }
-
+                staged = resolve.GetAwaiter().GetResult();
                 _resolveTask = null;
                 _extensionPlan = _extensionReload.FinalizeReloadPlan(
                     _rootCandidate ?? throw new InvalidOperationException(
                         "The captured root generation is unavailable."),
-                    restartActive: true);
+                    restartActive: plan.Reason != ScriptLifecycleTransitionReason.AutomaticReload);
+                foreach (string blocked in _rootCandidate.Snapshot.BlockedAssemblyNames)
+                    AddUnique(_failed, blocked);
+                foreach (string name in _capturedNames)
+                    if (!staged.Catalog.Any(descriptor => descriptor.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+                        AddUnique(_failed, name);
                 _rootCandidate = null;
             }
             else
             {
-                Task<CaptureAttempt>? task = _captureTask;
-                Task<RootCaptureCandidate>? rootTask = _rootCaptureTask;
-                if (task is null || rootTask is null)
-                {
-                    StartCapture(owner);
-                    return;
-                }
-                if (!task.IsCompleted || !rootTask.IsCompleted)
-                {
-                    return;
-                }
-
-                CaptureAttempt attempt;
-                try
-                {
-                    attempt = task.GetAwaiter().GetResult();
-                }
-                catch (Exception exception) when (exception is not OperationCanceledException)
-                {
-                    attempt = CaptureAttempt.Retry(exception.Message);
-                }
-                if (attempt.Image is null)
-                {
-                    _diagnostic = attempt.Diagnostic;
-                    StartCapture(owner, retry: true);
-                    return;
-                }
-
-                _rootCandidate = rootTask.GetAwaiter().GetResult();
+                if (_captureTask is not { IsCompleted: true } task) return;
+                var batch = task.GetAwaiter().GetResult();
+                _rootCandidate = batch.Extensions;
                 _captureTask = null;
-                _rootCaptureTask = null;
-                CapturedReloadImage captured = attempt.Image;
+                CapturedReloadImage captured = batch.Scripts;
+                _capturedNames = [.. captured.Packages.Keys.Concat(captured.BlockedAssemblyNames)];
+                _missingSourceNames = [with(
+                    captured.TargetPackages, StringComparer.OrdinalIgnoreCase)];
+                _missingSourceNames.ExceptWith(captured.Packages.Keys);
+                _missingSourceNames.ExceptWith(captured.BlockedAssemblyNames);
                 _resolveTask = Task.Run(
-                    () => owner.ResolveCapturedImage(captured), _lifetime.Token);
+                    () => owner.ResolveCapturedImage(captured, batch.Extensions.Snapshot.BlockedAssemblyNames), _lifetime.Token);
                 return;
             }
 
@@ -755,11 +620,21 @@ internal sealed partial class PackageManager
                     !_pendingRemovalManifest.Equals(manifest, StringComparison.Ordinal))
                 {
                     _pendingRemovalManifest = manifest;
+                    _failed.Clear();
                     _diagnostic =
                         "A committed DLL is absent from disk. Automatic reload " +
                         "requires a second coherent RAM snapshot of the same " +
-                        "desired-state deletion before entering the barrier.";
+                        "desired-state deletion before committing.";
                     _log.Information(_diagnostic);
+                    CapturedImage.Clear(staged.Packages.Values.SelectMany(package => package.Assemblies));
+                    if (_extensionPlan is { } discarded)
+                    {
+                        foreach (var image in discarded.Snapshot.Images)
+                        {
+                            CapturedImage.Clear(image.Assembly);
+                            CapturedImage.Clear(image.Symbols);
+                        }
+                    }
                     StartCapture(owner);
                     return;
                 }
@@ -801,9 +676,16 @@ internal sealed partial class PackageManager
                         .Where(value => changedIds.Contains(value.Id))
                         .Select(value => value.AssemblyName),
                     StringComparer.OrdinalIgnoreCase)];
+                bool resourceProviderChanged = extensionChanges.PreviousDescriptors
+                    .Concat(extensionChanges.NextDescriptors)
+                    .Any(value => changedIds.Contains(value.Id) &&
+                        value.Provides.Contains("resource.lifetime", StringComparer.OrdinalIgnoreCase));
+                if (resourceProviderChanged)
+                    closure.UnionWith(owner._catalog.Concat(staged.Catalog)
+                        .Where(package => package.Kind == ScriptPackageKind.Executable).Select(package => package.Name));
                 IEnumerable<string> extensionDependent = owner._catalog
                     .Concat(staged.Catalog)
-                    .Where(package => package.ReferencedAssemblyNames.Any(
+                    .Where(package => package.ExtensionDependencies.Any(
                         changedRoots.Contains))
                     .Select(package => package.Name);
                 closure.UnionWith(ExpandDependentClosure(extensionDependent, owner._catalog));
@@ -846,18 +728,19 @@ internal sealed partial class PackageManager
                 $"Binary seeds={seeds}.");
         }
 
+        private Task? _quiescenceTask;
+
         private void PrepareLifecycleStop(PackageManager owner)
         {
             if (plan.Reason is ScriptLifecycleTransitionReason.AutomaticReload &&
                 _targetSet.Count == 0 &&
-                _extensionPlan is { TargetIds.Count: 0 })
+                _extensionPlan is { TargetIds.Count: 0 } unchanged)
             {
-                _lifecycleEpoch = owner._lifecycleEpoch;
+                _extensionReload.BeginReload(unchanged);
                 Complete(owner);
                 return;
             }
-            _lifecycleEpoch = owner.BeginLifecycleTransition();
-            _barrierEntered = true;
+            _quiescenceTask = _extensionReload.QuiesceAsync();
             _activeBeforeTransition = new(
                 owner._packages.Where(package => package.ActiveScriptCount != 0)
                     .Select(package => package.Name),
@@ -869,12 +752,15 @@ internal sealed partial class PackageManager
             State = ScriptLifecycleTransitionOperationState.StoppingLifecycle;
             _log.Information(
                 $"scripts4 reconcile '{Id.Value:D}' entered lifecycle " +
-                $"epoch {_lifecycleEpoch.Value}. {_stopQueue.Count} active " +
+                $"epoch {_lifecycleEpoch.GetValueOrDefault()}. {_stopQueue.Count} active " +
                 "script package(s) will suspend before reactivation.");
         }
 
         private void AdvanceLifecycleStop(PackageManager owner)
         {
+            if (_quiescenceTask is { IsCompleted: false }) return;
+            if (_quiescenceTask is { IsCompletedSuccessfully: false })
+            { Fail(owner, "Extension cooperative quiescence failed."); return; }
             if (_stopQueue is null)
             {
                 Fail(owner, "The lifecycle stop queue is unavailable.");
@@ -889,6 +775,12 @@ internal sealed partial class PackageManager
                 {
                     return;
                 }
+                if (progress is PackageLifecycleProgress.Failed)
+                {
+                    Fail(owner, $"Script lifecycle cleanup failed for " +
+                        $"'{_stoppingPackage.Name}'; replacement is prohibited.");
+                    return;
+                }
                 _stoppingPackage = null;
             }
 
@@ -901,10 +793,7 @@ internal sealed partial class PackageManager
                     continue;
                 }
 
-                package.BeginStopInstances(
-                    _targetSet.Contains(name)
-                        ? ScriptStopReason.BinaryReplacement
-                        : ScriptStopReason.LifecycleRestart);
+                package.BeginStopInstances(StopReasonFor(name));
                 _stoppingPackage = package;
                 return;
             }
@@ -917,6 +806,8 @@ internal sealed partial class PackageManager
                 return;
             }
 
+            if (_extensionPlan is { TargetIds.Count: 0 } unchanged)
+                _extensionReload.BeginReload(unchanged);
             _diagnostics.EnterPhase(RuntimeDiagnosticPhase.Scripts4);
             ContinueScriptsAfterExtensions();
         }
@@ -943,6 +834,13 @@ internal sealed partial class PackageManager
                 return;
             }
 
+            if (_extensionPlan is { } reload)
+            {
+                foreach (var descriptor in reload.NextDescriptors)
+                    if (reload.TargetIds.Contains(descriptor.Id, StringComparer.OrdinalIgnoreCase) &&
+                        _extensionReload.UnavailableAssemblyNames.Contains(descriptor.AssemblyName, StringComparer.OrdinalIgnoreCase))
+                        AddUnique(_failed, descriptor.AssemblyName);
+            }
             _diagnostics.EnterPhase(RuntimeDiagnosticPhase.Scripts4);
             owner.SetUnavailableRuntimeAssemblies(
                 _extensionReload.UnavailableAssemblyNames);
@@ -1070,6 +968,7 @@ internal sealed partial class PackageManager
                         owner._services,
                         _log,
                         owner._diagnostics,
+                        owner._resources,
                         owner.NextPackageGeneration(),
                         owner.SharedExecutableAssemblies(
                             image.Descriptor.DependencyPackageNames),
@@ -1179,6 +1078,13 @@ internal sealed partial class PackageManager
 
         private void Complete(PackageManager owner)
         {
+            var activeSources = owner._packages.Where(package => package.ActiveScriptCount > 0)
+                .Select(package => $"scripts4:{package.Name}").ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (!owner._resources.ReconcileRetainedSources(activeSources))
+            {
+                AddUnique(_failed, "ResourceLifetimeResolver");
+                _log.Error("Retained resource reconciliation was incomplete; uncertain state was not reported as resolved.");
+            }
             owner.EndLifecycleTransition();
             _barrierEntered = false;
             ScriptLifecycleTransitionResult result = BuildResult();
@@ -1189,6 +1095,12 @@ internal sealed partial class PackageManager
                 ? null
                 : "One or more executables failed to enter the committed lifecycle epoch.";
             _staged = null;
+            if (result.Succeeded && !string.IsNullOrWhiteSpace(plan.CompletedNotification))
+                _diagnostics.Notify(plan.RequestedBy ?? "Runtime", plan.CompletedNotification,
+                    RuntimeUserNotificationColor.Green);
+            else if (!result.Succeeded)
+                _log.Error("Ecosystem transition completed with unavailable branches: " +
+                    string.Join(", ", result.FailedPackages));
             _log.Information(
                 $"scripts4 reconcile '{Id.Value:D}' completed at epoch " +
                 $"{result.LifecycleEpoch}. Restarted=[{string.Join(", ", result.RestartedInPlacePackages)}] " +
@@ -1217,9 +1129,7 @@ internal sealed partial class PackageManager
             {
                 owner.AdoptPackageRetirement(
                     _stoppingPackage,
-                    _targetSet.Contains(_stoppingPackage.Name)
-                        ? ScriptStopReason.BinaryReplacement
-                        : ScriptStopReason.LifecycleRestart,
+                    StopReasonFor(_stoppingPackage.Name),
                     "lifecycle transition failure");
                 _stoppingPackage = null;
             }

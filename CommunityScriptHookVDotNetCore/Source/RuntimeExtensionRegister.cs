@@ -13,6 +13,27 @@ internal static class RuntimeExtensionMetadataKeys
     public const string Requires = "CSHVDNC.Requires";
     public const string ConditionalRequires = "CSHVDNC.ConditionalRequires";
     public const string RuntimeExtensionRole = "RuntimeExtension";
+    public const string ImagePolicyRole = "ImagePolicy";
+}
+
+public enum RuntimeImageDecision
+{
+    Unavailable,
+    Allow,
+    Block
+}
+
+public enum RuntimeImageGroup
+{
+    Extension,
+    Class
+}
+
+public interface IRuntimeImagePolicy : IDisposable
+{
+    void Initialize(string rootDirectory);
+    void BeginReview(IReadOnlyList<string> extensionFiles, IReadOnlyList<string> classFiles);
+    RuntimeImageDecision Inspect(RuntimeImageGroup group, string sourcePath, ReadOnlySpan<byte> image);
 }
 
 public static class RuntimeCapabilities
@@ -41,7 +62,8 @@ public enum RawNativeCallStatus
     NativeReturnedNull = 4,
     SessionStopping = 5,
     AdmissionUnavailable = 6,
-    AdmissionRejected = 7
+    AdmissionRejected = 7,
+    OutcomeUnverified = 8
 }
 
 public readonly record struct RawNativeCallResult(
@@ -75,6 +97,12 @@ public interface INativeCallAdmissionPolicy
 public interface INativeCallAdmissionControl
 {
     IDisposable Install(INativeCallAdmissionPolicy policy);
+}
+
+
+public interface INativeSequence
+{
+    void Run(Action action);
 }
 
 public interface IRawNativeTransport
@@ -137,6 +165,21 @@ public interface IGameThreadFunctionTransport
         GameThreadMemoryGuard secondaryGuard);
 }
 
+public readonly record struct GameThreadReferenceFunctions(
+    nint Resolver, nint Attach, nint Detach, bool Combined);
+
+public enum GameThreadReferenceStatus { Bound, Absent, Rejected, Unverified, Unavailable }
+public enum GameThreadReferenceOperation { Delete, Relinquish, Detach }
+public readonly record struct GameThreadReferenceResult(GameThreadReferenceStatus Status, int Handle);
+
+public interface IGameThreadReferenceTransport
+{
+    GameThreadReferenceResult BindNativeResult(ulong hash, IReadOnlyList<ulong> arguments,
+        GameThreadReferenceFunctions functions, nint slot);
+    GameThreadReferenceResult ResolveBoundNative(ulong hash, int handle, GameThreadReferenceFunctions functions,
+        nint slot, GameThreadReferenceOperation operation, ulong rejectPredicate);
+}
+
 public interface IRuntimeServiceRegistry
 {
     bool TryGet<TService>(
@@ -171,7 +214,8 @@ public sealed class RuntimeExtensionContext
         string scriptsDirectory,
         IRuntimeServiceRegistry services,
         IRuntimeExtensionDependencies dependencies,
-        IRuntimeDiagnosticReader diagnostics)
+        IRuntimeDiagnosticReader diagnostics,
+        IScriptResourceScope resources)
     {
         RootDirectory = rootDirectory;
         ExtensionsDirectory = extensionsDirectory;
@@ -179,6 +223,7 @@ public sealed class RuntimeExtensionContext
         Services = services;
         Dependencies = dependencies;
         Diagnostics = diagnostics;
+        Resources = resources;
     }
 
     public string RootDirectory { get; }
@@ -187,6 +232,12 @@ public sealed class RuntimeExtensionContext
     public IRuntimeServiceRegistry Services { get; }
     public IRuntimeExtensionDependencies Dependencies { get; }
     public IRuntimeDiagnosticReader Diagnostics { get; }
+    public IScriptResourceScope Resources { get; }
+}
+
+public interface IRuntimeQuiescenceParticipant
+{
+    Task QuiesceAsync();
 }
 
 public interface IScript4RuntimeExtension
@@ -200,9 +251,36 @@ public interface IScript4RuntimeExtension
     Task ShutdownAsync();
 }
 
+public interface IRuntimeReloadFrameParticipant
+{
+    void AdvanceReloadFrame(RuntimeExtensionFrameContext context);
+}
+
+public readonly record struct RuntimeControlInputState(bool IsAvailable, bool IsDown);
+
+public interface IRuntimeControlInput : IDisposable
+{
+    RuntimeControlInputState Read(RuntimeExtensionFrameContext context);
+}
+
+public interface IRuntimeControlInputSource
+{
+    IRuntimeControlInput Create(string input);
+}
+
 public interface IRuntimeExtensionAdmissionProbe
 {
     bool AdvanceAdmissionFrame(RuntimeExtensionFrameContext context);
+}
+
+public interface IRuntimeDiagnosticOnlyExtension
+{
+    bool IsDiagnosticOnly { get; }
+}
+
+public interface IRuntimeExtensionCapabilityProbe
+{
+    bool IsCapabilityAvailable(string capability);
 }
 
 public enum ScriptPackageKind
@@ -224,6 +302,20 @@ public sealed record ScriptLifecycleTransitionPlan(
     string? RequestedBy = null)
 {
     public int SourceChangeCount { get; init; }
+    public string? StartingNotification { get; init; }
+    public string? CompletedNotification { get; init; }
+
+    public ScriptLifecycleTransitionPlan(
+        ScriptLifecycleTransitionReason reason,
+        IReadOnlyList<string>? targetPackages,
+        string? requestedBy,
+        int sourceChangeCount,
+        string? startingNotification,
+        string? completedNotification) : this(reason, targetPackages, requestedBy, sourceChangeCount)
+    {
+        StartingNotification = startingNotification;
+        CompletedNotification = completedNotification;
+    }
 
     public ScriptLifecycleTransitionPlan(
         ScriptLifecycleTransitionReason reason,
@@ -298,13 +390,14 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
         string Owner,
         bool ScriptVisible);
 
-    private const string CoreOwner = "CommunityScriptHookVDotNetCore";
+    internal const string CoreOwner = "CommunityScriptHookVDotNetCore";
     private readonly Lock _gate = new();
     private readonly Dictionary<Type, Registration> _services = [];
     private readonly HashSet<string> _revokedOwners =
         [with(StringComparer.OrdinalIgnoreCase)];
     private readonly Dictionary<string, int> _ownerEpochs =
         [with(StringComparer.OrdinalIgnoreCase)];
+    private readonly ScriptEventBroker _eventBroker = new();
 
     internal RuntimeServiceRegistry()
     {
@@ -313,12 +406,20 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
 
     internal IScriptServices ScriptServices { get; }
 
+    internal IScriptEventFeed EventFeed => _eventBroker;
+
+    internal void AdvanceEventFrame(ulong hostFrameIndex) =>
+        _eventBroker.AdvanceFrame(hostFrameIndex);
+
     internal IRuntimeServiceRegistry CreateOwnerScope(
         string owner,
         bool allowNativeAuthority,
-        bool allowGameThreadFunctions)
+        bool allowGameThreadFunctions,
+        bool allowEventPublishing)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(owner);
+        if (owner.Equals(CoreOwner, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The core identity cannot be acquired.");
         int epoch;
         lock (_gate)
         {
@@ -334,7 +435,8 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
             owner,
             epoch,
             allowNativeAuthority,
-            allowGameThreadFunctions);
+            allowGameThreadFunctions,
+            allowEventPublishing);
     }
 
     internal void RevokeOwner(string owner)
@@ -345,6 +447,7 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
             _revokedOwners.Add(owner);
             IncrementOwnerEpoch(owner);
             RemoveOwnerServices(owner);
+            _eventBroker.RevokeOwner(owner);
         }
     }
 
@@ -356,6 +459,7 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
             _revokedOwners.Remove(owner);
             IncrementOwnerEpoch(owner);
             RemoveOwnerServices(owner);
+            _eventBroker.RevokeOwner(owner);
         }
     }
 
@@ -387,6 +491,54 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
         }
     }
 
+    private void SetEventAvailability(
+        string owner, int epoch, bool available)
+    {
+        lock (_gate)
+        {
+            if (!_revokedOwners.Contains(owner) &&
+                _ownerEpochs.GetValueOrDefault(owner) == epoch)
+            {
+                _eventBroker.SetAvailable(owner, available);
+            }
+        }
+    }
+
+    private void PublishEvent(
+        string owner, int epoch, ScriptEventRecord value)
+    {
+        lock (_gate)
+        {
+            if (!_revokedOwners.Contains(owner) &&
+                _ownerEpochs.GetValueOrDefault(owner) == epoch)
+            {
+                _eventBroker.Publish(owner, value);
+            }
+        }
+    }
+
+    private ulong GetEventInterestRevision(string owner, int epoch)
+    {
+        lock (_gate)
+        {
+            return !_revokedOwners.Contains(owner) &&
+                   _ownerEpochs.GetValueOrDefault(owner) == epoch
+                ? _eventBroker.InterestRevision
+                : 0;
+        }
+    }
+
+    private IReadOnlyCollection<uint> GetEventInterestIds(string owner, int epoch)
+    {
+        lock (_gate)
+        {
+            return !_revokedOwners.Contains(owner) &&
+                   _ownerEpochs.GetValueOrDefault(owner) == epoch
+                ? _eventBroker.SnapshotInterestIds()
+                : [];
+        }
+    }
+
     public void Register<TService>(TService service)
         where TService : class =>
         RegisterCore(service, scriptVisible: true);
@@ -414,14 +566,20 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
     private void RegisterOwned<TService>(
         string owner,
         TService service,
-        bool scriptVisible)
+        bool scriptVisible,
+        int? epoch = null)
         where TService : class
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(owner);
         ArgumentNullException.ThrowIfNull(service);
+        if (typeof(TService) == typeof(IRuntimeEventPublisher))
+        {
+            throw new InvalidOperationException(
+                "Runtime event publishers are issued only by the core runtime.");
+        }
         lock (_gate)
         {
-            if (_revokedOwners.Contains(owner))
+            if (_revokedOwners.Contains(owner) || (epoch.HasValue && _ownerEpochs.GetValueOrDefault(owner) != epoch.Value))
             {
                 throw new InvalidOperationException(
                     $"Runtime extension owner '{owner}' is currently revoked.");
@@ -439,13 +597,13 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
     }
 
     private bool TryGetOwned<TService>(
-        string owner,
+        string owner, int epoch,
         [NotNullWhen(true)] out TService? service)
         where TService : class
     {
         lock (_gate)
         {
-            if (_revokedOwners.Contains(owner))
+            if (_revokedOwners.Contains(owner) || _ownerEpochs.GetValueOrDefault(owner) != epoch)
             {
                 service = null;
                 return false;
@@ -485,14 +643,16 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
         contract == typeof(INativeCallAdmissionControl);
 
     private static bool IsGameThreadFunctionContract(Type contract) =>
-        contract == typeof(IGameThreadFunctionTransport);
+        contract == typeof(IGameThreadFunctionTransport) ||
+        contract == typeof(IGameThreadReferenceTransport);
 
     private sealed class OwnerServiceView(
         RuntimeServiceRegistry owner,
         string ownerId,
         int ownerEpoch,
         bool allowNativeAuthority,
-        bool allowGameThreadFunctions) : IRuntimeServiceRegistry
+        bool allowGameThreadFunctions,
+        bool allowEventPublishing) : IRuntimeServiceRegistry
     {
         public bool TryGet<TService>(
             [NotNullWhen(true)] out TService? service)
@@ -511,7 +671,15 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
                 service = null;
                 return false;
             }
-            return owner.TryGetOwned(ownerId, out service);
+            if (contract == typeof(IRuntimeEventPublisher))
+            {
+                service = allowEventPublishing
+                    ? (TService)(object)new ScopedEventPublisher(
+                        owner, ownerId, ownerEpoch)
+                    : null;
+                return service is not null;
+            }
+            return owner.TryGetOwned(ownerId, ownerEpoch, out service);
         }
 
         public TService GetRequired<TService>()
@@ -530,7 +698,7 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
                 throw new InvalidOperationException(
                     $"Runtime extension owner scope '{ownerId}' is no longer active.");
             }
-            owner.RegisterOwned(ownerId, service, scriptVisible: true);
+            owner.RegisterOwned(ownerId, service, scriptVisible: true, epoch: ownerEpoch);
         }
 
         public void RegisterRuntimeOnly<TService>(TService service)
@@ -541,7 +709,29 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
                 throw new InvalidOperationException(
                     $"Runtime extension owner scope '{ownerId}' is no longer active.");
             }
-            owner.RegisterOwned(ownerId, service, scriptVisible: false);
+            owner.RegisterOwned(ownerId, service, scriptVisible: false, epoch: ownerEpoch);
+        }
+    }
+
+    private sealed class ScopedEventPublisher(
+        RuntimeServiceRegistry owner,
+        string ownerId,
+        int ownerEpoch) : IRuntimeEventPublisher
+    {
+        public ulong InterestRevision =>
+            owner.GetEventInterestRevision(ownerId, ownerEpoch);
+
+        public IReadOnlyCollection<uint> SnapshotInterestIds() =>
+            owner.GetEventInterestIds(ownerId, ownerEpoch);
+
+        public void SetAvailable(bool available)
+        {
+            owner.SetEventAvailability(ownerId, ownerEpoch, available);
+        }
+
+        public void Publish(ScriptEventRecord value)
+        {
+            owner.PublishEvent(ownerId, ownerEpoch, value);
         }
     }
 
@@ -562,6 +752,408 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
     }
 }
 
+internal sealed class ScriptEventBroker : IScriptEventFeed
+{
+    private const int MaximumSubscriptionCapacity = 2048;
+    private const int MaximumDeliveriesPerSubscriberFrame = 64;
+    private const int MaximumDistinctEventIds = 128;
+    private const uint MaximumEventIdExclusive = 512;
+    private readonly Lock _gate = new();
+    private readonly Dictionary<uint, EventRoute> _byEventId = [];
+    private readonly HashSet<Subscription> _subscriptions = [];
+    private string? _sourceOwner;
+    private ulong _revision;
+    private ulong _lossCount;
+    private ulong _interestRevision;
+    private ulong _hostFrameIndex;
+    private ulong _frameRevision;
+
+    internal void AdvanceFrame(ulong hostFrameIndex)
+    {
+        lock (_gate)
+        {
+            if (_hostFrameIndex != hostFrameIndex || _frameRevision == 0)
+            {
+                _hostFrameIndex = hostFrameIndex;
+                ++_frameRevision;
+            }
+        }
+    }
+
+    internal ulong InterestRevision
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _interestRevision;
+            }
+        }
+    }
+
+    internal IReadOnlyCollection<uint> SnapshotInterestIds()
+    {
+        lock (_gate)
+        {
+            return [.. _byEventId.Keys];
+        }
+    }
+
+    public ScriptEventFeedAvailability Availability
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _sourceOwner is null
+                    ? ScriptEventFeedAvailability.Unavailable
+                    : ScriptEventFeedAvailability.Available;
+            }
+        }
+    }
+
+    public ulong ContinuityRevision
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _revision;
+            }
+        }
+    }
+
+    public ulong DroppedDeliveryCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _lossCount;
+            }
+        }
+    }
+
+    public IScriptEventSubscription Subscribe(
+        IEnumerable<uint> eventIds,
+        CancellationToken lifetimeToken,
+        int capacity = 256,
+        int entityHandle = 0)
+    {
+        ArgumentNullException.ThrowIfNull(eventIds);
+        if (!lifetimeToken.CanBeCanceled)
+        {
+            throw new ArgumentException(
+                "A cancellable lifecycle token is required.",
+                nameof(lifetimeToken));
+        }
+        lifetimeToken.ThrowIfCancellationRequested();
+        ArgumentOutOfRangeException.ThrowIfLessThan(capacity, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(
+            capacity, MaximumSubscriptionCapacity);
+        HashSet<uint> ids = [.. eventIds];
+        if (ids.Count == 0)
+        {
+            throw new ArgumentException(
+                "At least one event id is required for a subscription.",
+                nameof(eventIds));
+        }
+        if (ids.Any(static id => id >= MaximumEventIdExclusive))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(eventIds),
+                "The current native event bridge accepts raw event ids below 512.");
+        }
+        Subscription subscription = new(this, ids, capacity, entityHandle);
+        lock (_gate)
+        {
+            if (_sourceOwner is null)
+            {
+                throw new ScriptEventSourceUnavailableException(
+                    "No active event source is available and no backup was selected.");
+            }
+            int newIds = ids.Count(id => !_byEventId.ContainsKey(id));
+            if (_byEventId.Count + newIds > MaximumDistinctEventIds)
+            {
+                throw new InvalidOperationException(
+                    "The shared event feed has reached its distinct event-id limit.");
+            }
+            _subscriptions.Add(subscription);
+            foreach (uint eventId in ids)
+            {
+                if (!_byEventId.TryGetValue(eventId, out EventRoute? route))
+                {
+                    route = new();
+                    _byEventId.Add(eventId, route);
+                }
+                if (entityHandle == 0)
+                {
+                    route.Wildcard.Add(subscription);
+                }
+                else
+                {
+                    if (!route.ByEntityHandle.TryGetValue(
+                            entityHandle, out HashSet<Subscription>? subscribers))
+                    {
+                        subscribers = [];
+                        route.ByEntityHandle.Add(entityHandle, subscribers);
+                    }
+                    subscribers.Add(subscription);
+                }
+            }
+            ++_interestRevision;
+        }
+        subscription.AttachLifetime(lifetimeToken);
+        return subscription;
+    }
+
+    internal void SetAvailable(string owner, bool available)
+    {
+        lock (_gate)
+        {
+            if (!available)
+            {
+                RetireOwner(owner);
+                return;
+            }
+            if (_sourceOwner is not null &&
+                !_sourceOwner.Equals(owner, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    "An event source is already active for the current runtime.");
+            }
+            if (_sourceOwner is null)
+            {
+                _sourceOwner = owner;
+                ++_revision;
+            }
+        }
+    }
+
+    internal void RevokeOwner(string owner)
+    {
+        lock (_gate)
+        {
+            RetireOwner(owner);
+        }
+    }
+
+    private void RetireOwner(string owner)
+    {
+        if (_sourceOwner is null ||
+            !_sourceOwner.Equals(owner, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+        _sourceOwner = null;
+        ++_revision;
+        foreach (Subscription subscription in _subscriptions)
+        {
+            ulong discarded = (ulong)subscription.ClearPending();
+            _lossCount += discarded;
+        }
+    }
+
+    internal void Publish(string owner, ScriptEventRecord value)
+    {
+        lock (_gate)
+        {
+            if (_sourceOwner is null ||
+                !_sourceOwner.Equals(owner, StringComparison.OrdinalIgnoreCase) ||
+                !_byEventId.TryGetValue(value.EventId, out EventRoute? route))
+            {
+                return;
+            }
+            Deliver(route.Wildcard, value);
+            DeliverForEntity(route, value.RelatedEntityHandle, value);
+            if (value.DispatchEntityHandle != value.RelatedEntityHandle)
+            {
+                DeliverForEntity(route, value.DispatchEntityHandle, value);
+            }
+        }
+    }
+
+    private void DeliverForEntity(
+        EventRoute route, int entityHandle, ScriptEventRecord value)
+    {
+        if (entityHandle != 0 &&
+            route.ByEntityHandle.TryGetValue(
+                entityHandle, out HashSet<Subscription>? subscribers))
+        {
+            Deliver(subscribers, value);
+        }
+    }
+
+    private void Deliver(
+        HashSet<Subscription> subscribers, ScriptEventRecord value)
+    {
+        foreach (Subscription subscription in subscribers)
+        {
+            if (subscription.Enqueue(value))
+            {
+                ++_lossCount;
+            }
+        }
+    }
+
+    private void Unsubscribe(Subscription subscription)
+    {
+        lock (_gate)
+        {
+            if (!_subscriptions.Remove(subscription))
+            {
+                return;
+            }
+            foreach (uint eventId in subscription.EventIds)
+            {
+                EventRoute route = _byEventId[eventId];
+                if (subscription.EntityHandle == 0)
+                {
+                    route.Wildcard.Remove(subscription);
+                }
+                else if (route.ByEntityHandle.TryGetValue(
+                             subscription.EntityHandle,
+                             out HashSet<Subscription>? listeners))
+                {
+                    listeners.Remove(subscription);
+                    if (listeners.Count == 0)
+                    {
+                        route.ByEntityHandle.Remove(subscription.EntityHandle);
+                    }
+                }
+                if (route.Wildcard.Count == 0 && route.ByEntityHandle.Count == 0)
+                {
+                    _byEventId.Remove(eventId);
+                }
+            }
+            ++_interestRevision;
+            subscription.ClearPending();
+        }
+    }
+
+    private sealed class EventRoute
+    {
+        internal HashSet<Subscription> Wildcard { get; } = [];
+
+        internal Dictionary<int, HashSet<Subscription>> ByEntityHandle { get; } = [];
+    }
+
+    private sealed class Subscription(
+        ScriptEventBroker owner,
+        HashSet<uint> eventIds,
+        int capacity,
+        int entityHandle) : IScriptEventSubscription
+    {
+        private readonly Queue<ScriptEventRecord> _pending = new();
+        private CancellationTokenRegistration _lifetimeRegistration;
+        private bool _disposed;
+        private ulong _dropped;
+        private ulong _observedFrameRevision;
+        private int _deliveredThisFrame;
+
+        internal HashSet<uint> EventIds { get; } = eventIds;
+
+        internal int EntityHandle { get; } = entityHandle;
+
+        internal void AttachLifetime(CancellationToken token)
+        {
+            CancellationTokenRegistration registration = token.Register(
+                static state => ((Subscription)state!).Dispose(), this);
+            lock (owner._gate)
+            {
+                if (_disposed)
+                {
+                    registration.Unregister();
+                }
+                else
+                {
+                    _lifetimeRegistration = registration;
+                }
+            }
+        }
+
+        public ulong DroppedCount
+        {
+            get
+            {
+                lock (owner._gate)
+                {
+                    return _dropped;
+                }
+            }
+        }
+
+        internal bool Enqueue(ScriptEventRecord value)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+            bool dropped = _pending.Count == capacity;
+            if (dropped)
+            {
+                _pending.Dequeue();
+                ++_dropped;
+            }
+            _pending.Enqueue(value);
+            return dropped;
+        }
+
+        internal int ClearPending()
+        {
+            int discarded = _pending.Count;
+            _dropped += (ulong)discarded;
+            _pending.Clear();
+            return discarded;
+        }
+
+        public bool TryRead(out ScriptEventRecord value)
+        {
+            lock (owner._gate)
+            {
+                if (!_disposed && owner._sourceOwner is null)
+                {
+                    throw new ScriptEventSourceUnavailableException(
+                        "The subscribed event source became unavailable and no backup was selected.");
+                }
+                if (_observedFrameRevision != owner._frameRevision)
+                {
+                    _observedFrameRevision = owner._frameRevision;
+                    _deliveredThisFrame = 0;
+                }
+                if (_deliveredThisFrame >= MaximumDeliveriesPerSubscriberFrame)
+                {
+                    value = default;
+                    return false;
+                }
+                if (!_disposed && _pending.TryDequeue(out value))
+                {
+                    ++_deliveredThisFrame;
+                    return true;
+                }
+            }
+            value = default;
+            return false;
+        }
+
+        public void Dispose()
+        {
+            CancellationTokenRegistration registration;
+            lock (owner._gate)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                _disposed = true;
+                registration = _lifetimeRegistration;
+            }
+            registration.Unregister();
+            owner.Unsubscribe(this);
+        }
+    }
+}
+
 internal sealed record RuntimeExtensionDescriptor(
     string Id,
     string AssemblyName,
@@ -569,7 +1161,7 @@ internal sealed record RuntimeExtensionDescriptor(
     IReadOnlyList<string> Provides,
     IReadOnlyList<string> Requires,
     IReadOnlyList<string> ConditionalRequires,
-    IReadOnlyList<string> ReferencedAssemblyNames);
+    IReadOnlyList<string> ProviderIds);
 
 internal static class ManagedAssemblyMetadata
 {
@@ -694,16 +1286,24 @@ internal static class RuntimeExtensionDiscovery
             }
         }
 
-        HashSet<string> ids = [with(StringComparer.OrdinalIgnoreCase)];
-        foreach (RuntimeExtensionDescriptor descriptor in result)
+        var comparer = StringComparer.OrdinalIgnoreCase;
+        var byAssembly = result.ToDictionary(item => item.AssemblyName, comparer);
+        var duplicates = result.GroupBy(item => item.Id, comparer)
+            .Where(group => group.Skip(1).Any()).Select(group => group.Key).ToHashSet(comparer);
+        List<RuntimeExtensionDescriptor> accepted = [];
+        foreach (var item in result)
         {
-            if (!ids.Add(descriptor.Id))
+            if (duplicates.Contains(item.Id))
             {
-                throw new InvalidOperationException(
-                    $"Runtime extension id '{descriptor.Id}' is duplicated.");
+                log.Error($"Duplicate runtime extension id '{item.Id}'.");
+                continue;
             }
+            if (!snapshot.TryGet(item.AssemblyName, out var image)) continue;
+            string[] providers = [.. image.Dependencies.Where(byAssembly.ContainsKey)
+                .Select(name => byAssembly[name].Id)];
+            accepted.Add(item with { ProviderIds = Array.AsReadOnly(providers) });
         }
-        return result;
+        return accepted.AsReadOnly();
     }
 
     private static RuntimeExtensionDescriptor? Inspect(
@@ -737,18 +1337,10 @@ internal static class RuntimeExtensionDiscovery
         string assemblyName = metadata.GetString(
             metadata.GetAssemblyDefinition().Name);
         string id = Required(values, RuntimeExtensionMetadataKeys.Id);
+        if (id.Equals(RuntimeServiceRegistry.CoreOwner, StringComparison.OrdinalIgnoreCase) ||
+            id.Equals(RuntimeImageAdmission.ProviderName, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"Extension id '{id}' is reserved.");
         string entryType = Required(values, RuntimeExtensionMetadataKeys.EntryType);
-
-        HashSet<string> references = [with(StringComparer.OrdinalIgnoreCase)];
-        foreach (AssemblyReferenceHandle handle in metadata.AssemblyReferences)
-        {
-            AssemblyReference reference = metadata.GetAssemblyReference(handle);
-            string referencedName = metadata.GetString(reference.Name);
-            if (!string.IsNullOrWhiteSpace(referencedName))
-            {
-                references.Add(referencedName);
-            }
-        }
 
         return new(
             id,
@@ -757,10 +1349,7 @@ internal static class RuntimeExtensionDiscovery
             ParseCapabilities(values, RuntimeExtensionMetadataKeys.Provides),
             ParseCapabilities(values, RuntimeExtensionMetadataKeys.Requires),
             ParseCapabilities(values, RuntimeExtensionMetadataKeys.ConditionalRequires),
-            Array.AsReadOnly(
-                [.. references.OrderBy(
-                    value => value,
-                    StringComparer.OrdinalIgnoreCase)]));
+            []);
     }
 
     private static string Required(

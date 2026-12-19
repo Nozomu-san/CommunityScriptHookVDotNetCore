@@ -6,9 +6,12 @@
     <Platforms>x64</Platforms>
     <AssemblyTitle>Low Level In-Game Events</AssemblyTitle>
     <Authors>Nozomu-san</Authors>
-    <AssemblyVersion>23.11.2026.0</AssemblyVersion>
-    <FileVersion>23.11.2026.0</FileVersion>
+    <AssemblyVersion>19.12.2026.0</AssemblyVersion>
+    <FileVersion>19.12.2026.0</FileVersion>
   </PropertyGroup>
+  <Target Name="PostBuild" AfterTargets="PostBuildEvent">
+    <Exec Command="copy /Y &quot;$(TargetPath)&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V\extensions\$(TargetFileName)&quot; || exit /b 1&#xA;copy /Y &quot;$(TargetPath)&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V Enhanced\extensions\$(TargetFileName)&quot; || exit /b 1" />
+  </Target>
   <ItemGroup>
     <Reference Include="CommunityScriptHookVDotNetCore">
       <HintPath>..\CommunityScriptHookVDotNetCore\bin\x64\Release\net11.0\CommunityScriptHookVDotNetCore.dll</HintPath>
