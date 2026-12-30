@@ -41,13 +41,12 @@ internal sealed class LocalNativeMemoriesExtension :
                 "LocalNativeMemories is already initialized.");
         }
 
-        OpenLog(context);
-
-        LocalGameEdition edition = LocalProcess.ResolveEdition();
-        GameMemoryProfile profile = GameMemoryProfile.Resolve(edition);
+        MemoryLayoutSettings settings = new(GameMemoryProfile.Resolve(LocalProcess.ResolveEdition()));
+        GameMemoryProfile configured = OpenSettings(context, settings);
         IGameThreadFunctionTransport gameThread =
             context.Services.GetRequired<IGameThreadFunctionTransport>();
         LocalMemoryService memory = new();
+        ActiveMemoryProfile profile = new(settings.SelectDirect(memory, configured));
         EntityAddressResolver addressResolver = new(memory, profile);
         PoolVerification poolVerification = new(memory, profile);
         PoolBackendResolver poolBackends = new(memory, profile, poolVerification);
@@ -70,19 +69,28 @@ internal sealed class LocalNativeMemoriesExtension :
             pools,
             addressResolver,
             _log,
-            context.Services.GetRequired<IRuntimeDiagnosticSink>());
+            context.Services,
+            profile,
+            settings,
+            configured,
+            SettingsPath(context));
         return Task.CompletedTask;
     }
 
-    private void OpenLog(RuntimeExtensionContext context)
+    private static string SettingsPath(RuntimeExtensionContext context) =>
+        Path.Combine(context.ExtensionsDirectory, "LocalNativeMemories.ini");
+
+    private GameMemoryProfile OpenSettings(RuntimeExtensionContext context, MemoryLayoutSettings layout)
     {
         const string source = "LocalNativeMemories";
         string directory = context.ExtensionsDirectory;
+        GameMemoryProfile profile = layout.BuiltIn;
         try
         {
             RuntimeIniResult settings = RuntimeIni.LoadOrCreate(
-                Path.Combine(directory, source + ".ini"),
-                [new("LogEnabled", "true", RuntimeIni.NormalizeBoolean)]);
+                SettingsPath(context),
+                [new("LogEnabled", "true", RuntimeIni.NormalizeBoolean), .. layout.Entries]);
+            profile = layout.Read(settings);
             _log = RuntimeFileLog.Open(source, Path.Combine(directory, source + ".log"),
                 settings.GetBoolean("LogEnabled"));
             if (RuntimeFileLog.IsAvailable && !_log.IsOpen)
@@ -92,8 +100,9 @@ internal sealed class LocalNativeMemoriesExtension :
         catch (Exception exception)
         {
             context.Services.GetRequired<IRuntimeWarningSink>().Warning(
-                $"LocalNativeMemories logging configuration failed: {exception.Message}", source);
+                $"LocalNativeMemories settings could not be read; built-in values are used: {exception.Message}", source);
         }
+        return profile;
     }
 
     public bool AdvanceAdmissionFrame(RuntimeExtensionFrameContext context) =>
@@ -106,7 +115,7 @@ internal sealed class LocalNativeMemoriesExtension :
     {
         if (IsDiagnosticOnly)
         {
-            _admission?.AdvanceDiagnostics();
+            _admission?.AdvanceDiagnostics(context.HostFrameIndex);
             return;
         }
         EntityPools? pools = _pools;

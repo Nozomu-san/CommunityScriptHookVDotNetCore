@@ -9,8 +9,9 @@ namespace DeveloperConsole.Source;
 internal sealed class ConsoleSession : IDisposable
 {
     private const int MaximumRows = 512;
-    private const int MaximumCommandBytes = 64;
+    private const int MaximumCommandBytes = 1024;
     private const long CloseGuardMilliseconds = 200;
+    private const long CaretBlinkMilliseconds = 500;
     private readonly ConsoleInput _input;
     private readonly ConsoleLog _log;
     private readonly ConsoleConfiguration _configuration;
@@ -23,6 +24,16 @@ internal sealed class ConsoleSession : IDisposable
     private bool _resumeMirror;
     private bool _mirrorAvailable;
     internal bool MirrorEnabled => _mirrorEnabled;
+    private readonly ConsoleCommands _commands;
+    private readonly ConsoleSuggestions _suggestions;
+    private readonly Dictionary<(string Text, float Scale), float> _widths = [];
+    private long _caretSince;
+    private bool _caretVisible = true;
+    private bool _recalled;
+    private CheatCommands? _cheats;
+    private readonly Func<IGameModelCatalog?> _models;
+    private KeyBindings? _keyBindings;
+    internal CommandLists Lists { get; }
     private readonly List<ConsoleLine> _rows = [with(MaximumRows)];
     private readonly List<ConsoleKey> _keys = [];
     private readonly List<string> _history = [];
@@ -36,7 +47,7 @@ internal sealed class ConsoleSession : IDisposable
     private bool _disposed;
 
     internal ConsoleSession(string directory, ConsoleConfiguration configuration, IScriptHookInput input,
-        IRuntimeDiagnosticSink diagnostics)
+        IRuntimeDiagnosticSink diagnostics, IRuntimeServiceRegistry services)
     {
         _configuration = configuration;
         _directory = directory;
@@ -46,6 +57,14 @@ internal sealed class ConsoleSession : IDisposable
         catch { _overlay.Dispose(); throw; }
         try { _log = new ConsoleLog(directory, configuration.LogEnabled); }
         catch { _input.Dispose(); _overlay.Dispose(); throw; }
+        _commands = new(this, services.GetRequired<IRuntimeCommands>(), () => services.TryGet<IGameTargets>(out var targets) ? targets : null);
+        _ = Isolate("NativeCall", () => new NativeCommands(_commands, configuration, services));
+        _ = Isolate("Call", () => new CallCommand(_commands, services.GetRequired<IRuntimeCallables>(), message => Write(ConsoleLogLevel.Error, message)));
+        Lists = new(this, _commands, directory, services.GetRequired<IReloadRuntimeHost>());
+        _keyBindings = Isolate("BindKey", () => new KeyBindings(_commands, input, configuration, directory, diagnostics));
+        _models = () => services.TryGet<IGameModelCatalog>(out var models) ? models : null;
+        _cheats = Isolate("CheatMode", () => new CheatCommands(_commands, services.GetRequired<IStandardNatives>(), _models, Write));
+        _suggestions = new(_commands);
         if (_mirrorEnabled) _mirrorAvailable = _log.StartMirror(Append, replay: true);
         Write(ConsoleLogLevel.Information, "DeveloperConsole ready. Type Help for available commands.");
     }
@@ -58,7 +77,20 @@ internal sealed class ConsoleSession : IDisposable
             _resumeMirror = false;
             if (_mirrorEnabled) _mirrorAvailable = _log.StartMirror(Append, replay: false);
         }
-        if (!_input.IsForeground(frameIndex))
+        bool foreground = _input.IsForeground(frameIndex);
+        IReadOnlyList<string> pressed = [];
+        Isolate("BindKey", ref _keyBindings, keys =>
+        {
+            if (foreground && !_open) pressed = keys.ReadPressed(frameIndex);
+            else keys.Reset();
+        });
+        if ((pressed.Count != 0 || Lists.HasWork || _cheats is { HasWork: true }) && CanUseConsole())
+        {
+            foreach (string command in pressed) Execute(command, echo: true);
+            Lists.Advance();
+            Isolate("CheatMode", ref _cheats, cheats => cheats.Advance());
+        }
+        if (!foreground)
         {
             if (_open || _guardUntil != 0) Close(guard: false);
             _input.ResetToggle();
@@ -79,6 +111,8 @@ internal sealed class ConsoleSession : IDisposable
                 _open = true;
                 _guardUntil = 0;
                 _input.BeginTyping();
+                Isolate("CheatMode", ref _cheats, _ => _models()?.Prepare());
+                _caretSince = Environment.TickCount64;
                 _presentedRevision = -1;
             }
         }
@@ -94,9 +128,43 @@ internal sealed class ConsoleSession : IDisposable
         {
             if (key.VirtualKey == 0x1B) { Close(guard: true); break; }
             HandleKey(key);
+            _caretSince = Environment.TickCount64;
+            Interlocked.Increment(ref _revision);
+        }
+        bool visible = (Environment.TickCount64 - _caretSince) / CaretBlinkMilliseconds % 2 == 0;
+        if (visible != _caretVisible)
+        {
+            _caretVisible = visible;
             Interlocked.Increment(ref _revision);
         }
         if (_open) Present();
+    }
+
+    private T? Isolate<T>(string name, Func<T> create) where T : class
+    {
+        try { return _commands.Group(name, create); }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            ReportOff(name, exception);
+            return null;
+        }
+    }
+
+    private void Isolate<T>(string name, ref T? part, Action<T> use) where T : class
+    {
+        if (part is null) return;
+        try { use(part); }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            part = null;
+            ReportOff(name, exception);
+        }
+    }
+
+    private void ReportOff(string name, Exception exception)
+    {
+        _commands.Refuse(name, exception.Message);
+        Write(ConsoleLogLevel.Warning, $"{name} is off: {exception.Message}");
     }
 
     private static bool CanUseConsole() =>
@@ -122,14 +190,54 @@ internal sealed class ConsoleSession : IDisposable
         {
             revision = Volatile.Read(ref _revision);
             snapshot = ConsoleRenderer.Build(_rows, _scroll, _draft, _cursor, _configuration.ConsoleInput,
-                _configuration.LogEnabled, _log.IsWriting, _mirrorEnabled, _mirrorAvailable);
+                _configuration.LogEnabled, _log.IsWriting, _mirrorEnabled, _mirrorAvailable,
+                _suggestions, _caretVisible, Measure);
         }
         if (!_overlay.Present(snapshot, true)) { Close(guard: false); return; }
         _presentedRevision = revision;
     }
 
+    private float Measure(string text, float scale)
+    {
+        if (_widths.TryGetValue((text, scale), out float known)) return known;
+        if (_widths.Count > 64) _widths.Clear();
+        const string end = "|";
+        float width = MeasureNative(text + end, scale) - MeasureNative(end, scale);
+        return _widths[(text, scale)] = float.IsFinite(width) ? Math.Clamp(width, 0f, .87f) : 0f;
+    }
+
+    private static float MeasureNative(string text, float scale)
+    {
+        StandardNatives.SET_TEXT_FONT(0);
+        StandardNatives.SET_TEXT_SCALE(scale, scale);
+        StandardNatives.BEGIN_TEXT_COMMAND_GET_SCREEN_WIDTH_OF_DISPLAY_TEXT("STRING");
+        StandardNatives.ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME(text.Replace('~', '-'));
+        return StandardNatives.END_TEXT_COMMAND_GET_SCREEN_WIDTH_OF_DISPLAY_TEXT(true);
+    }
+
+    private void UpdateSuggestions()
+    {
+        try
+        {
+            if (_recalled || _draft.Length == 0) _suggestions.Clear();
+            else _suggestions.Update(_draft, _cursor);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            _suggestions.Clear();
+            Write(ConsoleLogLevel.Warning, "Suggestions are unavailable: " + exception.Message);
+        }
+    }
+
+    private void AcceptSuggestion()
+    {
+        (_draft, _cursor) = _suggestions.Accept(_draft);
+        _recalled = false;
+    }
+
     private void Close(bool guard)
     {
+        _suggestions.Clear();
         _open = false;
         _overlay.Clear(guard);
         _presentedRevision = -1;
@@ -142,6 +250,24 @@ internal sealed class ConsoleSession : IDisposable
     }
 
     private void HandleKey(ConsoleKey key)
+    {
+        bool listed = _suggestions.Items.Count != 0;
+        switch (key.VirtualKey)
+        {
+            case 0x26 or 0x28 when listed: _suggestions.Move(key.VirtualKey == 0x26 ? -1 : 1); return;
+            case 0x21 or 0x22: EditDraft(key); return;
+            case 0x09 when !listed: return;
+            case 0x09:
+            case 0x0D when listed && _suggestions.SelectionMoved: AcceptSuggestion(); break;
+            default:
+                _recalled = key.VirtualKey is 0x26 or 0x28 || _recalled && key.Text.Length == 0 && key.VirtualKey is not (0x08 or 0x2E);
+                EditDraft(key);
+                break;
+        }
+        UpdateSuggestions();
+    }
+
+    private void EditDraft(ConsoleKey key)
     {
         switch (key.VirtualKey)
         {
@@ -232,8 +358,28 @@ internal sealed class ConsoleSession : IDisposable
         _historyIndex = _history.Count;
         _historyDraft = "";
         lock (_rowGate) _scroll = 0;
-        Write(ConsoleLogLevel.Information, "> " + command);
-        ConsoleCommands.Execute(this, command);
+        string[] commands = [.. ConsoleCommands.Split(command)];
+        if (commands.Length == 1) Execute(command, echo: true);
+        else
+        {
+            Write(ConsoleLogLevel.Information, "> " + command);
+            Lists.Start("Console", command);
+        }
+    }
+
+    internal void Execute(string command, bool echo, string origin = "")
+    {
+        if (echo) Write(ConsoleLogLevel.Information, "> " + command);
+        try
+        {
+            string result = ConsoleCommands.Format(_commands.Execute(command));
+            foreach (string line in result.Split('\n', StringSplitOptions.RemoveEmptyEntries)) Write(ConsoleLogLevel.Information, line.TrimEnd('\r'));
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            Write(exception is ArgumentException or InvalidOperationException ? ConsoleLogLevel.Warning : ConsoleLogLevel.Error,
+                origin + exception.Message);
+        }
     }
 
     internal void Write(ConsoleLogLevel level, string message)
@@ -300,6 +446,9 @@ internal sealed class ConsoleSession : IDisposable
     internal void Quiesce()
     {
         Close(guard: false);
+        Lists.StopAll();
+        _cheats?.Reset();
+        _keyBindings?.Reset();
         _input.ResetToggle();
         _log.StopMirror();
         _mirrorAvailable = false;
@@ -324,7 +473,7 @@ internal sealed class ConsoleSession : IDisposable
         _draft = "";
         _cursor = 0;
         _scroll = 0;
-        try { _input.Dispose(); }
+        try { _commands.Dispose(); _keyBindings?.Dispose(); _input.Dispose(); }
         finally { _log.Dispose(); }
     }
 }

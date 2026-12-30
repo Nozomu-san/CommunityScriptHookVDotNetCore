@@ -12,10 +12,6 @@ internal readonly record struct PoolAdmissionEvidence(
 
 internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILocalEntityIdentityNotifications
 {
-    private const int LocalSlotsPerHostFrame = 16;
-    private const int MaximumHandleResolutionsPerHostFrame = 1;
-    private static readonly long HostFrameBudgetTicks =
-        Math.Max(1L, Stopwatch.Frequency / 1000L);
     private const int MaximumIdentityQueue = 256;
     private const int MaximumIdentityCache = 512;
     private static readonly LocalPoolKinds[] PoolOrder =
@@ -24,7 +20,7 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
         LocalPoolKinds.Vehicles,
         LocalPoolKinds.Objects
     ];
-    private static readonly long RefreshIntervalTicks = Stopwatch.Frequency;
+    private static readonly long RefreshIntervalTicks = Stopwatch.Frequency / 4L;
     private static readonly long IdentitySuccessLifetimeTicks =
         checked(Stopwatch.Frequency * 2L);
     private static readonly long IdentityFailureLifetimeTicks =
@@ -47,7 +43,6 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
     private readonly HashSet<nint> _identityPending = [];
     private readonly Dictionary<nint, CachedIdentity> _identityCache = [];
     private LocalPoolKinds _demanded;
-    private int _roundRobinIndex;
     private ulong _nextRevision;
     private ulong _identityRequestsAccepted;
     private ulong _identitySuccessCacheHits;
@@ -187,9 +182,7 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
         return result.IsSuccess && result.Value > 0;
     }
 
-    internal Action? AdmissionFallback { set => _backends.AdmissionFallback = value; }
-
-    internal LocalDataResult<PoolAdmissionEvidence> VerifyAdmissionPool(LocalPoolKinds kind, out string details, Action? fallback = null)
+    internal LocalDataResult<PoolAdmissionEvidence> VerifyAdmissionPool(LocalPoolKinds kind, out string details)
     {
         details = "stage=invalid-pool-kind";
         if (!IsSingleKind(kind)) return LocalDataResult<PoolAdmissionEvidence>.Failed(LocalDataStatus.InvalidRequest);
@@ -210,7 +203,7 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
             }
             foreach (var tier in new[] { PoolBackendKind.PrimaryPattern, PoolBackendKind.RecoveryPattern })
             {
-                if (tier == PoolBackendKind.RecoveryPattern) fallback?.Invoke();
+                if (tier == PoolBackendKind.RecoveryPattern) _backends.ReportFallback(kind);
                 var candidates = _backends.ResolvePoolCandidates(kind, tier);
                 if (!candidates.IsSuccess) { details = $"stage=profile-search backend={tier} status={candidates.Status}"; continue; }
                 List<(PoolBackendLocation Location, PoolAdmissionProbe Probe, LocalPoolStatistics Counts)> verified = [];
@@ -224,6 +217,7 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
                 var (Location, Probe, Counts) = verified[0];
                 if (!VerifyGuidSample(Probe)) { details = $"stage=guid-verification backend={tier} result=FAIL"; continue; }
                 _admittedPools.Add(kind, Location);
+                _backends.Promote(Location);
                 details = $"stage=profile-admission backend={tier} result=PASS";
                 return LocalDataResult<PoolAdmissionEvidence>.Succeeded(new(kind, Counts,
                     Probe.OccupiedCount, Probe.Sample.IsAllocated));
@@ -232,9 +226,19 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
         }
     }
 
-    internal string? FindHiddenGuidEvidence(CancellationToken token) => _backends.FindHiddenGuidEvidence(token);
+    internal void Reset()
+    {
+        lock (_gate)
+        {
+            _admittedPools.Clear();
+            _backends.Reset();
+        }
+    }
 
-    internal string? FindHiddenPoolEvidence(LocalPoolKinds kind, CancellationToken token)
+    internal string? FindHiddenGuidEvidence(CancellationToken token, ref GameMemoryProfile hidden) =>
+        _backends.FindHiddenGuidEvidence(token, ref hidden);
+
+    internal string? FindHiddenPoolEvidence(LocalPoolKinds kind, CancellationToken token, ref GameMemoryProfile hidden)
     {
         var candidates = _backends.FindDiagnosticPoolCandidates(kind, token);
         List<(PoolBackendLocation Location, LocalPoolStatistics Statistics)> verified = [];
@@ -251,6 +255,13 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
         if (!TryProbeCandidate(selected.Location, out var second, out var current) ||
             !second.Sample.IsAllocated || current.Capacity != selected.Statistics.Capacity ||
             current.ActiveCount <= 0) return null;
+        string pattern = selected.Location.Pattern;
+        hidden = kind switch
+        {
+            LocalPoolKinds.Peds => hidden with { PedPoolPattern = pattern },
+            LocalPoolKinds.Objects => hidden with { ObjectPoolPattern = pattern },
+            _ => hidden with { VehicleAllocatorPattern = pattern }
+        };
         return $"pool={kind}; candidate=0x{selected.Location.Address:X}; capacity={current.Capacity}; " +
             $"direct={current.ActiveCount}; enumerated={second.OccupiedCount}; independent structural observations=2; GUID execution=not attempted; admission=no.";
     }
@@ -472,20 +483,10 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
                 counts.IsSuccess ? counts.Value : null);
         }
 
-        long deadline = Stopwatch.GetTimestamp() + HostFrameBudgetTicks;
         lock (_gate)
         {
             long now = Stopwatch.GetTimestamp();
-            int remainingHandleResolutions = MaximumHandleResolutionsPerHostFrame;
-            int identityBudget = ResolveIdentityBudget();
-            while (identityBudget > 0 &&
-                   remainingHandleResolutions > 0 &&
-                   Stopwatch.GetTimestamp() < deadline &&
-                   AdvanceIdentity(now))
-            {
-                --identityBudget;
-                --remainingHandleResolutions;
-            }
+            while (AdvanceIdentity(now)) { }
 
             if (_demanded is LocalPoolKinds.None)
             {
@@ -494,47 +495,8 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
                 return;
             }
 
-            int remainingSlots = LocalSlotsPerHostFrame;
-            int withoutProgress = 0;
-
-            while (remainingSlots > 0 &&
-                   remainingHandleResolutions > 0 &&
-                   Stopwatch.GetTimestamp() < deadline &&
-                   _demanded is not LocalPoolKinds.None &&
-                   withoutProgress < PoolOrder.Length)
-            {
-                LocalPoolKinds kind = PoolOrder[_roundRobinIndex];
-                _roundRobinIndex = (_roundRobinIndex + 1) % PoolOrder.Length;
-
-                if (!_demanded.HasFlag(kind))
-                {
-                    ++withoutProgress;
-                    continue;
-                }
-
-                bool progressed = AdvanceKind(
-                    kind,
-                    now,
-                    remainingSlots,
-                    deadline,
-                    out int processedSlots,
-                    out bool resolvedHandle);
-
-                remainingSlots -= processedSlots;
-                if (resolvedHandle)
-                {
-                    --remainingHandleResolutions;
-                }
-
-                if (progressed)
-                {
-                    withoutProgress = 0;
-                }
-                else
-                {
-                    ++withoutProgress;
-                }
-            }
+            foreach (LocalPoolKinds kind in PoolOrder)
+                if (_demanded.HasFlag(kind)) AdvanceKind(kind, now);
             Volatile.Write(ref _pendingWork,
                 _demanded != LocalPoolKinds.None || _identityRequests.Count != 0
                     ? 1
@@ -542,17 +504,6 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
         }
     }
 
-
-    private int ResolveIdentityBudget() =>
-        _identityRequests.Count switch
-        {
-            >= 128 => 8,
-            >= 64 => 6,
-            >= 32 => 4,
-            >= 8 => 2,
-            > 0 => 1,
-            _ => 0
-        };
 
     private bool AdvanceIdentity(long now)
     {
@@ -642,7 +593,7 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
             entityAddress,
             ulong.MaxValue,
             unchecked((ulong)(nuint)virtualTable.Value),
-            IntPtr.Size);
+            nint.Size);
 
         GameThreadInt32CallResult result =
             _gameThread.InvokeInt32Guarded(
@@ -788,35 +739,23 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
             LocalDataStatus.DataUnavailable);
     }
 
-    private bool AdvanceKind(
+    private void AdvanceKind(
         LocalPoolKinds kind,
-        long now,
-        int slotBudget,
-        long deadline,
-        out int processedSlots,
-        out bool resolvedHandle)
+        long now)
     {
-        processedSlots = 0;
-        resolvedHandle = false;
-
-        if (slotBudget <= 0)
-        {
-            return false;
-        }
-
         if (!_refreshes.TryGetValue(kind, out PoolRefreshState? state))
         {
             if (now < _nextRefreshAt.GetValueOrDefault(kind))
             {
                 SatisfyDemand(kind);
-                return false;
+                return;
             }
 
             if (!TryBeginRefresh(kind, out state, out LocalDataStatus failure))
             {
                 PublishFailure(kind, failure, now);
                 SatisfyDemand(kind);
-                return false;
+                return;
             }
 
             _refreshes[kind] = state;
@@ -826,14 +765,14 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
         {
             PublishFailure(kind, LocalDataStatus.DataUnavailable, now);
             SatisfyDemand(kind);
-            return false;
+            return;
         }
 
         if (!state.HasView && !TryOpenNextCandidate(state))
         {
             PublishFailure(kind, state.LastFailure, now);
             SatisfyDemand(kind);
-            return false;
+            return;
         }
 
         if (state.VehicleView is VehiclePoolView vehicle)
@@ -841,15 +780,11 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
             if (!_verification.IsCurrent(vehicle))
             {
                 state.AbandonCandidate(LocalDataStatus.VerificationFailed);
-                return false;
+                return;
             }
             ProcessVehicleSlots(
                 state,
-                vehicle,
-                ref processedSlots,
-                slotBudget,
-                deadline,
-                ref resolvedHandle);
+                vehicle);
             if (state.SlotIndex >= vehicle.Capacity)
             {
                 CompleteCandidate(
@@ -864,15 +799,11 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
             if (!_verification.IsCurrent(fw))
             {
                 state.AbandonCandidate(LocalDataStatus.VerificationFailed);
-                return false;
+                return;
             }
             ProcessFwSlots(
                 state,
-                fw,
-                ref processedSlots,
-                slotBudget,
-                deadline,
-                ref resolvedHandle);
+                fw);
             if (state.SlotIndex >= fw.Capacity)
             {
                 CompleteCandidate(
@@ -897,8 +828,6 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
             PublishFailure(kind, state.LastFailure, now);
             SatisfyDemand(kind);
         }
-
-        return processedSlots != 0 || resolvedHandle;
     }
 
     private bool TryBeginRefresh(
@@ -981,16 +910,9 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
 
     private void ProcessFwSlots(
         PoolRefreshState state,
-        FwPoolView view,
-        ref int processed,
-        int budget,
-        long deadline,
-        ref bool resolvedHandle)
+        FwPoolView view)
     {
-        while (processed < budget &&
-               state.SlotIndex < view.Capacity &&
-               (processed == 0 || Stopwatch.GetTimestamp() < deadline) &&
-               !resolvedHandle)
+        while (state.SlotIndex < view.Capacity)
         {
             int index = state.SlotIndex;
             LocalDataResult<PoolSlotProbe> probe =
@@ -1002,7 +924,6 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
                 if (IsTransientSlotFailure(probe.Status))
                 {
                     state.SlotIndex++;
-                    ++processed;
                     continue;
                 }
                 state.AbandonCandidate(probe.Status);
@@ -1010,14 +931,12 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
             }
 
             state.SlotIndex++;
-            ++processed;
 
             if (!probe.Value.IsAllocated)
             {
                 continue;
             }
 
-            resolvedHandle = true;
             if (!TryAddHandle(
                     state,
                     probe.Value,
@@ -1031,16 +950,9 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
 
     private void ProcessVehicleSlots(
         PoolRefreshState state,
-        VehiclePoolView view,
-        ref int processed,
-        int budget,
-        long deadline,
-        ref bool resolvedHandle)
+        VehiclePoolView view)
     {
-        while (processed < budget &&
-               state.SlotIndex < view.Capacity &&
-               (processed == 0 || Stopwatch.GetTimestamp() < deadline) &&
-               !resolvedHandle)
+        while (state.SlotIndex < view.Capacity)
         {
             int index = state.SlotIndex;
             LocalDataResult<PoolSlotProbe> probe =
@@ -1052,7 +964,6 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
                 if (IsTransientSlotFailure(probe.Status))
                 {
                     state.SlotIndex++;
-                    ++processed;
                     continue;
                 }
                 state.AbandonCandidate(probe.Status);
@@ -1060,14 +971,12 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
             }
 
             state.SlotIndex++;
-            ++processed;
 
             if (!probe.Value.IsAllocated)
             {
                 continue;
             }
 
-            resolvedHandle = true;
             if (!TryAddHandle(
                     state,
                     probe.Value,
@@ -1103,18 +1012,13 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
             return true;
         }
 
-        if (!result.IsSuccess)
+        if (result.Status is GameThreadFunctionCallStatus.SessionStopping or
+            GameThreadFunctionCallStatus.AdmissionRejected)
         {
-            failure = result.Status switch
-            {
-                GameThreadFunctionCallStatus.SessionStopping or
-                GameThreadFunctionCallStatus.AdmissionRejected =>
-                    LocalDataStatus.DataUnavailable,
-                _ => LocalDataStatus.VerificationFailed
-            };
+            failure = LocalDataStatus.DataUnavailable;
             return false;
         }
-        if (result.Value == 0)
+        if (!result.IsSuccess || result.Value == 0)
         {
             return true;
         }
@@ -1163,7 +1067,7 @@ internal sealed class EntityPools : ILocalEntityPools, ILocalEntityIdentity, ILo
 
         LocalPoolSnapshot candidate = new(
             0,
-            statistics.Value,
+            statistics.Value with { ActiveCount = Math.Max(statistics.Value.ActiveCount, state.Handles.Count) },
             state.Handles.ToArray());
 
         if (!PoolVerification.IsSnapshotPlausible(candidate))

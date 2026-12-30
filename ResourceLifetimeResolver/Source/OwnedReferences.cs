@@ -7,17 +7,19 @@ namespace ResourceLifetimeResolver.Source;
 internal sealed class OwnedEntityReference : IResourceReference
 {
     private readonly ILocalEntityReferences _backend;
+    private readonly TrackedNatives _natives;
     private readonly ScriptOwnedEntityKind _kind;
     private nint _slot;
     private int _handle;
     private bool _bound;
     private bool _resolved;
 
-    internal OwnedEntityReference(ILocalEntityReferences backend, ScriptOwnedEntityKind kind)
+    internal OwnedEntityReference(ILocalEntityReferences backend, TrackedNatives natives, ScriptOwnedEntityKind kind)
     {
+        _natives = natives;
         _backend = backend;
         _kind = kind;
-        _slot = Marshal.AllocHGlobal(IntPtr.Size);
+        _slot = Marshal.AllocHGlobal(nint.Size);
         Marshal.WriteIntPtr(_slot, 0);
     }
 
@@ -48,18 +50,12 @@ internal sealed class OwnedEntityReference : IResourceReference
         };
         ulong hash = operation switch
         {
-            ResourceResolutionKind.Delete => _kind switch
-            {
-                ScriptOwnedEntityKind.Ped => 0x9614299DCB53E54BUL,
-                ScriptOwnedEntityKind.Vehicle => 0xEA386986E786A54FUL,
-                ScriptOwnedEntityKind.Object => 0x539E0AE3E6634B9FUL,
-                _ => 0xAE3CBE5BF394C9C9UL
-            },
-            ResourceResolutionKind.Relinquish => 0xB736A491E64A32CFUL,
+            ResourceResolutionKind.Delete => _natives.Deletes[_kind],
+            ResourceResolutionKind.Relinquish => _natives.Relinquish,
             _ => 0UL
         };
         ulong rejectPredicate = _kind == ScriptOwnedEntityKind.Ped && mode == GameThreadReferenceOperation.Delete
-            ? 0x12534C348C6CB68BUL : 0UL;
+            ? _natives.IsPlayer : 0UL;
         var result = _backend.Resolve(hash, _handle, _slot, mode, rejectPredicate);
         if (result.Status is GameThreadReferenceStatus.Bound or GameThreadReferenceStatus.Absent)
         {

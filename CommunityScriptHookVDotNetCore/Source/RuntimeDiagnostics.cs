@@ -96,7 +96,7 @@ internal sealed class RuntimeDiagnosticHub :
     private readonly Lock _gate = new();
     private readonly List<RuntimeDiagnosticMessage> _journal = [];
     private readonly List<WeakReference<Reader>> _readers = [];
-    private readonly Dictionary<string, RuntimeFileLog> _mirror = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, RuntimeFileLog> _mirror = [with(StringComparer.OrdinalIgnoreCase)];
     private RuntimeDiagnosticPhase _phase = RuntimeDiagnosticPhase.Brain;
     private int _readableCount;
     private int _epochStartIndex;

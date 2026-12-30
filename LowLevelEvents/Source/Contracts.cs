@@ -84,3 +84,11 @@ public interface ILowLevelCombatEventStream : ILowLevelEventContinuity
     ILowLevelSubscription<MeleeActionEvent> SubscribeMeleeActions(
         int capacity = 256);
 }
+public interface IShotTimeline : ILowLevelEventContinuity
+{
+    ILowLevelSubscription<ShotUpdate> SubscribeShots(int capacity = 256);
+    float DamageScale { get; }
+    IDisposable DeclareDamageScale(float scale);
+    float HeadDamageScale { get; }
+    IDisposable DeclareHeadDamageScale(float scale);
+}

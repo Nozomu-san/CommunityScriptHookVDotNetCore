@@ -9,8 +9,6 @@ namespace CommunityScriptHookVDotNetCore.Source;
 
 internal sealed partial class PackageManager : IReloadRuntimeHost
 {
-    private const ulong UnloadWarningFrameThreshold = 600;
-
     private enum InitialActivationState
     {
         None,
@@ -27,12 +25,13 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
     private readonly RuntimeDiagnosticHub _diagnostics;
     private readonly RuntimeResourceLedger _resources;
     private readonly List<ScriptPackage> _packages = [];
+
+    internal IEnumerable<RuntimeCallable> Callables => _packages.SelectMany(package => package.Callables);
     private readonly ConcurrentDictionary<string, Assembly> _admittedPatternExecutables =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly List<RetiringPackage> _retiringPackages = [];
     private readonly Queue<LifecycleTransitionOperation> _pendingOperations = [];
     private readonly List<LifecycleTransitionOperation> _operations = [];
-    private readonly List<UnloadProbe> _unloadProbes = [];
     private readonly Dictionary<string, string> _activeFingerprints =
         [with(StringComparer.OrdinalIgnoreCase)];
     private readonly HashSet<string> _unavailableRuntimeAssemblies =
@@ -43,7 +42,6 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
     private LifecycleTransitionOperation? _activeOperation;
     private ulong _lifecycleEpoch;
     private ulong _nextPackageGeneration;
-    private ulong _lastHostFrameIndex;
     private InitialActivationState _initialActivationState;
     private CancellationTokenSource? _initialActivationLifetime;
     private Task<StagedReloadImage>? _initialResolveTask;
@@ -103,12 +101,10 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
             "Initial scripts4 activation entered the frame-driven pipeline.");
     }
 
-    public void AdvanceInitialActivation(ulong hostFrameIndex)
+    public void AdvanceInitialActivation()
     {
         EnsureRuntimeThread();
-        _lastHostFrameIndex = hostFrameIndex;
-        ObserveRetiringPackages(hostFrameIndex);
-        ObserveUnloadProbes(hostFrameIndex);
+        ObserveRetiringPackages();
 
         if (_shutdown || !_initialActivationStarted || _initialActivationCompleted)
         {
@@ -508,12 +504,10 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
         }
     }
 
-    public void AdvanceTransitionOperations(ulong hostFrameIndex)
+    public void AdvanceTransitionOperations()
     {
         EnsureRuntimeThread();
-        _lastHostFrameIndex = hostFrameIndex;
-        ObserveRetiringPackages(hostFrameIndex);
-        ObserveUnloadProbes(hostFrameIndex);
+        ObserveRetiringPackages();
 
         if (_shutdown)
         {
@@ -542,7 +536,7 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
     public void Tick(ScriptTickContext context)
     {
         EnsureRuntimeThread();
-        ObserveRetiringPackages(context.HostFrameIndex);
+        ObserveRetiringPackages();
         if (_lifecycleDispatchPaused || _shutdown)
         {
             return;
@@ -681,7 +675,6 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
         _activeOperation = null;
 
         await DrainRetiringPackagesAsync().ConfigureAwait(false);
-        ObserveUnloadProbes(_lastHostFrameIndex);
     }
 
     private void BeginPackageRetirements(
@@ -751,7 +744,7 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
             $"reason={reason}; source={diagnostic}.");
     }
 
-    private void ObserveRetiringPackages(ulong hostFrameIndex)
+    private void ObserveRetiringPackages()
     {
         for (int index = _retiringPackages.Count - 1; index >= 0; --index)
         {
@@ -770,10 +763,8 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
                     "failed resource cleanup; no replacement may be admitted " +
                     "by the affected transition.");
             }
-            AddUnloadProbe(
-                retiring.Package,
-                retiring.Package.UnloadStopped(),
-                hostFrameIndex);
+            retiring.Package.UnloadStopped();
+            RetiredImages.Release(_log);
             _log.Information(
                 $"Script package '{retiring.Package.Name}' completed cleanup; " +
                 $"reason={retiring.Reason}; source={retiring.Diagnostic}.");
@@ -785,7 +776,7 @@ internal sealed partial class PackageManager : IReloadRuntimeHost
         for (;;)
         {
             _resources.AdvanceFrame();
-            ObserveRetiringPackages(_lastHostFrameIndex);
+            ObserveRetiringPackages();
             if (_retiringPackages.Count == 0)
             {
                 return;
@@ -842,7 +833,6 @@ internal sealed class ScriptPackage
     private Queue<Type>? _pendingStartTypes;
     private ScriptInstance? _startingScript;
     private ScriptStartReason _startReason;
-    private ScriptStopReason _stopReason;
     private ulong _startEpoch;
     private bool _stopInProgress;
     private bool _stopFaulted;
@@ -878,6 +868,9 @@ internal sealed class ScriptPackage
     public string Name => _descriptor.Name;
 
     internal Assembly? EntryAssembly => _entryAssembly;
+
+    internal IEnumerable<RuntimeCallable> Callables => ActiveScriptCount == 0 ? []
+        : [.. _scripts.Select(script => script.Callable).OfType<RuntimeCallable>(), .. RuntimeCallables.StaticClasses(Name, _entryAssembly)];
 
     public ulong GenerationId { get; }
 
@@ -1101,7 +1094,8 @@ internal sealed class ScriptPackage
             string libraryName = group.Key;
             bool required = group.Any(value => value.Required);
             if (string.IsNullOrWhiteSpace(libraryName) ||
-                libraryName.Contains('/') || libraryName.Contains('\\'))
+                libraryName.Contains('/', StringComparison.Ordinal) ||
+                libraryName.Contains('\\', StringComparison.Ordinal))
             {
                 throw new BadImageFormatException(
                     $"Script4 class '{scriptType.FullName}' declares an invalid library name.");
@@ -1294,7 +1288,6 @@ internal sealed class ScriptPackage
 
         _stopInProgress = true;
         _stopFaulted = false;
-        _stopReason = reason;
         _pendingStartTypes = null;
         if (_startingScript is not null)
         {
@@ -1393,7 +1386,7 @@ internal sealed class ScriptPackage
         }
     }
 
-    public WeakReference? UnloadStopped()
+    public void UnloadStopped()
     {
         if (_scripts.Count != 0)
         {
@@ -1407,14 +1400,13 @@ internal sealed class ScriptPackage
         _loadContext = null;
         if (context is null)
         {
-            return null;
+            return;
         }
 
-        WeakReference reference = new(context, trackResurrection: false);
+        RetiredImages.Track(Name, context);
         context.Unload();
         _log.Information(
             $"Package '{Name}' binary generation {GenerationId} was retired.");
-        return reference;
     }
 
     private static IEnumerable<Type> GetLoadableTypes(Assembly assembly)
@@ -1508,8 +1500,6 @@ internal sealed class ScriptInstance(
     Func<Script4, CancellationToken, Task> applyLibraryPatterns)
 {
     private static readonly TimeSpan StartupDeadline = Timeout.InfiniteTimeSpan;
-    private static readonly long ReadyNoticeTicks = Stopwatch.Frequency;
-    private static readonly long ReadyTimeoutTicks = 2L * Stopwatch.Frequency;
     private readonly CancellationTokenSource _lifetime = new();
     private ManagedLifecycleOperation? _startup;
     private ManagedRetirementOperation? _shutdown;
@@ -1522,11 +1512,13 @@ internal sealed class ScriptInstance(
     private bool _faulted;
     private bool _slowTickWarningActive;
     private bool _awaitingReady;
-    private bool _readyNoticeLogged;
     private bool _stopFaulted;
-    private long _readyStartedAt;
+    private readonly ReadinessClock _readiness = new();
 
     public bool IsActive => _started && !_stopped && !_faulted;
+
+    internal RuntimeCallable? Callable => IsActive && script.GetType().IsVisible
+        ? new(packageName, script.GetType(), script, () => ScriptResourceContext.Enter(resources.Context)) : null;
 
     internal string TypeIdentity => ScriptClassDependency.Identity(script.GetType());
 
@@ -1594,7 +1586,7 @@ internal sealed class ScriptInstance(
         {
             case ManagedLifecycleOperationStatus.Succeeded:
                 _lifecycleAuthority = authority;
-                _readyStartedAt = Stopwatch.GetTimestamp();
+                ReadinessClock.Extend();
                 _awaitingReady = true;
                 return AdvanceReadiness();
 
@@ -1661,23 +1653,6 @@ internal sealed class ScriptInstance(
             return PackageLifecycleProgress.Failed;
         }
 
-        long elapsed = Math.Max(0, Stopwatch.GetTimestamp() - _readyStartedAt);
-        if (elapsed >= ReadyTimeoutTicks)
-        {
-            log.Error(
-                $"Script executable '{script.GetType().FullName}' did not signal " +
-                "readiness within 2 seconds after its startup completed.",
-                source: packageName,
-                origin: script.GetType().FullName,
-                impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
-                summary: "Script post-start readiness timed out.");
-            _awaitingReady = false;
-            _faulted = true;
-            BeginRetirement(ScriptStopReason.PackageFault, null);
-            return PackageLifecycleProgress.Failed;
-        }
-
-
         try
         {
             ManagedLifecycleAuthority authority = _lifecycleAuthority
@@ -1688,6 +1663,7 @@ internal sealed class ScriptInstance(
             {
                 _awaitingReady = false;
                 _started = true;
+                ReadinessClock.Extend();
                 log.Information(
                     $"Script executable '{script.GetType().FullName}' is ready in " +
                     $"lifecycle epoch {lifecycleEpoch}; reason={_startReason}.");
@@ -1708,9 +1684,23 @@ internal sealed class ScriptInstance(
             return PackageLifecycleProgress.Failed;
         }
 
-        if (elapsed >= ReadyNoticeTicks && !_readyNoticeLogged)
+        _readiness.Advance();
+        if (_readiness.IsExpired)
         {
-            _readyNoticeLogged = true;
+            log.Error(
+                $"Script executable '{script.GetType().FullName}' did not become ready " +
+                "and nothing else it could wait for was still loading.",
+                source: packageName,
+                origin: script.GetType().FullName,
+                impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
+                summary: "Script post-start readiness timed out.");
+            _awaitingReady = false;
+            _faulted = true;
+            BeginRetirement(ScriptStopReason.PackageFault, null);
+            return PackageLifecycleProgress.Failed;
+        }
+        if (_readiness.TakeNotice())
+        {
             log.Warning(
                 $"Script executable '{script.GetType().FullName}' is still " +
                 "awaiting its post-start readiness signal.",
@@ -1916,7 +1906,7 @@ internal sealed class ScriptInstance(
     }
 }
 
-internal abstract class SharedScriptPackageLoadContext(
+internal closed class SharedScriptPackageLoadContext(
     string name) : AssemblyLoadContext(name, isCollectible: true)
 {
     private static readonly Assembly SharedRuntimeAssembly =

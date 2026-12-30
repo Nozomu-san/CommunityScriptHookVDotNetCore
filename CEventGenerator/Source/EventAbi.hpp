@@ -61,6 +61,7 @@ namespace CEventGenerator
     inline constexpr std::uint32_t ArgumentCapacity = 48;
     inline constexpr std::uint32_t ProbeCapacity = 576;
     inline constexpr std::uint32_t EntityDamageMetadataEventId = 0xFFFF0001u;
+    inline constexpr std::uint32_t GunTaskStartedEventId = 0xFFFF0002u;
 
     enum class Status : std::uint32_t
     {

@@ -234,7 +234,7 @@ internal sealed class GamePresentationOperations(
     INativeSequence sequence,
     ILocalMemory memory,
     IPedOperations peds,
-    ResourceLifetimeResolver.Source.ScriptResourceRuntime resources,
+    Func<IRuntimeResourceServices?> resources,
     IRuntimeInformationSink information,
     IRuntimeDiagnosticSink diagnostics) : IGamePresentationOperations
 {
@@ -1320,7 +1320,7 @@ internal sealed class GamePresentationOperations(
         string movie = AssetName(name);
         var build = natives.GameBuild.Current;
         bool? filename = null;
-        if (natives.Catalog.TryGet(0x0C1C5D756FB5F337UL, out var filenameDescriptor) &&
+        if (natives.Catalog.TryGet("HAS_SCALEFORM_MOVIE_FILENAME_LOADED", out var filenameDescriptor) &&
             filenameDescriptor.Supports(build) && filenameDescriptor.GetVariant(build.Edition) is
             {
                 ReturnType: NativeAbiType.Boolean32,
@@ -1330,7 +1330,7 @@ internal sealed class GamePresentationOperations(
             filename = known.Invoke(filenameDescriptor.Hash, [KnownNativeArgument.Text(movie)]).AsBoolean();
         }
 
-        if (!natives.Catalog.TryGet(0x9743BCCF7CD6E1F6UL, out var descriptor) ||
+        if (!natives.Catalog.TryGet("_HAS_SCALEFORM_MOVIE_NAMED_LOADED", out var descriptor) ||
             !descriptor.Supports(build) || descriptor.GetVariant(build.Edition) is not
             {
                 ReturnType: NativeAbiType.Boolean32,
@@ -1425,7 +1425,7 @@ internal sealed class GamePresentationOperations(
                 MovieArgumentKind.Float => a.Value is float f && float.IsFinite(f),
                 MovieArgumentKind.Boolean => a.Value is bool,
                 MovieArgumentKind.String or MovieArgumentKind.Label or MovieArgumentKind.TextureName =>
-                    a.Value is string s && s.Length <= 512 && !s.Contains('\0'),
+                    a.Value is string s && s.Length <= 512 && !s.Contains('\0', StringComparison.Ordinal),
                 _ => false
             };
 
@@ -1560,7 +1560,7 @@ internal sealed class GamePresentationOperations(
     {
         position = default;
         var build = natives.GameBuild.Current;
-        if (!natives.Catalog.TryGet(0x584FDFDA48805B86UL, out var descriptor) ||
+        if (!natives.Catalog.TryGet("GET_MOBILE_PHONE_POSITION", out var descriptor) ||
             !descriptor.Supports(build) ||
             descriptor.GetVariant(build.Edition) is not
             {
@@ -1580,7 +1580,7 @@ internal sealed class GamePresentationOperations(
     public PhoneRenderTargetObservation ReadPhoneRenderTarget()
     {
         var build = natives.GameBuild.Current;
-        if (!natives.Catalog.TryGet(0xB4A53E05F68B6FA1UL, out var descriptor) ||
+        if (!natives.Catalog.TryGet("GET_MOBILE_PHONE_RENDER_ID", out var descriptor) ||
             !descriptor.Supports(build) ||
             descriptor.GetVariant(build.Edition) is not
             {

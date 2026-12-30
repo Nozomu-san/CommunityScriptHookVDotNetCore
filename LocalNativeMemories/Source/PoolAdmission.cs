@@ -7,7 +7,6 @@ internal sealed class PoolAdmission
 {
     private const int BatchCount = 4;
     internal const int MaximumCountGap = 2;
-    private static readonly long RoundDeadlineTicks = 2L * Stopwatch.Frequency;
     private static readonly LocalPoolKinds[] PoolOrder =
     [
         LocalPoolKinds.Peds,
@@ -19,17 +18,26 @@ internal sealed class PoolAdmission
     private readonly EntityAddressResolver _addresses;
     private readonly RuntimeFileLog? _log;
     private readonly IRuntimeDiagnosticSink _notifications;
+    private readonly IRuntimeServiceRegistry _services;
+    private readonly ActiveMemoryProfile _profile;
+    private readonly MemoryLayoutSettings _settings;
+    private readonly string _settingsPath;
+    private readonly GameMemoryProfile _configured;
+    private bool _configuredTried;
+    private string? _trialEvidence;
+    private Task? _finish;
     private long _readyStartedAt;
     private ulong _advanceCount;
     private readonly PoolAdmissionEvidence[,] _samples = new PoolAdmissionEvidence[BatchCount, 3];
     private int _collected;
     private bool _admitted;
     private bool _usedFallback;
+    private readonly HashSet<string> _fallbackKeys = [];
     private bool _diagnosticOnly;
     private bool _diagnosticFinished;
     private bool _foundationFailed;
     private readonly HashSet<LocalPoolKinds> _failedPools = [];
-    private Task<(string Evidence, bool Saved)?>? _scan;
+    private Task<(string Evidence, GameMemoryProfile Profile)?>? _scan;
     private CancellationTokenSource? _scanCancellation;
     private long _nextScan;
     internal bool IsDiagnosticOnly => _diagnosticOnly;
@@ -39,21 +47,38 @@ internal sealed class PoolAdmission
         EntityPools pools,
         EntityAddressResolver addresses,
         RuntimeFileLog? log,
-        IRuntimeDiagnosticSink notifications)
+        IRuntimeServiceRegistry services,
+        ActiveMemoryProfile profile,
+        MemoryLayoutSettings settings,
+        GameMemoryProfile configured,
+        string settingsPath)
     {
         _pools = pools ?? throw new ArgumentNullException(nameof(pools));
         _addresses = addresses ?? throw new ArgumentNullException(nameof(addresses));
         _log = log;
-        _notifications = notifications ?? throw new ArgumentNullException(nameof(notifications));
-        _pools.AdmissionFallback = NotifyFallback;
-        _addresses.AdmissionFallback = NotifyFallback;
+        _services = services ?? throw new ArgumentNullException(nameof(services));
+        _notifications = services.GetRequired<IRuntimeDiagnosticSink>();
+        _profile = profile ?? throw new ArgumentNullException(nameof(profile));
+        _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _settingsPath = settingsPath;
+        _configured = configured;
+        _configuredTried = settings.Same(configured, profile.Current);
+        _profile.Fallback = ReportFallback;
     }
 
-    private void NotifyFallback()
+    private void ReportFallback(string key, string pattern)
     {
-        if (_usedFallback || _diagnosticOnly) return;
+        if (_diagnosticOnly) return;
+        if (pattern.Length != 0)
+        {
+            _log?.Publish(RuntimeFileLogLevel.Information, $"{key}: compatible pattern in use: \"{pattern}\".");
+            return;
+        }
+        if (_fallbackKeys.Add(key))
+            _log?.Publish(RuntimeFileLogLevel.Information, $"{key} does not match this game version directly.");
+        if (_usedFallback) return;
         _usedFallback = true;
-        const string message = "Direct local memory compatibility failed. Using fallback methods...";
+        const string message = "Local memory does not match this game version directly. Trying a compatible method...";
         _log?.Publish(RuntimeFileLogLevel.Information, message);
         _notifications.Notify("LocalNativeMemories", message, RuntimeUserNotificationColor.Green);
     }
@@ -67,19 +92,78 @@ internal sealed class PoolAdmission
         try { return AdvanceCompatibility(hostFrameIndex); }
         catch (InvalidOperationException failure)
         {
+            if (!_configuredTried)
+            {
+                _configuredTried = true;
+                _log?.Publish(RuntimeFileLogLevel.Information,
+                    $"The built-in memory layout does not work; trying the layout in LocalNativeMemories.ini. {failure.Message}");
+                Use(_configured);
+                return false;
+            }
             if (_log is not { FileEnabled: true, IsOpen: true, IsFileWriting: true })
-                throw new InvalidOperationException($"[Fatal] LocalNativeMemories: compatibility and fallback failed; diagnostic file logging is unavailable. {failure.Message}", failure);
+            {
+                const string message = "[Fatal] Local memory is off on this game version. Turn on logging (GenericFileOperations.dll and LogEnabled=true) to let LocalNativeMemories search for a working layout.";
+                if (!RuntimeFileLog.IsAvailable)
+                    _notifications.Notify("LocalNativeMemories", message, RuntimeUserNotificationColor.Red);
+                throw new InvalidOperationException($"{message} {failure.Message}", failure);
+            }
             _diagnosticOnly = true;
-            _pools.AdmissionFallback = null;
-            _addresses.AdmissionFallback = null;
+            _profile.Fallback = null;
             _log.Publish(RuntimeFileLogLevel.Information, $"Local memory diagnostic scan started: {failure.Message}");
+            _notifications.Notify("LocalNativeMemories",
+                "Local memory is off on this game version. Searching for a working layout...",
+                RuntimeUserNotificationColor.Yellow);
             return true;
         }
     }
 
-    internal void AdvanceDiagnostics()
+    private void Use(GameMemoryProfile profile)
+    {
+        _profile.Current = profile;
+        _pools.Reset();
+        _addresses.Reset();
+        _failedPools.Clear();
+        _foundationFailed = false;
+        _usedFallback = false;
+        _fallbackKeys.Clear();
+        _collected = 0;
+        _readyStartedAt = 0;
+    }
+
+    private bool SaveLayout()
+    {
+        if (_settings.Same(_profile.Current, _configured)) return false;
+        try
+        {
+            if (!_settings.Save(_settingsPath, _profile.Current)) return false;
+            _log?.Publish(RuntimeFileLogLevel.Information,
+                "LocalNativeMemories.ini was updated with the memory layout that works on this game version.");
+            return true;
+        }
+        catch (Exception exception)
+        {
+            _log?.Publish(RuntimeFileLogLevel.Information,
+                $"The working memory layout could not be saved to LocalNativeMemories.ini: {exception.Message}");
+            return false;
+        }
+    }
+
+    internal void AdvanceDiagnostics(ulong hostFrameIndex)
     {
         if (!_diagnosticOnly || _diagnosticFinished) return;
+        if (_trialEvidence is { } evidence)
+        {
+            try
+            {
+                if (VerifyLayout(hostFrameIndex)) Finish(evidence, SaveLayout());
+            }
+            catch (InvalidOperationException failure)
+            {
+                _log?.Publish(RuntimeFileLogLevel.Information, $"The hidden memory layout was rejected: {failure.Message}");
+                Finish(evidence, false);
+            }
+            return;
+        }
         if (_scan is { IsCompleted: true } finished)
         {
             _scan = null;
@@ -87,7 +171,12 @@ internal sealed class PoolAdmission
             _scanCancellation = null;
             if (finished.IsCompletedSuccessfully && finished.Result is { } result)
             {
-                FinishDiagnostic(result.Saved);
+                if (_settings.Same(result.Profile, _profile.Current)) Finish(result.Evidence, false);
+                else
+                {
+                    _trialEvidence = result.Evidence;
+                    Use(result.Profile);
+                }
                 return;
             }
             if (finished.IsFaulted) _ = finished.Exception;
@@ -102,42 +191,47 @@ internal sealed class PoolAdmission
         {
             using var snapshot = ModulePattern.BeginDiagnosticCapture(cancellation.Token);
             List<string> evidence = [];
+            GameMemoryProfile hidden = _profile.Current;
             foreach (var role in roles)
             {
                 cancellation.Token.ThrowIfCancellationRequested();
-                if (_pools.FindHiddenPoolEvidence(role, cancellation.Token) is { } candidate) evidence.Add(candidate);
+                if (_pools.FindHiddenPoolEvidence(role, cancellation.Token, ref hidden) is { } candidate) evidence.Add(candidate);
             }
             if (_foundationFailed || roles.Length != 0)
             {
-                if (_addresses.FindHiddenFunctionEvidence(cancellation.Token) is { } address) evidence.Add(address);
-                if (_pools.FindHiddenGuidEvidence(cancellation.Token) is { } guid) evidence.Add(guid);
+                if (_addresses.FindHiddenFunctionEvidence(cancellation.Token, ref hidden) is { } address) evidence.Add(address);
+                if (_pools.FindHiddenGuidEvidence(cancellation.Token, ref hidden) is { } guid) evidence.Add(guid);
             }
-            if (evidence.Count == 0) return ((string Evidence, bool Saved)?)null;
-            const string message = "Local memory scan has found hidden results. Suggested rebuild LocalNativeMemories to apply changes.";
-            string report = string.Join(Environment.NewLine, evidence);
-            bool saved = false;
-            if (_log is { } log)
-            {
-                bool drained = log.Flush();
-                bool written = true;
-                foreach (string line in report.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-                    written &= log.Publish(RuntimeFileLogLevel.Information, line) != 0;
-                written &= log.Publish(RuntimeFileLogLevel.Information, message) != 0;
-                saved = log.Complete() && drained && written;
-            }
-            return ((string Evidence, bool Saved)?)(report, saved);
+            return evidence.Count == 0 ? ((string Evidence, GameMemoryProfile Profile)?)null
+                : (string.Join(Environment.NewLine, evidence), hidden);
         }, cancellation.Token);
     }
 
-    private void FinishDiagnostic(bool saved)
+    private void Finish(string evidence, bool restart)
     {
         if (_diagnosticFinished) return;
         _diagnosticFinished = true;
-        _notifications.Notify("LocalNativeMemories",
-            "Local memory scan has found hidden results. Suggested rebuild LocalNativeMemories to apply changes.",
-            RuntimeUserNotificationColor.Blue);
-        if (!saved)
-            _notifications.Warning("LocalNativeMemories", "Hidden evidence was found, but writing LocalNativeMemories.log could not be confirmed.");
+        _finish = Task.Run(() =>
+        {
+            string message = restart
+                ? "Restart required: a working memory layout was found and saved to LocalNativeMemories.ini."
+                : "Local memory clues were found but could not be applied. Local memory stays off; details are in LocalNativeMemories.log.";
+            bool saved = false;
+            if (_log is { } log)
+            {
+                bool written = log.Flush();
+                foreach (string line in evidence.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+                    written &= log.Publish(RuntimeFileLogLevel.Information, line) != 0;
+                written &= log.Publish(RuntimeFileLogLevel.Information, message) != 0;
+                saved = log.Complete() && written;
+            }
+            if (!saved)
+                _notifications.Warning("LocalNativeMemories", "Writing LocalNativeMemories.log could not be confirmed.");
+            if (restart)
+                RuntimeRestart.Request(_services, "LocalNativeMemories", "a new local memory layout was saved.");
+            else
+                _notifications.Notify("LocalNativeMemories", message, RuntimeUserNotificationColor.Blue);
+        });
     }
 
     internal async Task QuiesceAsync()
@@ -145,10 +239,10 @@ internal sealed class PoolAdmission
         _scanCancellation?.Cancel();
         if (_scan is { } scan)
         {
-            try { if (await scan.ConfigureAwait(false) is { } result) FinishDiagnostic(result.Saved); }
-            catch (OperationCanceledException) { }
+            try { await scan.ConfigureAwait(false); }
             catch (Exception) { }
         }
+        if (_finish is { } finish) await finish.ConfigureAwait(false);
         _scan = null;
         _scanCancellation?.Dispose();
         _scanCancellation = null;
@@ -156,13 +250,34 @@ internal sealed class PoolAdmission
 
     private bool AdvanceCompatibility(ulong hostFrameIndex)
     {
+        if (!VerifyLayout(hostFrameIndex)) return false;
+        _pools.GrantAdmission();
+        _log?.Publish(RuntimeFileLogLevel.Information,
+            $"LNM admission decision=PASS rounds={_collected}/{BatchCount} " +
+            $"frame={hostFrameIndex} advanceCalls={_advanceCount} " +
+            $"elapsedMs={ToMilliseconds(Stopwatch.GetTimestamp() - _readyStartedAt):F1} " +
+            "all pools verified; GUID layout is now ready for modding.");
+        _admitted = true;
+        _profile.Fallback = null;
+        bool saved = SaveLayout();
+        string ready = _usedFallback
+            ? "Local memory is running in compatibility mode and works normally. " + (saved
+                ? "The working layout was saved and will be used directly next time."
+                : "Updating LocalNativeMemories is recommended.")
+            : "Memory compatibility verified. LocalNativeMemories is ready.";
+        _log?.Publish(RuntimeFileLogLevel.Information, ready);
+        _notifications.Notify("LocalNativeMemories", ready, RuntimeUserNotificationColor.Green);
+        return true;
+    }
+
+    private bool VerifyLayout(ulong hostFrameIndex)
+    {
         ++_advanceCount;
         if (_readyStartedAt == 0)
         {
             _readyStartedAt = Stopwatch.GetTimestamp();
             _log?.Publish(RuntimeFileLogLevel.Information,
                 $"LNM admission clock-start frame={hostFrameIndex} " +
-                $"roundDeadlineMs={ToMilliseconds(RoundDeadlineTicks):F1} " +
                 $"requiredRounds={BatchCount} maximumCountGap={MaximumCountGap}.");
         }
 
@@ -172,16 +287,6 @@ internal sealed class PoolAdmission
             long startedAt = Stopwatch.GetTimestamp();
             bool passed = CaptureBatch();
             long elapsed = Stopwatch.GetTimestamp() - startedAt;
-            if (elapsed >= RoundDeadlineTicks)
-            {
-                _log?.Publish(RuntimeFileLogLevel.Information,
-                    $"LNM admission decision=FAIL round={round}/{BatchCount} " +
-                    $"reason=timeout elapsedMs={ToMilliseconds(elapsed):F1} " +
-                    $"deadlineMs={ToMilliseconds(RoundDeadlineTicks):F1}.");
-                _failedPools.UnionWith(PoolOrder);
-                throw new InvalidOperationException(
-                    $"LNM memory layout admission timed out during round {round}/{BatchCount}.");
-            }
             if (!passed)
             {
                 _log?.Publish(RuntimeFileLogLevel.Information,
@@ -194,8 +299,7 @@ internal sealed class PoolAdmission
             ++_collected;
             _log?.Publish(RuntimeFileLogLevel.Information,
                 $"LNM admission round={round}/{BatchCount} result=PASS " +
-                $"elapsedMs={ToMilliseconds(elapsed):F1} " +
-                $"remainingDeadlineMs={ToMilliseconds(RoundDeadlineTicks - elapsed):F1}.");
+                $"elapsedMs={ToMilliseconds(elapsed):F1}.");
         }
 
         if (_collected < BatchCount) return false;
@@ -207,20 +311,6 @@ internal sealed class PoolAdmission
             _log?.Publish(RuntimeFileLogLevel.Information, message);
             throw new InvalidOperationException(message);
         }
-        _pools.GrantAdmission();
-        _log?.Publish(RuntimeFileLogLevel.Information,
-            $"LNM admission decision=PASS rounds={_collected}/{BatchCount} " +
-            $"frame={hostFrameIndex} advanceCalls={_advanceCount} " +
-            $"elapsedMs={ToMilliseconds(Stopwatch.GetTimestamp() - _readyStartedAt):F1} " +
-            "all pools verified; GUID layout is now ready for modding.");
-        _admitted = true;
-        _pools.AdmissionFallback = null;
-        _addresses.AdmissionFallback = null;
-        string ready = _usedFallback
-            ? "Local Memories are ready via fallback methods. LocalNativeMemories rebuild suggested."
-            : "Memory compatibility verified. LocalNativeMemories is ready.";
-        _log?.Publish(RuntimeFileLogLevel.Information, ready);
-        _notifications.Notify("LocalNativeMemories", ready, RuntimeUserNotificationColor.Green);
         return true;
     }
 
@@ -234,7 +324,7 @@ internal sealed class PoolAdmission
             LocalPoolKinds kind = PoolOrder[kindIndex];
             long probeStartedAt = Stopwatch.GetTimestamp();
             LocalDataResult<PoolAdmissionEvidence> result = _pools.VerifyAdmissionPool(
-                kind, out string probeDetails, NotifyFallback);
+                kind, out string probeDetails);
             double probeMs = ToMilliseconds(
                 Stopwatch.GetTimestamp() - probeStartedAt);
             if (!result.IsSuccess)

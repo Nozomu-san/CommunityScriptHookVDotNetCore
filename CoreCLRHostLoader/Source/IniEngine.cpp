@@ -7,6 +7,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace CoreCLRHostLoader
@@ -34,8 +35,12 @@ namespace CoreCLRHostLoader
         struct Lock final
         {
             SRWLOCK* Gate;
-            bool Held;
-            explicit Lock(SRWLOCK& gate) noexcept : Gate(&gate), Held(TryAcquireSRWLockExclusive(&gate) != FALSE) {}
+            bool Held{true};
+            explicit Lock(SRWLOCK& gate, bool wait = false) noexcept : Gate(&gate)
+            {
+                if (wait) AcquireSRWLockExclusive(&gate);
+                else Held = TryAcquireSRWLockExclusive(&gate) != FALSE;
+            }
             ~Lock() { if (Held) ReleaseSRWLockExclusive(Gate); }
         };
 
@@ -56,7 +61,7 @@ namespace CoreCLRHostLoader
 
         bool ContainsCommentStart(std::wstring_view text) noexcept
         {
-            return std::adjacent_find(text.begin(), text.end(), [](wchar_t left, wchar_t right)
+            return std::ranges::adjacent_find(text, [](wchar_t left, wchar_t right)
             {
                 return left == L'/' && (right == L'/' || right == L'*');
             }) != text.end();
@@ -131,7 +136,7 @@ namespace CoreCLRHostLoader
             LARGE_INTEGER size{};
             if (!GetFileSizeEx(file.Value, &size) || size.QuadPart < 0 ||
                 size.QuadPart > static_cast<LONGLONG>(MaximumBytes)) return std::nullopt;
-            Source source{true, std::string(static_cast<std::size_t>(size.QuadPart), '\0')};
+            Source source{.Exists = true, .Bytes = std::string(static_cast<std::size_t>(size.QuadPart), '\0')};
             std::size_t offset = 0;
             while (offset < source.Bytes.size())
             {
@@ -152,7 +157,7 @@ namespace CoreCLRHostLoader
             std::filesystem::path temporary(path);
             temporary += L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
                 std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(++TemporaryId) + L".tmp";
-            struct Cleanup { const std::filesystem::path& Path; bool Active{}; ~Cleanup() { if (Active) DeleteFileW(Path.c_str()); } } cleanup{temporary};
+            struct Cleanup { const std::filesystem::path& Path; bool Active{}; ~Cleanup() { if (Active) DeleteFileW(Path.c_str()); } } cleanup{.Path = temporary};
             File file;
             file.Value = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -242,7 +247,7 @@ namespace CoreCLRHostLoader
                 return IniStatus::InvalidSchema;
             std::filesystem::path path(request.Path);
             if (!path.is_absolute() || !Equal(path.extension().wstring(), L".ini") ||
-                path.relative_path().native().find(L':') != std::wstring::npos ||
+                path.relative_path().native().contains(L':') ||
                 (removeLogSection && !ValidName(removeLogSection, true))) return IniStatus::InvalidSchema;
             path = path.lexically_normal();
             std::wstring key = path.wstring();
@@ -250,8 +255,7 @@ namespace CoreCLRHostLoader
             for (wchar_t& ch : key) ch = static_cast<wchar_t>(std::towlower(ch));
             std::shared_ptr<PathLock> pathLock;
             {
-                Lock guard(PathGate);
-                if (!guard.Held) return IniStatus::Busy;
+                Lock guard(PathGate, true);
                 if (!Paths) Paths = new PathTable;
                 if (Paths->Values.size() >= 1024)
                     std::erase_if(Paths->Values, [](const auto& pair) { return pair.second.expired(); });
@@ -285,7 +289,7 @@ namespace CoreCLRHostLoader
                 }
                 auto value = Validate(entry, entry.DefaultValue);
                 if (!value) return IniStatus::InvalidSchema;
-                settings.push_back({entry.Section, entry.Key, *value, *value});
+                settings.push_back({.Section = entry.Section, .Key = entry.Key, .Value = *value, .Default = *value});
             }
             if (removeLogSection && std::ranges::any_of(settings, [&](const auto& s)
                 { return Equal(s.Section, removeLogSection) && Equal(s.Key, L"LogEnabled"); }))
@@ -303,7 +307,7 @@ namespace CoreCLRHostLoader
             bool sectionHasContent = false;
             bool sectionHasLog = false;
             std::size_t header = std::wstring::npos;
-            const auto finishSection = [&]()
+            const auto finishSection = [&]
             {
                 if (header == std::wstring::npos) return;
                 if (sectionHasLog && !sectionHasContent &&
@@ -406,8 +410,8 @@ namespace CoreCLRHostLoader
             }
             std::wstring updated;
             if (bom) updated += decoded->front();
-            const auto newline = decoded->find(L"\r\n") != std::wstring::npos ||
-                decoded->find(L'\n') == std::wstring::npos ? L"\r\n" : L"\n";
+            const auto newline = decoded->contains(L"\r\n") ||
+                !decoded->contains(L'\n') ? L"\r\n" : L"\n";
             const auto appendLine = [&](const std::wstring& text)
             {
                 if (updated.size() > (bom ? 1u : 0u) && updated.back() != L'\n' && updated.back() != L'\r')
@@ -464,8 +468,10 @@ namespace CoreCLRHostLoader
                 const auto encoded = Encode(updated);
                 if (!encoded) return IniStatus::WriteFailure;
                 const auto status = Replace(path, *source, *encoded);
-                if (status != IniStatus::Success) return status;
-                request.Changed = 1;
+                const bool saving = std::ranges::any_of(std::span(request.Entries, request.Count),
+                    [](const auto& entry) { return entry.Replacement != nullptr; });
+                if (status != IniStatus::Success && (saving || status != IniStatus::WriteFailure)) return status;
+                request.Changed = status == IniStatus::Success;
             }
             if (!HostAcceptingWork()) return IniStatus::Unavailable;
             for (std::size_t i = 0; i < settings.size(); ++i)

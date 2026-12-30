@@ -10,6 +10,12 @@
 #include <string_view>
 #include <mutex>
 #include <array>
+#include <charconv>
+#include <filesystem>
+#include <format>
+#include <optional>
+#include <ranges>
+#include <vector>
 
 namespace
 {
@@ -26,6 +32,7 @@ namespace
     std::atomic_flag HookFailureReported{};
     std::atomic_flag FallbackStarted{};
     std::atomic_flag FallbackReady{};
+    std::atomic<bool> LayoutSaved{};
     std::atomic_flag CompatibilityQueued{};
     SRWLOCK HiddenGate = SRWLOCK_INIT;
     std::array<wchar_t, 16384> HiddenEvidence{};
@@ -54,6 +61,249 @@ namespace CEventGenerator::Configuration
         return DiagnosticActive.load(std::memory_order_acquire) && HostAvailable();
     }
 
+    struct LayoutDefinition final
+    {
+        LayoutRole Role;
+        GameEdition Edition;
+        const wchar_t* PatternKey;
+        const wchar_t* Pattern;
+        const wchar_t* OffsetKey;
+        const wchar_t* Offset;
+    };
+
+    constexpr std::array LayoutDefinitions{
+        LayoutDefinition{.Role = LayoutRole::Ped, .Edition = GameEdition::Legacy,
+            .PatternKey = L"PedEventPattern", .Pattern = L"\"83 BF ? ? 00 00 ? 75 ? 48 8B CF E8 ? ? ? ? 83 BF\"", .OffsetKey = L"PedEventOffset", .Offset = L"0x36"},
+        LayoutDefinition{.Role = LayoutRole::Global, .Edition = GameEdition::Legacy,
+            .PatternKey = L"GlobalEventPattern", .Pattern = L"\"81 BF ? ? 00 00 ? ? 00 00 75 ? 48 8B CF E8\"", .OffsetKey = L"GlobalEventOffset", .Offset = L"0x36"},
+        LayoutDefinition{.Role = LayoutRole::Damage, .Edition = GameEdition::Legacy,
+            .PatternKey = L"DamageEventPattern", .Pattern = L"\"21 4D D8 21 4D DC 41 8B D8\"", .OffsetKey = L"DamageEventOffset", .Offset = L"0x1F"},
+        LayoutDefinition{.Role = LayoutRole::DamageProcess, .Edition = GameEdition::Legacy,
+            .PatternKey = L"DamageProcessPattern", .Pattern = L"\"41 8A 40 08 84 C1\"", .OffsetKey = L"DamageProcessOffset", .Offset = L"0x56"},
+        LayoutDefinition{.Role = LayoutRole::DamageProcessOlder, .Edition = GameEdition::Legacy,
+            .PatternKey = L"DamageProcessOlderPattern", .Pattern = L"\"41 80 60 09 FC 24 40\"", .OffsetKey = L"DamageProcessOlderOffset", .Offset = L"0x5D"},
+        LayoutDefinition{.Role = LayoutRole::Ped, .Edition = GameEdition::Enhanced,
+            .PatternKey = L"PedEventPattern", .Pattern = L"\"8B 81 ? ? ? ? 85 C0 0F 8E ? ? ? ? 31 ED EB 1A 66 66 66 66 66 2E 0F 1F 84 00 ? ? ? ? 8B 86 ? ? ? ? FF C5 39 C5 7D 3C\"", .OffsetKey = L"PedEventOffset", .Offset = L"0x10"},
+        LayoutDefinition{.Role = LayoutRole::Global, .Edition = GameEdition::Enhanced,
+            .PatternKey = L"GlobalEventPattern", .Pattern = L"\"8B 81 ? ? ? ? 85 C0 0F 8E ? ? ? ? 31 ED EB 18 66 66 66 66 66 2E 0F 1F 84 00 ? ? ? ? 8B 86 ? ? ? ? 39 C5 7D 4B FF C5\"", .OffsetKey = L"GlobalEventOffset", .Offset = L"0x10"},
+        LayoutDefinition{.Role = LayoutRole::Damage, .Edition = GameEdition::Enhanced,
+            .PatternKey = L"DamageEventPattern", .Pattern = L"\"48 89 CE 44 0F B6 B4 24 ? ? ? ? 0F 57 C0 0F 29 44 24 20 C6 44 24 30 00 48 8D 7C 24 20 48 89 F9 E8 ? ? ? ? 89 6C 24 28 89 5C 24 2C\"", .OffsetKey = L"DamageEventOffset", .Offset = L"0x10"},
+        LayoutDefinition{.Role = LayoutRole::EventType, .Edition = GameEdition::Enhanced,
+            .PatternKey = L"EventTypePattern", .Pattern = L"\"80 BF ? ? ? ? ? 75 ? 48 8B 07 48 89 F9 48 89 DA FF 50\"", .OffsetKey = nullptr, .Offset = nullptr}};
+
+    static auto CurrentDefinitions() noexcept
+    {
+        const auto edition = GetModuleHandleW(L"GTA5_Enhanced.exe") ? GameEdition::Enhanced : GameEdition::Legacy;
+        return LayoutDefinitions | std::views::filter([edition](const LayoutDefinition& item) { return item.Edition == edition; });
+    }
+
+    static std::optional<std::uint32_t> ParseHex(std::wstring_view text, std::uint32_t maximum) noexcept
+    {
+        std::array<char, 8> digits{};
+        if (text.empty() || text.size() > digits.size()) return std::nullopt;
+        for (std::size_t i = 0; i < text.size(); ++i)
+        {
+            if (text[i] > 0x7F) return std::nullopt;
+            digits[i] = static_cast<char>(text[i]);
+        }
+        std::uint32_t value{};
+        const auto* end = digits.data() + text.size();
+        const auto parsed = std::from_chars(digits.data(), end, value, 16);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || value > maximum) return std::nullopt;
+        return value;
+    }
+
+    static std::optional<std::vector<std::int16_t>> ParsePattern(std::wstring_view text)
+    {
+        if (text.size() >= 2 && text.front() == L'"' && text.back() == L'"')
+            text = text.substr(1, text.size() - 2);
+        std::vector<std::int16_t> bytes;
+        std::size_t concrete = 0;
+        while (true)
+        {
+            const auto begin = text.find_first_not_of(L" \t");
+            if (begin == std::wstring_view::npos) break;
+            text.remove_prefix(begin);
+            const auto token = text.substr(0, text.find_first_of(L" \t"));
+            text.remove_prefix(token.size());
+            if (token == L"?" || token == L"??") bytes.push_back(-1);
+            else
+            {
+                const auto value = token.size() == 2 ? ParseHex(token, 0xFF) : std::nullopt;
+                if (!value) return std::nullopt;
+                bytes.push_back(static_cast<std::int16_t>(*value));
+                ++concrete;
+            }
+        }
+        if (concrete < 4 || bytes.size() > 64 || bytes.front() < 0) return std::nullopt;
+        return bytes;
+    }
+
+    static std::optional<std::uint32_t> ParseOffset(std::wstring_view text) noexcept
+    {
+        if (text.starts_with(L"0x") || text.starts_with(L"0X")) text.remove_prefix(2);
+        const auto value = ParseHex(text, 0x1000);
+        return value && *value ? value : std::nullopt;
+    }
+
+    static std::uint32_t WINAPI ValidPattern(const wchar_t* text) noexcept
+    try { return text && ParsePattern(text) ? 1u : 0u; }
+    catch (...) { return 0; }
+
+    static std::uint32_t WINAPI ValidOffset(const wchar_t* text) noexcept
+    { return text && ParseOffset(text) ? 1u : 0u; }
+
+    std::string FormatPattern(const std::vector<std::int16_t>& bytes)
+    {
+        constexpr std::string_view digits = "0123456789ABCDEF";
+        std::string text = "\"";
+        for (const auto value : bytes)
+        {
+            if (text.size() > 1) text += ' ';
+            if (value < 0) text += '?';
+            else { text += digits[value >> 4]; text += digits[value & 15]; }
+        }
+        return text + '"';
+    }
+
+    const EventLayout& BuiltInLayout()
+    {
+        static const EventLayout layout = []
+        {
+            EventLayout value;
+            for (const auto& item : CurrentDefinitions())
+                value[item.Role] = {.Bytes = ParsePattern(item.Pattern).value(), .Entry = item.Offset ? ParseOffset(item.Offset).value() : 0u};
+            return value;
+        }();
+        return layout;
+    }
+
+    static EventLayout& CurrentLayout()
+    {
+        static EventLayout layout = BuiltInLayout();
+        return layout;
+    }
+
+    const EventLayout& ConfiguredLayout() { return CurrentLayout(); }
+
+    class LayoutSettings final
+    {
+    public:
+        explicit LayoutSettings(const EventLayout* replacement = nullptr)
+        {
+            _values.reserve(LayoutDefinitions.size() * 2);
+            for (const auto& item : CurrentDefinitions())
+            {
+                const auto* signature = replacement ? &(*replacement)[item.Role] : nullptr;
+                Add(item, item.PatternKey, item.Pattern, &ValidPattern, signature ? FormatPattern(signature->Bytes) : "");
+                if (!item.OffsetKey) continue;
+                std::array<char, 16> offset{};
+                if (signature) static_cast<void>(std::snprintf(offset.data(), offset.size(), "0x%X", signature->Entry));
+                Add(item, item.OffsetKey, item.Offset, &ValidOffset, offset.data());
+            }
+            for (auto& value : _values)
+            {
+                auto& entry = _entries.emplace_back();
+                entry.Flags = CoreCLRHostLoader::IniRequireRead;
+                entry.Section = L"";
+                entry.Key = value.Key;
+                entry.DefaultValue = value.Default;
+                entry.Output = value.Text.data();
+                entry.OutputCapacity = static_cast<std::uint32_t>(value.Text.size());
+                entry.Validator = value.Validator;
+                if (replacement) entry.Replacement = value.Replacement.c_str();
+            }
+        }
+        LayoutSettings(const LayoutSettings&) = delete;
+        LayoutSettings& operator=(const LayoutSettings&) = delete;
+
+        std::vector<CoreCLRHostLoader::IniEntryV1>& Entries() noexcept { return _entries; }
+
+        EventLayout Read() const
+        {
+            EventLayout layout = BuiltInLayout();
+            for (const auto& value : _values)
+            {
+                auto& signature = layout[value.Role];
+                if (value.Validator == &ValidPattern)
+                {
+                    if (auto bytes = ParsePattern(value.Text.data())) signature.Bytes = std::move(*bytes);
+                }
+                else if (const auto offset = ParseOffset(value.Text.data())) signature.Entry = *offset;
+            }
+            return layout;
+        }
+
+    private:
+        struct Value final
+        {
+            LayoutRole Role;
+            const wchar_t* Key;
+            const wchar_t* Default;
+            CoreCLRHostLoader::IniValidator Validator;
+            std::wstring Replacement;
+            std::array<wchar_t, 512> Text{};
+        };
+
+        void Add(const LayoutDefinition& item, const wchar_t* key, const wchar_t* fallback,
+            CoreCLRHostLoader::IniValidator validator, const std::string& replacement)
+        {
+            _values.push_back({.Role = item.Role, .Key = key, .Default = fallback, .Validator = validator,
+                .Replacement = std::wstring(replacement.begin(), replacement.end())});
+        }
+
+        std::vector<Value> _values;
+        std::vector<CoreCLRHostLoader::IniEntryV1> _entries;
+    };
+
+    static void WriteLog(std::wstring_view message) noexcept
+    {
+        const auto services = Services.load(std::memory_order_acquire);
+        const auto sink = Sink.load(std::memory_order_acquire);
+        if (services && sink)
+            services->PublishLog(sink, CoreCLRHostLoader::LogLevel::Information, message.data(),
+                static_cast<std::uint32_t>(message.size()), nullptr);
+    }
+
+    bool SaveLayout(const EventLayout& layout) noexcept
+    try
+    {
+        const auto services = Services.load(std::memory_order_acquire);
+        if (!HostAvailable() || layout == ConfiguredLayout()) return false;
+        HMODULE host{};
+        std::vector<wchar_t> path(32768);
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(services), &host)) return false;
+        const auto length = GetModuleFileNameW(host, path.data(), static_cast<DWORD>(path.size()));
+        if (!length || length >= path.size()) return false;
+        const auto file = std::filesystem::path(path.data()).parent_path() / L"CEventGenerator.ini";
+        LayoutSettings settings(&layout);
+        CoreCLRHostLoader::IniRequestV1 request{};
+        request.Path = file.c_str();
+        request.Entries = settings.Entries().data();
+        request.Count = static_cast<std::uint32_t>(settings.Entries().size());
+        if (services->SyncIni(&request) != CoreCLRHostLoader::IniStatus::Success || !request.Changed)
+        {
+            WriteLog(L"The working event layout could not be saved to CEventGenerator.ini.");
+            return false;
+        }
+        for (const auto& item : CurrentDefinitions())
+        {
+            const auto& used = layout[item.Role];
+            if (used == ConfiguredLayout()[item.Role]) continue;
+            const auto pattern = FormatPattern(used.Bytes);
+            std::wstring line = std::wstring(item.PatternKey) + L": compatible pattern in use: " +
+                std::wstring(pattern.begin(), pattern.end());
+            if (item.OffsetKey) line += std::format(L", offset 0x{:X}", used.Entry);
+            WriteLog(line + L".");
+        }
+        CurrentLayout() = layout;
+        LayoutSaved.store(true, std::memory_order_release);
+        WriteLog(L"CEventGenerator.ini was updated with the event layout that works on this game version.");
+        return true;
+    }
+    catch (...) { return false; }
+
     static void Initialize(const CoreCLRHostLoader::HostServices* services) noexcept
     {
         using namespace CoreCLRHostLoader;
@@ -65,19 +315,19 @@ namespace CEventGenerator::Configuration
                 Services.store(services, std::memory_order_release);
                 LogRequest request{};
                 request.Source = L"CEventGenerator";
-                if (services->OpenLog(&request) == IniStatus::Success && request.Result == LogResult::Success)
+                LayoutSettings settings;
+                request.Entries = settings.Entries().data();
+                request.Count = static_cast<std::uint32_t>(settings.Entries().size());
+                const auto opened = services->OpenLog(&request);
+                if (opened == IniStatus::Success) CurrentLayout() = settings.Read();
+                if (opened == IniStatus::Success && request.Result == LogResult::Success)
                 {
                     Sink.store(request.Sink, std::memory_order_release);
                     static_cast<void>(CoreCLRHostLoader::SetLogMirror(request.Sink));
                     LogStatus status{};
-                    auto queried = services->GetLogStatus(request.Sink, &status);
-                    for (unsigned attempt = 0; queried == LogResult::Busy && attempt < 4; ++attempt)
-                    {
-                        SwitchToThread();
-                        queried = services->GetLogStatus(request.Sink, &status);
-                    }
-                    DiagnosticFileEnabled.store(queried == LogResult::Success &&
-                        status.Mode == LogMode::File, std::memory_order_release);
+                    const auto queried = services->GetLogStatus(request.Sink, &status);
+                    DiagnosticFileEnabled.store(queried == LogResult::Busy || (queried == LogResult::Success &&
+                        status.Mode == LogMode::File), std::memory_order_release);
                     if (ShuttingDown.load(std::memory_order_acquire))
                         if (auto sink = Sink.exchange(0, std::memory_order_acq_rel))
                             services->CloseLog(sink);
@@ -87,20 +337,33 @@ namespace CEventGenerator::Configuration
         catch (...) { }
     }
 
-    void ReportFallbackStarted() noexcept
+    void ReportFallbackStarted(const char* detail) noexcept
+    try
     {
-        if (HostAvailable() && !FallbackStarted.test_and_set(std::memory_order_acq_rel))
-            static_cast<void>(CoreCLRHostLoader::PostUserNotification(
-                CoreCLRHostLoader::UserNotificationColor::Green,
-                L"Direct game event compatibility failed. Using fallback methods..."));
+        if (!HostAvailable() || FallbackStarted.test_and_set(std::memory_order_acq_rel)) return;
+        constexpr std::wstring_view message =
+            L"Game events do not match this game version directly. Trying a compatible method...";
+        static_cast<void>(CoreCLRHostLoader::PostUserNotification(CoreCLRHostLoader::UserNotificationColor::Green, message));
+        const std::string_view extra = detail;
+        WriteLog(std::wstring(message) + std::wstring(extra.begin(), extra.end()));
     }
+    catch (...) { }
 
     void ReportFallbackReady() noexcept
     {
-        if (HostAvailable() && !FallbackReady.test_and_set(std::memory_order_acq_rel))
-            static_cast<void>(CoreCLRHostLoader::PostUserNotification(
-                CoreCLRHostLoader::UserNotificationColor::Green,
-                L"Events are ready via fallback methods. CEventGenerator or LowLevelEvents rebuild suggested."));
+        if (!HostAvailable() || FallbackReady.test_and_set(std::memory_order_acq_rel)) return;
+        const std::wstring_view message = LayoutSaved.load(std::memory_order_acquire)
+            ? L"Game events are running in compatibility mode and work normally. The working layout was saved and will be used directly next time."
+            : L"Game events are running in compatibility mode and work normally. Updating CEventGenerator is recommended.";
+        static_cast<void>(CoreCLRHostLoader::PostUserNotification(CoreCLRHostLoader::UserNotificationColor::Green, message));
+        WriteLog(message);
+    }
+
+    void ReportGunTaskEvent(bool installed) noexcept
+    {
+        WriteLog(installed
+            ? L"Gun task event is on: an NPC is reported when it starts to use its gun."
+            : L"Gun task event is off on this game version. The other events still work.");
     }
 
     void ReportCompatibility(bool ready, bool fallback) noexcept
@@ -119,17 +382,13 @@ namespace CEventGenerator::Configuration
         DiagnosticActive.store(enabled, std::memory_order_release);
         DiagnosticState.store(enabled ? 1u : 0u, std::memory_order_release);
         const std::wstring_view message = enabled
-            ? L"HookNotFound: CEventGenerator could not resolve verified hooks. Diagnostic logging enabled."
-            : L"[Fatal] CEventGenerator: HookNotFound. Diagnostic logging unavailable or disabled. Hooks will remain inactive.";
+            ? L"HookNotFound: game events are off on this game version. Searching for a working layout..."
+            : L"[Fatal] HookNotFound: game events are off on this game version. Turn on logging (GenericFileOperations.dll and LogEnabled=true) to let CEventGenerator search for a working layout.";
         static_cast<void>(PostUserNotification(enabled ? UserNotificationColor::Yellow :
             UserNotificationColor::Red, message));
         if (enabled)
         {
-            const auto services = Services.load(std::memory_order_acquire);
-            const auto sink = Sink.load(std::memory_order_acquire);
-            if (services && sink)
-                services->PublishLog(sink, LogLevel::Information, message.data(),
-                    static_cast<std::uint32_t>(message.size()), nullptr);
+            WriteLog(message);
         }
     }
 
@@ -153,10 +412,11 @@ namespace CEventGenerator::Configuration
         const auto length = (std::min)(static_cast<std::size_t>(count), sizeof(buffer) - 1);
         if (HiddenLength + length + 2 < HiddenEvidence.size())
         {
-            for (std::size_t i = 0; i < length; ++i)
-                HiddenEvidence[HiddenLength++] = static_cast<unsigned char>(buffer[i]);
-            HiddenEvidence[HiddenLength++] = L'\n';
-            HiddenEvidence[HiddenLength] = 0;
+            auto* end = std::transform(buffer, buffer + length, HiddenEvidence.data() + HiddenLength,
+                [](char value) noexcept { return static_cast<wchar_t>(static_cast<unsigned char>(value)); });
+            *end++ = L'\n';
+            *end = 0;
+            HiddenLength += length + 1;
         }
         else
         {
@@ -264,24 +524,19 @@ namespace
                 capturing = false;
                 continue;
             }
-            if (result == 2u)
+            if (result == 2u || result == 4u)
             {
                 const auto services = Services.load(std::memory_order_acquire);
                 const auto sink = Sink.load(std::memory_order_acquire);
-                constexpr std::wstring_view found =
-                    L"Event edition scan has found hidden results. Suggested rebuild CEventGenerator or LowLevelEvents to apply changes.";
+                const std::wstring_view found = result == 4u
+                    ? L"Restart required: a working event layout was found and saved to CEventGenerator.ini."
+                    : L"Event clues were found but could not be applied. Game events stay off; details are in CEventGenerator.log.";
                 bool saved = false;
                 if (services && sink)
                 {
                     const bool drained = FlushLog(sink) == LogResult::Success;
-                    std::array<wchar_t, HiddenEvidence.size()> evidence{};
-                    std::size_t length{};
-                    AcquireSRWLockShared(&HiddenGate);
-                    length = HiddenLength;
-                    std::copy_n(HiddenEvidence.data(), length, evidence.data());
-                    ReleaseSRWLockShared(&HiddenGate);
-                    bool published = length != 0;
-                    std::wstring_view report(evidence.data(), length);
+                    std::wstring_view report(HiddenEvidence.data(), HiddenLength);
+                    bool published = !report.empty();
                     while (!report.empty())
                     {
                         const auto end = report.find(L'\n');
@@ -373,7 +628,8 @@ extern "C" __declspec(dllexport) HANDLE CEG_GetDiagnosticCompletionSignal() noex
 
 extern "C" __declspec(dllexport) std::uint32_t CEG_CopyHiddenEvidence(wchar_t* output, std::uint32_t capacity) noexcept
 {
-    if (DiagnosticState.load(std::memory_order_acquire) != 2u) return 0;
+    const auto state = DiagnosticState.load(std::memory_order_acquire);
+    if (state != 2u && state != 4u) return 0;
     AcquireSRWLockShared(&HiddenGate);
     const auto required = static_cast<std::uint32_t>(HiddenLength + 1);
     if (output && capacity >= required)

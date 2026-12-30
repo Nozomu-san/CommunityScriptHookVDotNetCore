@@ -15,6 +15,7 @@ namespace GenericFileOperations
     {
         HANDLE File = INVALID_HANDLE_VALUE;
         HANDLE Idle{};
+        std::wstring Path;
         std::atomic<DWORD> Error{};
         std::atomic<std::uint32_t> Pending{};
         std::atomic<std::uint64_t> Lost{};
@@ -51,7 +52,7 @@ namespace GenericFileOperations
                 const auto part = std::min(length, Text.size() - start);
                 std::copy_n(record.Message, part, Text.data() + start);
                 std::copy_n(record.Message + part, length - part, Text.data());
-                Queue[(Head + Count) % Queue.size()] = {target, record.UtcFileTime, record.Level, record.MessageLength};
+                Queue[(Head + Count) % Queue.size()] = {.Target = target, .UtcFileTime = record.UtcFileTime, .Level = record.Level, .Length = record.MessageLength};
                 Used += length;
                 ++Count;
                 return true;
@@ -90,6 +91,24 @@ namespace GenericFileOperations
             Drops.fetch_add(1, std::memory_order_relaxed);
         }
 
+        DWORD OpenFile(FileOutput& target, bool reset) noexcept
+        {
+            target.File = CreateFileW(target.Path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (target.File == INVALID_HANDLE_VALUE) return LastErrorOr(ERROR_OPEN_FAILED);
+            BY_HANDLE_FILE_INFORMATION info{};
+            const LARGE_INTEGER offset{};
+            DWORD error = ERROR_SUCCESS;
+            if (GetFileType(target.File) != FILE_TYPE_DISK ||
+                !GetFileInformationByHandle(target.File, &info) || info.nNumberOfLinks != 1 ||
+                (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
+                error = ERROR_ACCESS_DENIED;
+            else if (!(reset ? SetEndOfFile(target.File) : SetFilePointerEx(target.File, offset, nullptr, FILE_END)))
+                error = LastErrorOr(ERROR_WRITE_FAULT);
+            if (error) CloseHandle(std::exchange(target.File, INVALID_HANDLE_VALUE));
+            return error;
+        }
+
         struct LineBuffer final
         {
             std::wstring Text;
@@ -97,7 +116,7 @@ namespace GenericFileOperations
 
             DWORD Write(HANDLE file, const Item& item, std::wstring_view message)
             {
-                const FILETIME utc{static_cast<DWORD>(item.UtcFileTime), static_cast<DWORD>(item.UtcFileTime >> 32)};
+                const FILETIME utc{.dwLowDateTime = static_cast<DWORD>(item.UtcFileTime), .dwHighDateTime = static_cast<DWORD>(item.UtcFileTime >> 32)};
                 SYSTEMTIME time{};
                 if (!FileTimeToSystemTime(&utc, &time)) return LastErrorOr(ERROR_INVALID_DATA);
                 static constexpr std::wstring_view levels[]{L"Information", L"Warning", L"Error"};
@@ -162,6 +181,7 @@ namespace GenericFileOperations
 
                 auto& target = *item.Target;
                 DWORD error = target.Error.load();
+                if (!error && target.File == INVALID_HANDLE_VALUE) error = OpenFile(target, false);
                 if (!error)
                 {
                     try { error = buffer.Write(target.File, item, {text.data(), item.Length}); }
@@ -191,21 +211,9 @@ namespace GenericFileOperations
             target->Error.store(LastErrorOr(ERROR_NOT_ENOUGH_MEMORY));
         else
         {
-            target->File = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ,
-                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            BY_HANDLE_FILE_INFORMATION info{};
-            LARGE_INTEGER offset{};
-            if (target->File == INVALID_HANDLE_VALUE)
-                target->Error.store(LastErrorOr(ERROR_OPEN_FAILED));
-            else if (GetFileType(target->File) != FILE_TYPE_DISK ||
-                !GetFileInformationByHandle(target->File, &info) || info.nNumberOfLinks != 1 ||
-                (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
-                target->Error.store(ERROR_ACCESS_DENIED);
-            else if (!(reset ? SetEndOfFile(target->File) :
-                SetFilePointerEx(target->File, offset, nullptr, FILE_END)))
-                target->Error.store(LastErrorOr(ERROR_WRITE_FAULT));
-            if (target->Error.load() && target->File != INVALID_HANDLE_VALUE)
-                CloseHandle(std::exchange(target->File, INVALID_HANDLE_VALUE));
+            target->Path = path;
+            if (reset && !DeleteFileW(path) && GetLastError() != ERROR_FILE_NOT_FOUND)
+                target->Error.store(OpenFile(*target, true));
         }
         return target;
     }

@@ -125,23 +125,12 @@ internal sealed class DebugNotificationRuntime : IDisposable
         [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Unicode)]
         private delegate uint TakeFn(out uint color, [Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder text, uint capacity);
 
-#pragma warning disable SYSLIB1054
-        [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleW", ExactSpelling = true, CharSet = CharSet.Unicode)]
-        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-        private static extern nint GetModuleHandle(string name);
-#pragma warning restore SYSLIB1054
-
         private readonly TakeFn? _take = Connect();
         private readonly StringBuilder _text = new(Capacity);
 
         private static TakeFn? Connect()
         {
-            try
-            {
-                nint module = GetModuleHandle("CoreCLRHostLoader.asi");
-                return module != 0 && NativeLibrary.TryGetExport(module, "CCHL_TakeUserNotification", out nint address)
-                    ? Marshal.GetDelegateForFunctionPointer<TakeFn>(address) : null;
-            }
+            try { return RuntimeHost.FindExport<TakeFn>("CCHL_TakeUserNotification"); }
             catch (Exception) { return null; }
         }
 

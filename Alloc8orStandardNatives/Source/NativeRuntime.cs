@@ -298,6 +298,57 @@ public sealed class KnownNativeVector3Output
     public Vector3 Value { get; internal set; }
 }
 
+public static class NativeValue
+{
+    public static bool IsPointer(NativeAbiType type) => Pointee(type) is not null;
+
+    public static NativeAbiType? Pointee(NativeAbiType type) => type switch
+    {
+        NativeAbiType.AnyPointer => NativeAbiType.Any,
+        NativeAbiType.Int32Pointer => NativeAbiType.Int32,
+        NativeAbiType.Float32Pointer => NativeAbiType.Float32,
+        NativeAbiType.Vector3Pointer => NativeAbiType.Vector3,
+        NativeAbiType.Boolean32Pointer => NativeAbiType.Boolean32,
+        NativeAbiType.Hash32Pointer => NativeAbiType.Hash32,
+        NativeAbiType.CharPointer => NativeAbiType.ConstCharPointer,
+        NativeAbiType.EntityPointer => NativeAbiType.Entity,
+        NativeAbiType.VehiclePointer => NativeAbiType.Vehicle,
+        NativeAbiType.PedPointer => NativeAbiType.Ped,
+        NativeAbiType.ObjectPointer => NativeAbiType.Object,
+        NativeAbiType.ScrHandlePointer => NativeAbiType.ScrHandle,
+        NativeAbiType.BlipPointer => NativeAbiType.Blip,
+        _ => null
+    };
+
+    public static object? Read(NativeAbiType type, ReadOnlySpan<ulong> values)
+    {
+        if (type is NativeAbiType.Void || values.IsEmpty) return null;
+        ulong value = values[0];
+        return type switch
+        {
+            NativeAbiType.Boolean32 => (uint)value != 0,
+            NativeAbiType.Float32 => ToSingle(value),
+            NativeAbiType.Vector3 when values.Length >= 3 =>
+                new Vector3(ToSingle(value), ToSingle(values[1]), ToSingle(values[2])),
+            NativeAbiType.ConstCharPointer => value == 0 ? null : Marshal.PtrToStringUTF8(unchecked((nint)value)),
+            NativeAbiType.Hash32 => unchecked((uint)value),
+            NativeAbiType.Any => value,
+            _ when IsPointer(type) => value,
+            _ => unchecked((int)value)
+        };
+    }
+
+    private static float ToSingle(ulong value) => BitConverter.Int32BitsToSingle(unchecked((int)value));
+}
+
+public sealed class KnownNativeOutput(NativeAbiType pointerType, ulong initialValue = 0)
+{
+    public NativeAbiType PointerType { get; } = NativeValue.IsPointer(pointerType)
+        ? pointerType : throw new ArgumentException("A pointer type is required.", nameof(pointerType));
+    public ulong InitialValue { get; } = initialValue;
+    public object? Value { get; internal set; }
+}
+
 public readonly struct KnownNativeArgument
 {
     private KnownNativeArgument(NativeArgument value) => Value = value;
@@ -331,6 +382,12 @@ public readonly struct KnownNativeArgument
     public static KnownNativeArgument Any<T>(T value)
         where T : INumberBase<T> =>
         new(NativeArgument.Any(value));
+
+    public static KnownNativeArgument Output(KnownNativeOutput output)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        return new(NativeArgument.BindOutput(output.PointerType, new ValueOutputBinding(output)));
+    }
 
     public static KnownNativeArgument Int32Output(
         KnownNativeInt32Output output) =>
@@ -415,6 +472,7 @@ public sealed class KnownNativeResult
     public NativeDescriptor Descriptor { get; }
     public NativeSignatureVariant Variant { get; }
     internal ReadOnlySpan<ulong> RawResults => _results;
+    public object? Value => _text ?? NativeValue.Read(Variant.ReturnType, _results);
 
     public bool AsBoolean() =>
         RequireScalar(NativeAbiType.Boolean32) != 0;
@@ -557,6 +615,10 @@ public interface IKnownNativeInvoker
 
     KnownNativeResult Invoke(
         ulong hash,
+        IReadOnlyList<KnownNativeArgument> arguments);
+
+    KnownNativeResult Invoke(
+        string name,
         IReadOnlyList<KnownNativeArgument> arguments);
 }
 
@@ -922,12 +984,29 @@ internal sealed class NativeCatalog : INativeCatalog, INativeDatabaseInfo
     }
 }
 
-internal abstract class NativeOutputBinding
+internal closed class NativeOutputBinding
 {
     internal abstract NativeAbiType PointerType { get; }
     internal abstract int ByteSize { get; }
     internal abstract void Initialize(nint address);
     internal abstract void Capture(nint address);
+}
+
+internal sealed class ValueOutputBinding(KnownNativeOutput output) : NativeOutputBinding
+{
+    internal override NativeAbiType PointerType => output.PointerType;
+    internal override int ByteSize => 1024;
+
+    internal override void Initialize(nint address)
+    {
+        Marshal.Copy(new byte[ByteSize], 0, address, ByteSize);
+        Marshal.WriteInt64(address, unchecked((long)output.InitialValue));
+    }
+
+    internal override void Capture(nint address) => output.Value = output.PointerType is NativeAbiType.CharPointer
+        ? Marshal.PtrToStringUTF8(address)
+        : NativeValue.Read(NativeValue.Pointee(output.PointerType)!.Value,
+            [(ulong)Marshal.ReadInt64(address), (ulong)Marshal.ReadInt64(address, 8), (ulong)Marshal.ReadInt64(address, 16)]);
 }
 
 internal sealed class Int32OutputBinding(
@@ -1248,7 +1327,11 @@ public sealed class NativeExecutionException : InvalidOperationException
         NativeName = descriptor.Name;
         Hash = descriptor.Hash;
         StatusName = status.ToString();
+        ReachedGame = status is NativeExecutionStatus.TransportFailure or
+            NativeExecutionStatus.NativeReturnedNull or NativeExecutionStatus.SessionStopping;
     }
+
+    public bool ReachedGame { get; }
 
     public string NativeName { get; }
     public ulong Hash { get; }
@@ -1260,6 +1343,8 @@ internal sealed class NativeGateway(
     IGameBuildService gameBuild,
     NativeCatalog catalog)
 {
+    private readonly NativeInvocation _transport = transport.Invoke;
+
     internal NativeExecutionResult InvokeGenerated(
         NativeDescriptor descriptor,
         NativeAbiType expectedReturnType,
@@ -1304,7 +1389,7 @@ internal sealed class NativeGateway(
             ? null
             : ArrayPool<ulong>.Shared.Rent(arguments.Length);
         IReadOnlyList<ulong> rawArguments = rawArgumentBuffer is null
-            ? Array.Empty<ulong>()
+            ? []
             : new ArraySegment<ulong>(
                 rawArgumentBuffer,
                 0,
@@ -1365,15 +1450,7 @@ internal sealed class NativeGateway(
                 _ => 1
             };
 
-            RawNativeCallResult result;
-            if (ScriptResourceContext.Owner is { } owner && descriptor.Name is
-                "CREATE_PED" or "CREATE_VEHICLE" or "CREATE_OBJECT" or "CREATE_OBJECT_NO_OFFSET")
-            {
-                if (owner is not IScriptResourceCreation creation)
-                    return Failure(NativeExecutionStatus.NativeAdmissionUnavailable);
-                result = creation.CreateEntity(descriptor.Name, descriptor.Hash, rawArguments);
-            }
-            else result = transport.Invoke(descriptor.Hash, rawArguments, resultCount);
+            RawNativeCallResult result = ScriptResourceContext.Invoke(_transport, descriptor.Hash, rawArguments, resultCount);
 
             if (result.Status is RawNativeCallStatus.Success &&
                 outputAllocations is not null)
@@ -1504,6 +1581,13 @@ internal sealed class KnownNativeInvoker(
             throw new NativeExecutionException(descriptor, status);
         }
     }
+
+    public KnownNativeResult Invoke(
+        string name,
+        IReadOnlyList<KnownNativeArgument> arguments) =>
+        catalog.TryGet(name, out NativeDescriptor? descriptor)
+            ? Invoke(descriptor.Hash, arguments)
+            : throw new InvalidDataException($"ASN does not contain native '{name}'.");
 
     public KnownNativeResult Invoke(
         ulong hash,

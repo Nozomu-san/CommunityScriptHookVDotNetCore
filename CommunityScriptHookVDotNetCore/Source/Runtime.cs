@@ -99,8 +99,6 @@ internal sealed class RuntimeSession : IDisposable
         _services.RegisterRuntimeOnly<IRuntimeWarningSink>(_log);
         _native = new(
             request.NativeCall,
-            BorrowEvent(request.NativeRequestedEvent, EventResetMode.AutoReset),
-            BorrowEvent(request.NativeCompletedEvent, EventResetMode.AutoReset),
             BorrowEvent(request.StopRequestedEvent, EventResetMode.ManualReset));
         _resources = new(_services);
         _services.Register<IScriptEnvironment>(
@@ -122,6 +120,7 @@ internal sealed class RuntimeSession : IDisposable
             _diagnostics,
             _resources);
         _packages.AttachExtensionReloadController(_extensions);
+        _services.RegisterRuntimeOnly<IRuntimeCallables>(new RuntimeCallables(_services, _extensions, _packages));
         _packages.SetExtensionPendingProbe(_extensions.HasPendingReferencedExtension);
 
         _services.RegisterRuntimeOnly<IRawNativeTransport>(_native);
@@ -199,7 +198,7 @@ internal sealed class RuntimeSession : IDisposable
 
             _packages.SetUnavailableRuntimeAssemblies(
                 _extensions.UnavailableAssemblyNames);
-            _packages.AdvanceInitialActivation(frame.FrameIndex);
+            _packages.AdvanceInitialActivation();
             if (!_packages.InitialActivationCompleted)
             {
                 _extensions.AdvanceHostFrame(extensionFrame);
@@ -214,7 +213,7 @@ internal sealed class RuntimeSession : IDisposable
             }
 
             if (_extensions.InitializationCompleted)
-                _packages.AdvanceTransitionOperations(frame.FrameIndex);
+                _packages.AdvanceTransitionOperations();
             if (!_packages.IsLifecycleDispatchPaused)
             {
                 _extensions.AdvanceHostFrame(extensionFrame);
@@ -310,38 +309,25 @@ internal sealed class NativeTransport :
 {
     private readonly Lock _gate = new();
     private readonly nint _mailbox;
-    private readonly EventWaitHandle _requested;
-    private readonly EventWaitHandle _completed;
     private readonly EventWaitHandle _stopRequested;
-    private readonly WaitHandle[] _waits;
     private INativeCallAdmissionPolicy? _admissionPolicy;
     private ulong _admissionGeneration;
+    private ulong _reportedAdmissionGeneration;
     private ulong _requestId;
     private int _sessionRevoked;
-    private readonly ManualResetEvent _revoked = new(false);
 
     private bool SessionRevoked => Volatile.Read(ref _sessionRevoked) != 0;
-    internal void RevokeSession()
-    {
-        if (Interlocked.Exchange(ref _sessionRevoked, 1) == 0) _revoked.Set();
-    }
+    internal void RevokeSession() => Volatile.Write(ref _sessionRevoked, 1);
 
     public NativeTransport(
         nint mailbox,
-        EventWaitHandle requested,
-        EventWaitHandle completed,
         EventWaitHandle stopRequested)
     {
         ArgumentOutOfRangeException.ThrowIfZero(mailbox);
-        ArgumentNullException.ThrowIfNull(requested);
-        ArgumentNullException.ThrowIfNull(completed);
         ArgumentNullException.ThrowIfNull(stopRequested);
 
         _mailbox = mailbox;
-        _requested = requested;
-        _completed = completed;
         _stopRequested = stopRequested;
-        _waits = [_stopRequested, _revoked, _completed];
     }
 
     public void Run(Action action)
@@ -431,8 +417,14 @@ internal sealed class NativeTransport :
                     arguments.Count,
                     resultCount);
             }
-            catch
+            catch (Exception exception)
             {
+                if (_reportedAdmissionGeneration != _admissionGeneration)
+                {
+                    _reportedAdmissionGeneration = _admissionGeneration;
+                    RuntimeLog.TryWriteEmergency(new InvalidOperationException(
+                        $"Native admission policy failed for 0x{hash:X16}.", exception));
+                }
                 return new(
                     RawNativeCallStatus.AdmissionRejected,
                     []);
@@ -446,34 +438,7 @@ internal sealed class NativeTransport :
             }
         }
 
-        Marshal.WriteInt32(
-            _mailbox,
-            HostContract.NativeSizeOffset,
-            HostContract.NativeMailboxSize);
-        Marshal.WriteInt16(
-            _mailbox,
-            HostContract.NativeArgumentCountOffset,
-            checked((short)arguments.Count));
-        Marshal.WriteInt16(
-            _mailbox,
-            HostContract.NativeOperationOffset,
-            (short)HostCallOperation.ScriptNative);
-        Marshal.WriteInt32(
-            _mailbox,
-            HostContract.NativeRequestedResultCountOffset,
-            resultCount);
-        Marshal.WriteInt32(
-            _mailbox,
-            HostContract.NativeStatusOffset,
-            (int)NativeCallStatus.Pending);
-        Marshal.WriteInt64(
-            _mailbox,
-            HostContract.NativeRequestIdOffset,
-            unchecked((long)++_requestId));
-        Marshal.WriteInt64(
-            _mailbox,
-            HostContract.NativeHashOffset,
-            unchecked((long)hash));
+        WriteRequest(HostCallOperation.ScriptNative, arguments.Count, resultCount, unchecked((long)hash));
 
         for (int index = 0; index < arguments.Count; ++index)
         {
@@ -490,8 +455,7 @@ internal sealed class NativeTransport :
                 []);
         }
 
-        _requested.Set();
-        if (WaitForCompletion() == 0)
+        if (!Execute())
         {
             return new(
                 RawNativeCallStatus.SessionStopping,
@@ -538,41 +502,13 @@ internal sealed class NativeTransport :
                 0);
         }
 
-        Marshal.WriteInt32(
-            _mailbox,
-            HostContract.NativeSizeOffset,
-            HostContract.NativeMailboxSize);
-        Marshal.WriteInt16(
-            _mailbox,
-            HostContract.NativeArgumentCountOffset,
-            1);
-        Marshal.WriteInt16(
-            _mailbox,
-            HostContract.NativeOperationOffset,
-            (short)HostCallOperation.Int32FunctionOnePointer);
-        Marshal.WriteInt32(
-            _mailbox,
-            HostContract.NativeRequestedResultCountOffset,
-            1);
-        Marshal.WriteInt32(
-            _mailbox,
-            HostContract.NativeStatusOffset,
-            (int)NativeCallStatus.Pending);
-        Marshal.WriteInt64(
-            _mailbox,
-            HostContract.NativeRequestIdOffset,
-            unchecked((long)++_requestId));
-        Marshal.WriteInt64(
-            _mailbox,
-            HostContract.NativeHashOffset,
-            functionAddress.ToInt64());
+        WriteRequest(HostCallOperation.Int32FunctionOnePointer, 1, 1, functionAddress.ToInt64());
         Marshal.WriteInt64(
             _mailbox,
             HostContract.NativeArgumentsOffset,
             pointerArgument.ToInt64());
 
-        _requested.Set();
-        if (WaitForCompletion() == 0)
+        if (!Execute())
         {
             return new(
                 GameThreadFunctionCallStatus.SessionStopping,
@@ -631,34 +567,7 @@ internal sealed class NativeTransport :
                 0);
         }
 
-        Marshal.WriteInt32(
-            _mailbox,
-            HostContract.NativeSizeOffset,
-            HostContract.NativeMailboxSize);
-        Marshal.WriteInt16(
-            _mailbox,
-            HostContract.NativeArgumentCountOffset,
-            9);
-        Marshal.WriteInt16(
-            _mailbox,
-            HostContract.NativeOperationOffset,
-            (short)HostCallOperation.Int32FunctionOneGuardedObjectPointer);
-        Marshal.WriteInt32(
-            _mailbox,
-            HostContract.NativeRequestedResultCountOffset,
-            1);
-        Marshal.WriteInt32(
-            _mailbox,
-            HostContract.NativeStatusOffset,
-            (int)NativeCallStatus.Pending);
-        Marshal.WriteInt64(
-            _mailbox,
-            HostContract.NativeRequestIdOffset,
-            unchecked((long)++_requestId));
-        Marshal.WriteInt64(
-            _mailbox,
-            HostContract.NativeHashOffset,
-            functionAddress.ToInt64());
+        WriteRequest(HostCallOperation.Int32FunctionOneGuardedObjectPointer, 9, 1, functionAddress.ToInt64());
 
         WriteGuardedArgument(0, unchecked((ulong)(nuint)pointerArgument));
         WriteGuardedArgument(
@@ -678,8 +587,7 @@ internal sealed class NativeTransport :
                 ? 0
                 : checked((ulong)secondaryGuard.Width));
 
-        _requested.Set();
-        if (WaitForCompletion() == 0)
+        if (!Execute())
         {
             return new(
                 GameThreadFunctionCallStatus.SessionStopping,
@@ -742,16 +650,9 @@ internal sealed class NativeTransport :
         ulong[] values, int resultCount, bool creating)
     {
         ScriptExecutionMetricsContext.RecordNativeCall();
-        Marshal.WriteInt32(_mailbox, HostContract.NativeSizeOffset, HostContract.NativeMailboxSize);
-        Marshal.WriteInt16(_mailbox, HostContract.NativeArgumentCountOffset, checked((short)values.Length));
-        Marshal.WriteInt16(_mailbox, HostContract.NativeOperationOffset, (short)operation);
-        Marshal.WriteInt32(_mailbox, HostContract.NativeRequestedResultCountOffset, resultCount);
-        Marshal.WriteInt32(_mailbox, HostContract.NativeStatusOffset, (int)NativeCallStatus.Pending);
-        Marshal.WriteInt64(_mailbox, HostContract.NativeRequestIdOffset, unchecked((long)++_requestId));
-        Marshal.WriteInt64(_mailbox, HostContract.NativeHashOffset, unchecked((long)hash));
+        WriteRequest(operation, values.Length, resultCount, unchecked((long)hash));
         for (int i = 0; i < values.Length; i++) WriteGuardedArgument(i, values[i]);
-        _requested.Set();
-        if (WaitForCompletion() == 0) return new(GameThreadReferenceStatus.Unverified, 0);
+        if (!Execute()) return new(GameThreadReferenceStatus.Unverified, 0);
         NativeCallStatus status = (NativeCallStatus)Marshal.ReadInt32(_mailbox, HostContract.NativeStatusOffset);
         int handle = creating ? Marshal.ReadInt32(_mailbox, HostContract.NativeResultsOffset) : 0;
         if (status == NativeCallStatus.InvalidRequest) return new(GameThreadReferenceStatus.Rejected, handle);
@@ -768,7 +669,7 @@ internal sealed class NativeTransport :
         {
             if (_gate.TryEnter())
             {
-                if (!SessionRevoked && !StopSignaled(0)) return new(_gate);
+                if (!SessionRevoked) return new(_gate);
                 _gate.Exit();
                 break;
             }
@@ -789,8 +690,31 @@ internal sealed class NativeTransport :
         public void Dispose() => gate?.Exit();
     }
 
-    private int WaitForCompletion() =>
-        WaitHandle.WaitAny(_waits) == 2 ? 1 : 0;
+    private void WriteRequest(HostCallOperation operation, int argumentCount, int resultCount, long target)
+    {
+        Marshal.WriteInt32(_mailbox, HostContract.NativeSizeOffset, HostContract.NativeMailboxSize);
+        Marshal.WriteInt16(_mailbox, HostContract.NativeArgumentCountOffset, checked((short)argumentCount));
+        Marshal.WriteInt16(_mailbox, HostContract.NativeOperationOffset, (short)operation);
+        Marshal.WriteInt32(_mailbox, HostContract.NativeRequestedResultCountOffset, resultCount);
+        Marshal.WriteInt64(_mailbox, HostContract.NativeHashOffset, target);
+    }
+
+    private bool Execute()
+    {
+        const int spinsBeforeYield = 1024;
+        const int spinsBeforeSleep = 16384;
+        Marshal.WriteInt32(_mailbox, HostContract.NativeStatusOffset, (int)NativeCallStatus.Pending);
+        Volatile.WriteBarrier();
+        Marshal.WriteInt64(_mailbox, HostContract.NativeRequestIdOffset, unchecked((long)++_requestId));
+        for (int spins = 0; Marshal.ReadInt32(_mailbox, HostContract.NativeStatusOffset) == (int)NativeCallStatus.Pending; ++spins)
+        {
+            if (spins < spinsBeforeYield) Thread.SpinWait(1);
+            else if (spins < spinsBeforeSleep) Thread.Yield();
+            else if (SessionRevoked || StopSignaled(1)) return false;
+        }
+        Volatile.ReadBarrier();
+        return true;
+    }
 
     private static bool IsValidGuard(GameThreadMemoryGuard guard)
     {
@@ -841,10 +765,7 @@ internal sealed class NativeTransport :
         }
         finally { _gate.Exit(); }
 
-        _revoked.Dispose();
         _stopRequested.Dispose();
-        _completed.Dispose();
-        _requested.Dispose();
     }
 
     private sealed class AdmissionLease(
@@ -911,8 +832,6 @@ internal readonly struct HostRunRequest
     public readonly nint FrameRequestedEvent;
     public readonly nint FrameCompletedEvent;
     public readonly nint StopRequestedEvent;
-    public readonly nint NativeRequestedEvent;
-    public readonly nint NativeCompletedEvent;
     public readonly nint Frame;
     public readonly nint NativeCall;
     public readonly ulong PerformanceFrequency;
@@ -929,7 +848,7 @@ internal readonly struct HostFrameMailbox
 
 internal static class HostContract
 {
-    public const int RunRequestSize = 88;
+    public const int RunRequestSize = 72;
     public const int FrameMailboxSize = 24;
     public const int NativeMailboxSize = 320;
     public const int MaximumNativeArguments = 32;
@@ -959,7 +878,7 @@ internal static class HostContract
     {
         value = default;
         if (request == 0 ||
-            requestSize < RunRequestSize ||
+            requestSize != RunRequestSize ||
             Marshal.SizeOf<HostRunRequest>() != RunRequestSize ||
             Marshal.SizeOf<HostFrameMailbox>() != FrameMailboxSize)
         {
@@ -967,7 +886,7 @@ internal static class HostContract
         }
 
         value = Marshal.PtrToStructure<HostRunRequest>(request);
-        if (value.Size < RunRequestSize || value.Size > requestSize || IntPtr.Size != 8)
+        if (value.Size != RunRequestSize || nint.Size != 8)
         {
             return BrainRunResult.InvalidArgument;
         }
@@ -981,8 +900,6 @@ internal static class HostContract
             value.FrameRequestedEvent == 0 ||
             value.FrameCompletedEvent == 0 ||
             value.StopRequestedEvent == 0 ||
-            value.NativeRequestedEvent == 0 ||
-            value.NativeCompletedEvent == 0 ||
             value.Frame == 0 ||
             value.NativeCall == 0 ||
             value.PerformanceFrequency == 0 ||
@@ -1017,6 +934,7 @@ public sealed class RuntimeHudOverlay : IDisposable
     private delegate uint TouchFn(ulong owner);
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate void ReleaseFn(ulong owner);
+    private static int s_openFaultReported;
     private readonly StageFn _stage;
     private readonly TouchFn _touch;
     private readonly ReleaseFn _release;
@@ -1029,7 +947,7 @@ public sealed class RuntimeHudOverlay : IDisposable
     {
         try
         {
-            nint module = RuntimeIni.GetModuleHandle("CoreCLRHostLoader.asi");
+            nint module = RuntimeHost.Module;
             if (module == 0) return null;
             T Get<T>(string name) where T : Delegate =>
                 Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(module, name));
@@ -1039,11 +957,17 @@ public sealed class RuntimeHudOverlay : IDisposable
             ulong owner = Get<AcquireFn>("CCHL_AcquireHudOverlay")();
             return owner == 0 ? null : new(owner, stage, touch, release);
         }
-        catch (Exception) { return null; }
+        catch (Exception exception)
+        {
+            if (Interlocked.Exchange(ref s_openFaultReported, 1) == 0)
+                RuntimeLog.TryWriteEmergency(new InvalidOperationException("HUD overlay could not be opened.", exception));
+            return null;
+        }
     }
 
     public bool Present(IReadOnlyList<RuntimeHudCommand> commands, bool disableControls)
     {
+        ArgumentNullException.ThrowIfNull(commands);
         if (_owner == 0 || commands.Count > 32) return false;
         byte[] packet = new byte[commands.Count * 136];
         for (int i = 0; i < commands.Count; i++)

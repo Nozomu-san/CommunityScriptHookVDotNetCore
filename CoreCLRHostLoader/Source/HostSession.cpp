@@ -9,11 +9,27 @@ namespace
     using namespace CoreCLRHostLoader;
     constexpr ULONGLONG StartupTimeout = 60'000;
     constexpr ULONGLONG FrameTimeout = 30'000;
-    constexpr std::uint64_t SliceMilliseconds = 2;
-    constexpr unsigned MaximumCallsPerSlice = 128;
+    constexpr ULONGLONG MaximumClockStep = 100;
+    constexpr unsigned SpinsPerCheck = 64;
+    constexpr unsigned SpinsBeforeYield = 4096;
     constexpr DWORD WatchInterval = 500;
     constexpr ULONGLONG ExitWitnessDelay = 8'000;
     enum class ExitWitness : unsigned { None, ScriptThreadExited };
+
+    class ProgressClock final
+    {
+    public:
+        void Restart() noexcept { _last = GetTickCount64(); _waited = 0; }
+        bool Expired(ULONGLONG limit) noexcept
+        {
+            const auto now = GetTickCount64();
+            _waited += std::min(now - _last, MaximumClockStep);
+            _last = now;
+            return _waited >= limit;
+        }
+    private:
+        ULONGLONG _last{}, _waited{};
+    };
 
     class HostSession final
     {
@@ -25,7 +41,7 @@ namespace
             StopWatcher();
             if (_thread) CloseHandle(_thread);
             const HANDLE handles[]{_request.ReadyEvent, _request.FrameRequestedEvent, _request.FrameCompletedEvent,
-                _request.StopRequestedEvent, _request.NativeRequestedEvent, _request.NativeCompletedEvent};
+                _request.StopRequestedEvent};
             for (auto handle : handles) if (handle) CloseHandle(handle);
         }
 
@@ -38,8 +54,7 @@ namespace
         bool Start() noexcept
         {
             HANDLE* const handles[]{&_request.ReadyEvent, &_request.FrameRequestedEvent,
-                &_request.FrameCompletedEvent, &_request.StopRequestedEvent,
-                &_request.NativeRequestedEvent, &_request.NativeCompletedEvent};
+                &_request.FrameCompletedEvent, &_request.StopRequestedEvent};
             for (std::size_t i = 0; i < std::size(handles); ++i)
             {
                 *handles[i] = CreateEventW(nullptr, i == 0 || i == 3, FALSE, nullptr);
@@ -51,8 +66,8 @@ namespace
             _request.PerformanceFrequency = static_cast<std::uint64_t>(frequency.QuadPart);
             _request.Frame = &_frame;
             _request.NativeCall = &_native;
-            _started = GetTickCount64();
-            _heartbeat.store(_started, std::memory_order_release);
+            _startup.Restart();
+            _heartbeat.store(GetTickCount64(), std::memory_order_release);
             _state.store(SessionState::Starting, std::memory_order_release);
             StartWatcher();
             _thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, &WorkerEntry, this, 0, nullptr));
@@ -68,7 +83,7 @@ namespace
             SessionState state = _state.load(std::memory_order_acquire);
             if (state == SessionState::Starting)
             {
-                if (GetTickCount64() - _started >= StartupTimeout)
+                if (_startup.Expired(StartupTimeout))
                     return Fault(L"Managed startup deadline exceeded.");
                 if (WaitForSingleObject(_request.ReadyEvent, 0) == WAIT_OBJECT_0)
                 {
@@ -85,7 +100,7 @@ namespace
                 if (!QueryPerformanceCounter(&counter)) return Fault(L"Frame clock unavailable.");
                 _frame.FrameIndex = ++_frameIndex;
                 _frame.PerformanceCounter = counter.QuadPart;
-                _frameStarted = GetTickCount64();
+                _frameClock.Restart();
                 _frameInFlight = true;
                 if (!SetEvent(_request.FrameRequestedEvent)) return Fault(L"Frame request failed.");
             }
@@ -111,7 +126,7 @@ namespace
             constexpr LONGLONG ticks = -static_cast<LONGLONG>(WatchInterval) * 10'000;
             ULARGE_INTEGER due{};
             due.QuadPart = static_cast<ULONGLONG>(ticks);
-            FILETIME time{due.LowPart, due.HighPart};
+            FILETIME time{.dwLowDateTime = due.LowPart, .dwHighDateTime = due.HighPart};
             SetThreadpoolTimer(_watcher, &time, WatchInterval, 0);
         }
 
@@ -181,57 +196,31 @@ namespace
 
         bool Pump() noexcept
         {
-            LARGE_INTEGER slice{};
-            if (!QueryPerformanceCounter(&slice)) return Fault(L"Frame clock unavailable.");
-            const auto budget = std::max<std::uint64_t>(1, _request.PerformanceFrequency * SliceMilliseconds / 1000);
-            const HANDLE waits[]{_request.StopRequestedEvent, _thread,
-                _request.FrameCompletedEvent, _request.NativeRequestedEvent};
-            unsigned calls = 0;
-            for (;;)
+            const HANDLE waits[]{_request.StopRequestedEvent, _thread, _request.FrameCompletedEvent};
+            for (unsigned spins = 0;;)
             {
-                if (!CanContinue()) { Revoke(); return false; }
-                if (_frameInFlight && GetTickCount64() - _frameStarted >= FrameTimeout)
-                    return Fault(L"Managed frame deadline exceeded; native authority revoked.");
-                if (_state.load(std::memory_order_acquire) == SessionState::Starting &&
-                    GetTickCount64() - _started >= StartupTimeout)
-                    return Fault(L"Managed startup deadline exceeded.");
-                LARGE_INTEGER now{};
-                if (!QueryPerformanceCounter(&now)) return Fault(L"Frame clock unavailable.");
-                if (calls >= MaximumCallsPerSlice || static_cast<std::uint64_t>(now.QuadPart - slice.QuadPart) >= budget)
-                    return true;
-                DWORD signal = WaitForMultipleObjects(std::size(waits), waits, FALSE, 0);
-                if (signal == WAIT_TIMEOUT)
+                if (std::atomic_ref(_native.RequestId).load(std::memory_order_acquire) > _lastRequest)
                 {
-                    if (!_frameInFlight && (calls == 0 || _state.load(std::memory_order_acquire) != SessionState::Starting)) return true;
-                    SwitchToThread();
-                    continue;
-                }
-                if (signal == WAIT_OBJECT_0 || signal == WAIT_OBJECT_0 + 1)
-                { Revoke(); return false; }
-                if (signal == WAIT_OBJECT_0 + 2)
-                {
-                    _frameInFlight = false;
-                    continue;
-                }
-                if (signal != WAIT_OBJECT_0 + 3) return Fault(L"Native bridge wait failed.");
-                if (!CanContinue()) { Revoke(); return false; }
-                if (_frameInFlight && GetTickCount64() - _frameStarted >= FrameTimeout)
-                    return Fault(L"Managed frame deadline exceeded; native authority revoked.");
-                if (_state.load(std::memory_order_acquire) == SessionState::Starting &&
-                    GetTickCount64() - _started >= StartupTimeout)
-                    return Fault(L"Managed startup deadline exceeded.");
-                if (_native.Status != std::to_underlying(NativeCallStatus::Pending) ||
-                    _native.RequestId == 0 || _native.RequestId <= _lastRequest)
-                {
-                    _native.Status = std::to_underlying(NativeCallStatus::InvalidRequest);
-                }
-                else
-                {
+                    if (_revoked.load(std::memory_order_acquire) || !HostAcceptingWork()) { Revoke(); return false; }
                     _lastRequest = _native.RequestId;
                     ExecuteNative(_native);
+                    _frameClock.Restart();
+                    spins = 0;
+                    continue;
                 }
-                ++calls;
-                if (!SetEvent(_request.NativeCompletedEvent)) return Fault(L"Native completion signal failed.");
+                if (++spins % SpinsPerCheck != 0)
+                {
+                    YieldProcessor();
+                    continue;
+                }
+                if (!CanContinue()) { Revoke(); return false; }
+                if (_frameInFlight && _frameClock.Expired(FrameTimeout))
+                    return Fault(L"Managed frame deadline exceeded; native authority revoked.");
+                const DWORD signal = WaitForMultipleObjects(std::size(waits), waits, FALSE, 0);
+                if (signal == WAIT_OBJECT_0 + 2) _frameInFlight = false;
+                else if (signal != WAIT_TIMEOUT) { Revoke(); return false; }
+                else if (!_frameInFlight) return true;
+                else if (spins >= SpinsBeforeYield) SwitchToThread();
             }
         }
 
@@ -305,7 +294,7 @@ namespace
         FrameMailbox _frame{};
         NativeCallMailbox _native{};
         std::atomic<SessionState> _state{SessionState::Created};
-        ULONGLONG _started{}, _frameStarted{};
+        ProgressClock _startup, _frameClock;
         std::uint64_t _frameIndex{}, _lastRequest{};
         bool _frameInFlight{};
         std::atomic<bool> _revoked{};

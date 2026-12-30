@@ -257,7 +257,7 @@ namespace CoreCLRHostLoader
             value = 0;
             while (offset < text.size() && std::iswdigit(text[offset]))
             {
-                const std::uint64_t digit =
+                const auto digit =
                     static_cast<std::uint64_t>(text[offset] - L'0');
                 if (value > ((std::numeric_limits<std::uint64_t>::max)() - digit) / 10)
                 {
@@ -655,9 +655,9 @@ namespace CoreCLRHostLoader
                 {
                     selected = NetHostLocation
                     {
-                        candidate,
-                        *dotnetRoot,
-                        std::move(*version)
+                        .Library = candidate,
+                        .DotNetRoot = *dotnetRoot,
+                        .Version = std::move(*version)
                     };
                 }
             }

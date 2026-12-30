@@ -3,11 +3,11 @@ using System.Security.Cryptography;
 using CommunityScriptHookVDotNetCore.Source;
 
 [assembly: AssemblyMetadata("CSHVDNC.Role", "ImagePolicy")]
-[assembly: AssemblyMetadata("CSHVDNC.EntryType", "AssemblyGuard.Source.AssemblyGuard")]
+[assembly: AssemblyMetadata("CSHVDNC.EntryType", "AssemblyGuard.Source." + nameof(AssemblyGuard.Source.AssemblyGuard2))]
 
 namespace AssemblyGuard.Source;
 
-public sealed class AssemblyGuard : IRuntimeImagePolicy
+public sealed class AssemblyGuard2 : IRuntimeImagePolicy
 {
     private readonly Lock _gate = new();
     private readonly HashSet<string> _denied = [with(StringComparer.Ordinal)];
@@ -29,6 +29,8 @@ public sealed class AssemblyGuard : IRuntimeImagePolicy
 
     public void BeginReview(IReadOnlyList<string> extensionFiles, IReadOnlyList<string> classFiles)
     {
+        ArgumentNullException.ThrowIfNull(extensionFiles);
+        ArgumentNullException.ThrowIfNull(classFiles);
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -82,7 +84,11 @@ public sealed class AssemblyGuard : IRuntimeImagePolicy
                     _configuration.Write(RuntimeFileLogLevel.Error, $"AMSI rejected '{sourcePath}'.");
                     return verdict;
                 }
-                _configuration.Write(RuntimeFileLogLevel.Information, $"Approved {group} image '{sourcePath}'.");
+                if (_scanner.AntivirusActive)
+                    _configuration.Write(RuntimeFileLogLevel.Information, $"Approved {group} image '{sourcePath}'.");
+                else
+                    _configuration.Write(RuntimeFileLogLevel.Warning,
+                        $"Antivirus is turned off; {group} image '{sourcePath}' was loaded without a scan.");
                 return RuntimeImageDecision.Allow;
             }
             catch (Exception error)

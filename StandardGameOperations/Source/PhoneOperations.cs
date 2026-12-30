@@ -1,8 +1,8 @@
+using System.Globalization;
 using System.Diagnostics;
 using System.Numerics;
 using Alloc8orStandardNatives.Source;
 using CommunityScriptHookVDotNetCore.Source;
-using ResourceLifetimeResolver.Source;
 using NativeEntity = Alloc8orStandardNatives.Source.Entity;
 
 namespace StandardGameOperations.Source;
@@ -79,9 +79,12 @@ public sealed record PhoneProbe(
     public bool ObservedPhone => PhoneVisible || PhoneTask || FlashhandThreads > 0;
     public static bool CanControlStock => false;
 
-    public bool SamePlayer(PhoneProbe other) =>
-        Ped == other.Ped && Skin == other.Skin &&
+    public bool SamePlayer(PhoneProbe other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        return Ped == other.Ped && Skin == other.Skin &&
         Edition == other.Edition && Build == other.Build;
+    }
 
     public string Diagnostic =>
         $"edition={Edition}; build={Build}; ped={Ped}; skin={Skin}; human={Human}; " +
@@ -89,9 +92,9 @@ public sealed record PhoneProbe(
         $"visibleEstimate={PhoneVisible}; nativeCanSee={NativeCanSeePhone}; phoneTask={PhoneTask}; " +
         $"positionEvidence={PositionEvidence}; position={Position}; renderQueried={RenderQueried}; " +
         $"renderSupported={Target.Supported}; rawRenderId={Target.RawId}; outputChanged={Target.OutputChanged}; defaultRenderId={Target.DefaultId}; " +
-        $"renderId={RenderId?.ToString() ?? "none"}; movie={MovieName}; " +
+        $"renderId={RenderId?.ToString(CultureInfo.InvariantCulture) ?? "none"}; movie={MovieName}; " +
         $"movieInspected={MovieInspected}; movieStatus={MovieStatus}; " +
-        $"movieHandle={MovieHandle?.ToString() ?? "none"}; movieLookup={MovieLookup}; stockEvidence={StockEvidence ?? "not-inspected"}; " +
+        $"movieHandle={MovieHandle?.ToString(CultureInfo.InvariantCulture) ?? "none"}; movieLookup={MovieLookup}; stockEvidence={StockEvidence ?? "not-inspected"}; " +
         $"openControlEnabled={OpenControlEnabled}; " +
         $"stockCall={StockCallActive}; stockAppsInspected={StockAppsInspected}; " +
         $"stockApp={StockApplication ?? "none-observed"}; canInitiate={CanInitiate}; " +
@@ -398,14 +401,20 @@ public static class StockPhoneViewRecovery
 
     public static long CurrentProcessStartTicks { get; } = ReadProcessStartTicks();
 
-    public static bool Matches(PhoneStockRecovery recovery, PhoneProbe probe) =>
-        recovery.ProcessId == Environment.ProcessId && recovery.ProcessStartTicks == CurrentProcessStartTicks &&
+    public static bool Matches(PhoneStockRecovery recovery, PhoneProbe probe)
+    {
+        ArgumentNullException.ThrowIfNull(recovery);
+        ArgumentNullException.ThrowIfNull(probe);
+        return recovery.ProcessId == Environment.ProcessId && recovery.ProcessStartTicks == CurrentProcessStartTicks &&
         recovery.Edition == probe.Edition && recovery.Build == probe.Build && recovery.Ped == probe.Ped &&
         recovery.Skin == probe.Skin && probe.CanPresentStockView && probe.StockHome == recovery.Home;
+    }
 
     public static bool TryRecover(IGamePresentationOperations game, PhoneStockRecovery recovery,
         PhoneProbe probe, out string reason)
     {
+        ArgumentNullException.ThrowIfNull(game);
+        ArgumentNullException.ThrowIfNull(recovery);
         if (recovery.Lease is null)
         {
             reason = "LEGACY_RECOVERY_IDENTITY_CHANGED";
@@ -426,6 +435,8 @@ public static class StockPhoneViewRecovery
 
     public static bool TryRestore(IGamePresentationOperations game, PhoneStockHome home)
     {
+        ArgumentNullException.ThrowIfNull(game);
+        ArgumentNullException.ThrowIfNull(home);
         bool restored = game.CallMovie(home.Handle, "DISPLAY_VIEW", MovieArgument.Int(1), MovieArgument.Int(home.Selection));
         restored &= Softkey(game, home.Handle, 1, home.HasNextPage, home.NextPageActive ? 20 : 3,
             home.HasNextPage && home.SoftkeyLabels ? "CELL_225" : null);
@@ -436,6 +447,7 @@ public static class StockPhoneViewRecovery
 
     public static bool Softkey(IGamePresentationOperations game, int handle, int button, bool visible, int icon, string? label)
     {
+        ArgumentNullException.ThrowIfNull(game);
         MovieArgument[] arguments = label is null
             ? [MovieArgument.Int(button), MovieArgument.Bool(visible), MovieArgument.Int(icon)]
             : [MovieArgument.Int(button), MovieArgument.Bool(visible), MovieArgument.Int(icon), MovieArgument.Label(label)];
@@ -596,6 +608,9 @@ public static class ManagedPhoneState
     public static bool TryPrepare(IGamePresentationOperations game, PhoneStockRecovery recovery,
         PhoneProbe probe, out PhoneStateLease? lease)
     {
+        ArgumentNullException.ThrowIfNull(game);
+        ArgumentNullException.ThrowIfNull(recovery);
+        ArgumentNullException.ThrowIfNull(probe);
         lease = null;
         if (!Identity(recovery, probe) || !probe.CanPresentStockView || probe.StockHome != recovery.Home ||
             !Read(game, out var value) || !SameMovie(recovery, value) || value.State != HomeState ||
@@ -619,6 +634,8 @@ public static class ManagedPhoneState
 
     public static bool TryAcquire(IGamePresentationOperations game, PhoneStockRecovery recovery, out string reason)
     {
+        ArgumentNullException.ThrowIfNull(game);
+        ArgumentNullException.ThrowIfNull(recovery);
         reason = "STATE_LEASE_PRECONDITION_FAILED";
         if (recovery.Lease is not { } lease || !Read(game, out var value) ||
             !LeaseMatches(recovery, value, lease) || value.State != HomeState ||
@@ -637,12 +654,17 @@ public static class ManagedPhoneState
                 new(21653, value.SavedSelection, lease.OwnedSelection)], out reason);
     }
 
-    public static bool IsOwned(IGamePresentationOperations game, PhoneStockRecovery recovery, PhoneProbe probe) =>
-        recovery.Lease is { } lease && Identity(recovery, probe) && probe.CanInitiate && probe.ObservedPhone &&
+    public static bool IsOwned(IGamePresentationOperations game, PhoneStockRecovery recovery, PhoneProbe probe)
+    {
+        ArgumentNullException.ThrowIfNull(game);
+        ArgumentNullException.ThrowIfNull(recovery);
+        ArgumentNullException.ThrowIfNull(probe);
+        return recovery.Lease is { } lease && Identity(recovery, probe) && probe.CanInitiate && probe.ObservedPhone &&
         game.IsCurrentVoiceSubject(lease.Subject) && Read(game, out var value) &&
         LeaseMatches(recovery, value, lease) && value.State == AddonState &&
         value.Selection == lease.OwnedSelection && value.SavedSelection == lease.OwnedSelection &&
         game.IsMovieLoaded(value.Movie);
+    }
 
     internal static bool TryRestore(IGamePresentationOperations game, PhoneStockRecovery recovery,
         PhoneProbe probe, out string reason)
@@ -720,6 +742,8 @@ public static class PhoneSmsNavigation
     public static bool TryDefer(IGamePresentationOperations game, PhoneProbe probe,
         Action<PhoneSmsNavigationRecovery?>? journal, out string reason)
     {
+        ArgumentNullException.ThrowIfNull(game);
+        ArgumentNullException.ThrowIfNull(probe);
         reason = "SMS_NAVIGATION_NOT_APPLICABLE";
         if (!HiddenProfile(probe))
         {
@@ -792,6 +816,9 @@ public static class PhoneSmsNavigation
     public static bool TryRestore(IGamePresentationOperations game, PhoneSmsNavigationRecovery recovery,
         PhoneProbe probe, out string reason)
     {
+        ArgumentNullException.ThrowIfNull(game);
+        ArgumentNullException.ThrowIfNull(recovery);
+        ArgumentNullException.ThrowIfNull(probe);
         if (recovery.ProcessId != Environment.ProcessId ||
             recovery.ProcessStartTicks != StockPhoneViewRecovery.CurrentProcessStartTicks ||
             recovery.Edition != "Legacy" || recovery.Build != 3889 ||
@@ -870,7 +897,7 @@ public interface IGamePhoneRecovery
 internal sealed class PhoneRecoveryService(
     IStandardNatives natives,
     IGamePresentationOperations game,
-    ScriptResourceRuntime resources,
+    Func<IRuntimeResourceServices?> resources,
     INativeSequence sequence,
     IRuntimeInformationSink information,
     IRuntimeDiagnosticSink diagnostics) : IGamePhoneRecovery
@@ -896,7 +923,7 @@ internal sealed class PhoneRecoveryService(
         {
             if (ReferenceEquals(current.Owner, owner))
             {
-                if (create && current.Registration?.IsOpen != true)
+                if (create && current.Registration is { IsOpen: false })
                     throw new InvalidOperationException("Phone recovery admission is closed.");
                 return current;
             }
@@ -905,7 +932,7 @@ internal sealed class PhoneRecoveryService(
         }
         if (!create) return null;
         var session = new Session(this, owner);
-        session.Registration = resources.RegisterProviderResource(new("PhoneRecovery", ResourceResolutionKind.Restore), session);
+        session.Registration = resources()?.Register("PhoneRecovery", session.Resolve);
         _current = session;
         return session;
     }
@@ -988,7 +1015,9 @@ internal sealed class PhoneRecoveryService(
 
     private static void CompleteIfEmpty(Session session)
     {
-        if (session.Empty) session.Registration?.Complete();
+        if (!session.Empty) return;
+        if (session.Registration is { } registration) registration.Complete();
+        else session.Resolve(restore: false);
     }
 
     public void Advance(bool surfaceIdle, bool dialogueIdle)
@@ -1000,65 +1029,73 @@ internal sealed class PhoneRecoveryService(
             lock (_gate)
             {
                 if (GetOwner(false) is not { } session) return;
-                if (session.Advance(surfaceIdle, dialogueIdle, retirement: false) == ResolutionResult.Resolved)
+                if (session.Advance(surfaceIdle, dialogueIdle, retirement: false) == RuntimeResourceResult.Resolved)
                     CompleteIfEmpty(session);
             }
         });
     }
 
-    private sealed class Session(PhoneRecoveryService service, IScriptResourceScope owner) : IResourceReference
+    private sealed class Session(PhoneRecoveryService service, IScriptResourceScope owner)
     {
         internal IScriptResourceScope Owner { get; } = owner;
-        internal ScriptResourceRuntime.ProviderResourceRegistration? Registration;
+        internal IRuntimeResourceRegistration? Registration;
         internal PhoneStockRecovery? Stock;
         internal PhoneSmsNavigationRecovery? Sms;
         internal PhoneDialogueRecovery? Dialogue;
         internal Guid? Conversation;
         private long _lastProbe;
-        private long? _retirementStart;
+        private static readonly long RetirementLimit = 30L * Stopwatch.Frequency;
+        private static readonly long MaximumStep = Stopwatch.Frequency / 10;
+        private long _lastRetirement;
+        private long _retirementWaited;
         private string? _lastStatus;
         private bool _subtitleCleared;
-        internal bool Empty => Stock is null && Sms is null && Dialogue is null && Conversation is null;
+        internal bool Empty => Remaining == 0;
+        private int Remaining => (Stock is null ? 0 : 1) + (Sms is null ? 0 : 1) + (Dialogue is null ? 0 : 1) + (Conversation is null ? 0 : 1);
 
-        public ResolutionResult Resolve(ResourceResolutionKind operation)
+        internal RuntimeResourceResult Resolve(bool restore)
         {
-            if (operation == ResourceResolutionKind.Release)
+            if (!restore)
             {
-                lock (service._gate) return Empty ? Complete() : ResolutionResult.Rejected;
+                lock (service._gate) return Empty ? Complete() : RuntimeResourceResult.Rejected;
             }
-            if (operation != ResourceResolutionKind.Restore) return ResolutionResult.Rejected;
-            ResolutionResult result = ResolutionResult.Pending;
+            RuntimeResourceResult result = RuntimeResourceResult.Pending;
             service._sequence.Run(() =>
             {
                 lock (service._gate)
                 {
                     result = Advance(true, true, retirement: true);
-                    if (result == ResolutionResult.Resolved) result = Complete();
+                    if (result == RuntimeResourceResult.Resolved) result = Complete();
                 }
             });
             return result;
         }
 
-        private ResolutionResult Complete()
+        private RuntimeResourceResult Complete()
         {
             if (ReferenceEquals(service._current, this)) service._current = null;
             Registration = null;
-            return ResolutionResult.Resolved;
+            return RuntimeResourceResult.Resolved;
         }
 
-        internal ResolutionResult Advance(bool surfaceIdle, bool dialogueIdle, bool retirement)
+        internal RuntimeResourceResult Advance(bool surfaceIdle, bool dialogueIdle, bool retirement)
         {
-            if (Empty) return ResolutionResult.Resolved;
+            if (Empty) return RuntimeResourceResult.Resolved;
             long now = Stopwatch.GetTimestamp();
-            if (retirement) _retirementStart ??= now;
-            if (_retirementStart is long started && Stopwatch.GetElapsedTime(started, now) >= TimeSpan.FromSeconds(30))
+            if (retirement)
+            {
+                if (_lastRetirement != 0) _retirementWaited += Math.Clamp(now - _lastRetirement, 0, MaximumStep);
+                _lastRetirement = now;
+            }
+            if (_retirementWaited >= RetirementLimit)
             {
                 service._diagnostics.Error("StandardGameOperations", "PHONE_RECOVERY_UNVERIFIED retirement deadline; no further native writes.");
-                return ResolutionResult.Unverified;
+                return RuntimeResourceResult.Unverified;
             }
             if (_lastProbe != 0 && Stopwatch.GetElapsedTime(_lastProbe, now) < TimeSpan.FromMilliseconds(250))
-                return ResolutionResult.Pending;
+                return RuntimeResourceResult.Pending;
             _lastProbe = now;
+            int remaining = Remaining;
             try
             {
                 if (dialogueIdle && Conversation is { } ticket)
@@ -1083,7 +1120,8 @@ internal sealed class PhoneRecoveryService(
             {
                 Report("PHONE_RECOVERY_FAULT " + exception.GetType().Name + ": " + exception.Message);
             }
-            return Empty ? ResolutionResult.Resolved : ResolutionResult.Pending;
+            if (Remaining < remaining) _retirementWaited = 0;
+            return Empty ? RuntimeResourceResult.Resolved : RuntimeResourceResult.Pending;
         }
 
         private bool AdvanceDialogue(PhoneDialogueRecovery value)

@@ -2,7 +2,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System;
 using Alloc8orStandardNatives.Source;
 using CommunityScriptHookVDotNetCore.Source;
 using LocalNativeMemories.Source;
@@ -685,7 +684,7 @@ internal static class SpecialAbilityCodeProbe
             string activation = Capture(moduleBase, entry, out byte[] activationBytes);
             if (activationBytes.Length != 0) windows.Add(new(entry, activationBytes));
             if (prefix.Length < 37 || !prefix.StartsWith(ActivationPrefix) ||
-                !prefix.Slice(34, 3).SequenceEqual(new byte[] { 0x84, 0xC0, 0x75 }))
+                prefix.Slice(34, 3) is not [0x84, 0xC0, 0x75])
                 return new($"activation={activation}; firstCall=unverified-shape; writes=disabled", [.. windows]);
             int displacement = BinaryPrimitives.ReadInt32LittleEndian(prefix[30..]);
             if (!MemoryAccess.TryAdd(entry, 34L + displacement, out nint callee) ||
@@ -717,7 +716,7 @@ internal static class SpecialAbilityCodeProbe
     {
         if (!layoutMatches || moduleBase <= 0)
             return ["status=skipped; reason=b3889-layout-not-confirmed; readOnly=True"];
-        var results = new List<string>(Legacy3889Handlers.Length);
+        List<string> results = [with(Legacy3889Handlers.Length)];
         foreach (var (Name, Rva, Size) in Legacy3889Handlers)
         {
             try
@@ -731,7 +730,7 @@ internal static class SpecialAbilityCodeProbe
                     continue;
                 }
                 var report = new System.Text.StringBuilder($"native={Name}; dumpRva=0x{Rva:X}; wrapperBytes={Convert.ToHexString(bytes)}; readOnly=True");
-                report.Append($"; {TraceEntryTransfers(moduleBase, entry)}");
+                report.Append("; ").Append(TraceEntryTransfers(moduleBase, entry));
                 results.Add(report.ToString());
             }
             catch (Exception ex)
@@ -784,7 +783,7 @@ internal static class SpecialAbilityCodeProbe
         p += 4;
         if (code.Length > p && code[p] == 0xC3)
         { length = p + 1; kind = exchange ? "stack-xchg-ret" : "stack-mov-ret-clobber"; }
-        else if (code.Length >= p + 9 && code.Slice(p, 9).SequenceEqual(new byte[] { 0x48,0x8D,0x64,0x24,0x08,0xFF,0x64,0x24,0xF8 }))
+        else if (code.Length >= p + 9 && code.Slice(p, 9) is [0x48, 0x8D, 0x64, 0x24, 0x08, 0xFF, 0x64, 0x24, 0xF8])
         { length = p + 9; kind = exchange ? "stack-xchg-jmp" : "stack-mov-jmp-clobber"; }
         else return false;
         delta = (long)leaEnd + disp;
@@ -875,7 +874,7 @@ internal static class SpecialAbilityCodeProbe
         var terminals = new List<string>();
         int omitted = 0, rejected = 0;
         work.Enqueue((entry, 0));
-        string Rva(nint p) => $"0x{p.ToInt64()-moduleBase.ToInt64():X}";
+        string Rva(nint p) => $"0x{p - moduleBase:X}";
         void Terminal(nint at, string why)
         {
             if (terminals.Count >= MaximumTerminalWindows) { omitted++; return; }
@@ -944,7 +943,7 @@ internal static class SpecialAbilityCodeProbe
                 Relative(at, prefix.Length, node.Depth, "observed-straightline-prefix", c[..prefix.Length]);
                 continue outer;
             }
-            if (c.StartsWith(new byte[] { 0x48,0x8D,0x64,0x24,0x08,0xFF,0x64,0x24,0xF8 }))
+            if (c is [0x48, 0x8D, 0x64, 0x24, 0x08, 0xFF, 0x64, 0x24, 0xF8, ..])
             { Terminal(at, "return-stack-target-unresolved"); continue; }
             if (TryDecodeStraightLine(c, out int instructionLength))
             { Relative(at, instructionLength, node.Depth, "bounded-x64-prefix", c[..instructionLength]); continue; }
@@ -956,7 +955,7 @@ internal static class SpecialAbilityCodeProbe
     private static string Capture(nint moduleBase, nint entry, out byte[] bytes, int hintSize = 128)
     {
         bytes = [];
-        string rva = $"0x{(entry.ToInt64()-moduleBase.ToInt64()):X}";
+        string rva = $"0x{entry - moduleBase:X}";
         nint record = RtlLookupFunctionEntry((ulong)(nuint)entry, out ulong image, 0);
         if (record == 0 || image != (ulong)(nuint)moduleBase ||
             !ModulePattern.Contains(record, 12) || !MemoryAccess.TryReadBuffer(record, 12, out byte[] metadata))
@@ -1030,8 +1029,8 @@ internal sealed class SpecialAbilityMemory : ISpecialAbilityLocalMemory, ISpecia
             catch (Exception) { _legacy3889ProbeBuild = false; }
         }
         _profileProbe = new(_moduleBase, moduleSize);
-        _getter = Locate(GameOperationMemoryProfile.SpecialAbilityGetterAnchor, 8);
-        _activation = Locate(GameOperationMemoryProfile.SpecialAbilityActivationAnchor, 0x23);
+        _getter = Locate(profile, GameLayoutKey.SpecialAbilityGetter, 8);
+        _activation = Locate(profile, GameLayoutKey.SpecialAbilityActivation, 0x23);
 
 
         if (TryDecodePrimarySlot(_getter.Bytes, out int offset, out bool indirect))
@@ -1052,7 +1051,7 @@ internal sealed class SpecialAbilityMemory : ISpecialAbilityLocalMemory, ISpecia
             _typeGate = windows[1];
         }
         _admission = SpecialAbilityAdmission.TryCreate(_moduleBase,
-            _legacy3889ProbeBuild && _slotOffset == 0x1370 && _activation.Entry.ToInt64() - _moduleBase.ToInt64() == 0x6F0540,
+            _legacy3889ProbeBuild && _slotOffset == 0x1370 && _activation.Entry - _moduleBase == 0x6F0540,
             _typeGate, out _admissionReport);
     }
 
@@ -1067,7 +1066,7 @@ internal sealed class SpecialAbilityMemory : ISpecialAbilityLocalMemory, ISpecia
     internal string ActivationCodeEvidence => _activationCodeEvidence.Report;
     internal string[] InspectMutationHandlers() => SpecialAbilityCodeProbe.DescribeLegacy3889Handlers(_moduleBase,
         _legacy3889ProbeBuild && _typeGate.HasValue && _slotOffset == 0x1370 &&
-        _activation.Entry.ToInt64() - _moduleBase.ToInt64() == 0x6F0540);
+        _activation.Entry - _moduleBase == 0x6F0540);
     internal string? TakeProfileReport() => _profileProbe.TakeReport();
     internal Task StopAsync() => _profileProbe.StopAsync();
 
@@ -1075,12 +1074,30 @@ internal sealed class SpecialAbilityMemory : ISpecialAbilityLocalMemory, ISpecia
         $"status={c.Status},matches={c.Matches},rva={Rva(c.Entry)},bytes={Convert.ToHexString(c.Bytes)}";
 
     private string Rva(nint p) => p == 0 || _moduleBase == 0 || !ModulePattern.Contains(p)
-        ? "n/a" : $"0x{(p.ToInt64() - _moduleBase.ToInt64()):X}";
+        ? "n/a" : $"0x{p - _moduleBase:X}";
 
-    private CodeCandidate Locate(string expression, int callOffset)
+    private CodeCandidate Locate(GameOperationMemoryProfile profile, GameLayoutKey key, int callOffset)
     {
-        nint match = ModulePattern.FindUnique(expression, out int matches);
-        if (match == 0) return new(0, matches, matches > 1 ? "ambiguous" : "missing", []);
+        CodeCandidate direct = new(0, 0, "missing", []);
+        foreach (string expression in profile.Candidates(key))
+        {
+            nint match = ModulePattern.FindUnique(expression, out int matches);
+            CodeCandidate candidate = match == 0
+                ? new(0, matches, matches > 1 ? "ambiguous" : "missing", []) : Inspect(match, callOffset, matches);
+            if (candidate.Entry != 0)
+            {
+                profile.Accept(key, expression);
+                return candidate;
+            }
+            if (direct.Matches == 0) direct = candidate;
+        }
+        nint found = _edition is LocalGameEdition.Legacy
+            ? profile.FindGeneral(key, _memory, match => Inspect(match, callOffset, 1).Entry != 0) : 0;
+        return found == 0 ? direct : Inspect(found, callOffset, 1);
+    }
+
+    private CodeCandidate Inspect(nint match, int callOffset, int matches)
+    {
         if (!MemoryAccess.TryAdd(match, callOffset, out nint call) ||
             !ModulePattern.Contains(call, 5) || !_memory.IsExecutableRange(call, 5) ||
             _memory.ReadByte(call) is not { IsSuccess: true, Value: 0xE8 })
@@ -1096,9 +1113,9 @@ internal sealed class SpecialAbilityMemory : ISpecialAbilityLocalMemory, ISpecia
 
     internal static bool IsGuardedSlotGetter(ReadOnlySpan<byte> code) =>
         code.Length >= 34 &&
-        code[..7].SequenceEqual(new byte[] { 0x83, 0xFA, 0x01, 0x77, 0x1A, 0x80, 0x3D }) &&
-        code.Slice(11, 15).SequenceEqual(new byte[] { 0x00, 0x74, 0x05, 0x83, 0xFA, 0x01, 0x77, 0x0C, 0x48, 0x63, 0xC2, 0x48, 0x8B, 0x84, 0xC1 }) &&
-        code.Slice(30, 4).SequenceEqual(new byte[] { 0xC3, 0x33, 0xC0, 0xC3 });
+        code[..7] is [0x83, 0xFA, 0x01, 0x77, 0x1A, 0x80, 0x3D] &&
+        code.Slice(11, 15) is [0x00, 0x74, 0x05, 0x83, 0xFA, 0x01, 0x77, 0x0C, 0x48, 0x63, 0xC2, 0x48, 0x8B, 0x84, 0xC1] &&
+        code.Slice(30, 4) is [0xC3, 0x33, 0xC0, 0xC3];
 
     internal static bool TryDecodePrimarySlot(ReadOnlySpan<byte> code, out int offset, out bool indirect)
     {
@@ -1111,13 +1128,13 @@ internal sealed class SpecialAbilityMemory : ISpecialAbilityLocalMemory, ISpecia
         }
         int i = 0;
         bool indexRax = false;
-        if (code.StartsWith(new byte[] { 0x48, 0x63, 0xC2 }) ||
-            code.StartsWith(new byte[] { 0x48, 0x8B, 0xC2 }))
+        if (code is [0x48, 0x63, 0xC2, ..] ||
+            code is [0x48, 0x8B, 0xC2, ..])
         { i = 3; indexRax = true; }
-        else if (code.StartsWith(new byte[] { 0x8B, 0xC2 }))
+        else if (code is [0x8B, 0xC2, ..])
         { i = 2; indexRax = true; }
-        else if (code.StartsWith(new byte[] { 0x48, 0x63, 0xD2 })) i = 3;
-        else if (code.StartsWith(new byte[] { 0x48, 0x89, 0xD0 }))
+        else if (code is [0x48, 0x63, 0xD2, ..]) i = 3;
+        else if (code is [0x48, 0x89, 0xD0, ..])
         { i = 3; indexRax = true; }
         code = code[i..];
         byte sib = indexRax ? (byte)0xC1 : (byte)0xD1;
@@ -1176,15 +1193,15 @@ internal sealed class SpecialAbilityMemory : ISpecialAbilityLocalMemory, ISpecia
             return new(SpecialAbilityMemoryStatus.EmptyAssignmentVerified, null, null,
                 $"slotOffset=0x{offset:X}; verified getter; primary slot null", "empty-slot") { AssignedType = -1 };
         }
-        if (instance <= 0 || (instance.ToInt64() & 7) != 0 || ModulePattern.Contains(instance) ||
+        if (instance <= 0 || (instance & 7) != 0 || ModulePattern.Contains(instance) ||
             _memory.IsExecutableRange(instance, 1) || !MemoryAccess.TryReadBuffer(instance, InstanceWindow, out byte[] data))
             return Result(SpecialAbilityMemoryStatus.ReadRejected, "candidate instance not a readable non-code object", "not-sampled");
         nint profile = (nint)BinaryPrimitives.ReadInt64LittleEndian(data);
-        if (profile <= 0 || (profile.ToInt64() & 3) != 0 || _memory.IsExecutableRange(profile, 1) ||
+        if (profile <= 0 || (profile & 3) != 0 || _memory.IsExecutableRange(profile, 1) ||
             !MemoryAccess.TryReadBuffer(profile, 64, out byte[] row))
             return Result(SpecialAbilityMemoryStatus.ReadRejected, $"profile pointer read rejected; rva={Rva(profile)}", "not-sampled");
         int type = BinaryPrimitives.ReadInt32LittleEndian(row.AsSpan(60));
-        string detail = $"slotOffset=0x{offset:X}; profileRva={Rva(profile)}; typeCandidate={type}; row={Convert.ToHexString(row)}; scalarWindow34to40={Convert.ToHexString(data.AsSpan(0x34, 12))}; instance=0x{instance.ToInt64():X}; profile=0x{profile.ToInt64():X}; instanceFlags6A6B={data[0x6A]:X2}/{data[0x6B]:X2}";
+        string detail = $"slotOffset=0x{offset:X}; profileRva={Rva(profile)}; typeCandidate={type}; row={Convert.ToHexString(row)}; scalarWindow34to40={Convert.ToHexString(data.AsSpan(0x34, 12))}; instance=0x{instance:X}; profile=0x{profile:X}; instanceFlags6A6B={data[0x6A]:X2}/{data[0x6B]:X2}";
         if (!SpecialAbilityProfileProbe.MatchesAssignedProfile(row, type))
             return Result(SpecialAbilityMemoryStatus.InstanceCandidate, detail + "; profile fingerprint rejected", "unverified-profile");
         if (!SameSlot(pedHandle, ped.Value, slot, instance) ||
@@ -1194,7 +1211,7 @@ internal sealed class SpecialAbilityMemory : ISpecialAbilityLocalMemory, ISpecia
 
 
         if (!MemoryAccess.TryReadBuffer(instance, InstanceWindow, out byte[] againData) ||
-            BinaryPrimitives.ReadInt64LittleEndian(againData) != profile.ToInt64() ||
+            BinaryPrimitives.ReadInt64LittleEndian(againData) != profile ||
             !SameSlot(pedHandle, ped.Value, slot, instance))
             return Result(SpecialAbilityMemoryStatus.ReadRejected, "instance changed before runtime resample", "not-sampled");
         float remaining = BinaryPrimitives.ReadSingleLittleEndian(againData.AsSpan(MeterOffset));
@@ -1266,16 +1283,16 @@ internal sealed class SpecialAbilityAdmission
     {
         report = "build-or-gate-unverified";
         if (!buildMatched || gate is not { } g ||
-            g.Entry.ToInt64() - moduleBase.ToInt64() != 0x6F63A8 || g.Bytes.Length != 487)
+            g.Entry - moduleBase != 0x6F63A8 || g.Bytes.Length != 487)
             return null;
         ReadOnlySpan<byte> b = g.Bytes;
         ReadOnlySpan<byte> prefix = [0x48,0x8B,0x41,0x20,0x8B,0x48,0x18,0xE8];
         int i = b.IndexOf(prefix);
         report = "gate-call-shape-unverified";
         if (i < 0 || b[(i+1)..].IndexOf(prefix) >= 0 || b.Length < i+16 ||
-            !b.Slice(i+12,4).SequenceEqual(new byte[] { 0x84,0xC0,0x74,0xC8 }) ||
+            b.Slice(i+12,4) is not [0x84, 0xC0, 0x74, 0xC8] ||
             !MemoryAccess.TryAdd(g.Entry, i + 12L + BinaryPrimitives.ReadInt32LittleEndian(b.Slice(i+8,4)), out nint leaf) ||
-            leaf.ToInt64() - moduleBase.ToInt64() != 0x71BDC4) return null;
+            leaf - moduleBase != 0x71BDC4) return null;
         report = "query-code-unverified";
         if (!ReadCode(leaf, QueryBytes)) return null;
         report = "setter-code-unverified";
@@ -1301,21 +1318,19 @@ internal sealed class SpecialAbilityAdmission
             !ResolveData(setter, SetterBytes, 57, 61, 1, out nint setterRead) ||
             !ResolveData(setter, SetterBytes, 72, 76, 1, out nint setterWrite) ||
             setterMode != mode || setterRead != fallback || setterWrite != fallback) return null;
-        var all = new HashSet<nint>(hashes);
-        foreach (nint state in states) all.Add(state);
-        all.Add(mode); all.Add(fallback);
+        HashSet<nint> all = [.. hashes, .. states, mode, fallback];
         report = "operand-alias-or-rva-mismatch";
         if (all.Count != 8 ||
-            hashes[0].ToInt64()-moduleBase.ToInt64() != 0x1D75288 ||
-            hashes[1].ToInt64()-moduleBase.ToInt64() != 0x1D75298 ||
-            hashes[2].ToInt64()-moduleBase.ToInt64() != 0x1D752A8 ||
-            states[0].ToInt64()-moduleBase.ToInt64() != 0x2503C90 ||
-            states[1].ToInt64()-moduleBase.ToInt64() != 0x2503C91 ||
-            states[2].ToInt64()-moduleBase.ToInt64() != 0x2503C92 ||
-            mode.ToInt64()-moduleBase.ToInt64() != 0x28E4B65 ||
-            fallback.ToInt64()-moduleBase.ToInt64() != 0x2503C94) return null;
-        string pages = string.Join(",", all.OrderBy(x => x.ToInt64()).Select(x =>
-            $"0x{x.ToInt64()-moduleBase.ToInt64():X}:R={MemoryAccess.IsReadableRange(x,1)}/W={MemoryAccess.IsWritableRange(x,1)}/X={MemoryAccess.IsExecutableRange(x,1)}"));
+            hashes[0] - moduleBase != 0x1D75288 ||
+            hashes[1] - moduleBase != 0x1D75298 ||
+            hashes[2] - moduleBase != 0x1D752A8 ||
+            states[0] - moduleBase != 0x2503C90 ||
+            states[1] - moduleBase != 0x2503C91 ||
+            states[2] - moduleBase != 0x2503C92 ||
+            mode - moduleBase != 0x28E4B65 ||
+            fallback - moduleBase != 0x2503C94) return null;
+        string pages = string.Join(",", all.Order().Select(x =>
+            $"0x{x - moduleBase:X}:R={MemoryAccess.IsReadableRange(x,1)}/W={MemoryAccess.IsWritableRange(x,1)}/X={MemoryAccess.IsExecutableRange(x,1)}"));
         report = $"query-setter-operands-matched; pages={pages}";
         return new(moduleBase, leaf, setter, hashes, states, mode, fallback, g, pages);
     }
@@ -1348,13 +1363,13 @@ internal sealed class SpecialAbilityAdmission
             return new(null,null,"unlock-query-or-setter-changed; readOnly=True");
         if (!TrySnapshot(out uint[] hashes, out byte[] states) || !TrySnapshot(out uint[] againHashes, out byte[] againStates))
             return new(null,null,"unlock-data-read-rejected; readOnly=True");
-        string Rva(nint p) => $"0x{p.ToInt64()-_moduleBase.ToInt64():X}";
+        string Rva(nint p) => $"0x{p - _moduleBase:X}";
         string rows = string.Join(",", Enumerable.Range(0,3).Select(i => $"{Rva(_hashes[i])}:0x{hashes[i]:X8}/{Rva(_states[i])}:{states[i]}"));
         string details = $"queryLeaf={Rva(_leaf)}; setterLeaf={Rva(_setter)}; rows={rows}; query=0x{modelHash:X8}; mode={Rva(_mode)}:{states[3]}; fallback={Rva(_fallback)}:{states[4]}; pages={_pageEvidence}; readOnly=True";
         if (!hashes.AsSpan().SequenceEqual(againHashes) || !states.AsSpan().SequenceEqual(againStates) ||
             !ReadCode(_leaf, QueryBytes) || !ReadCode(_setter, SetterBytes))
             return new(null,null,$"status=unlock-snapshot-unstable; {details}");
-        if (!new HashSet<uint>(hashes).SetEquals([0x0D7114C9u,0x9B22DBAFu,0x9B810FA2u]) ||
+        if (!hashes.ToHashSet().SetEquals([0x0D7114C9u, 0x9B22DBAFu, 0x9B810FA2u]) ||
             states[0]>1 || states[1]>1 || states[2]>1 || states[4]>1)
             return new(null,null,$"status=unlock-data-domain-unverified; {details}");
         int row = Array.IndexOf(hashes, modelHash);
@@ -1468,7 +1483,7 @@ internal sealed class SpecialAbilityProfileProbe(nint moduleBase, int moduleSize
                 if (next < 0) break;
                 position += next;
                 if (MemoryAccess.TryAdd(segment.BaseAddress, position, out nint anchor) &&
-                    (anchor.ToInt64() & 3) == 0 && markers.Add(anchor))
+                    (anchor & 3) == 0 && markers.Add(anchor))
                 {
                     anchorMatches++;
                     if (anchorMatches > MaximumMatches) return false;
@@ -1495,7 +1510,7 @@ internal sealed class SpecialAbilityProfileProbe(nint moduleBase, int moduleSize
             int count = BinaryPrimitives.ReadUInt16LittleEndian(array.AsSpan(8));
             int capacity = BinaryPrimitives.ReadUInt16LittleEndian(array.AsSpan(10));
             if (count != Profiles.Length || capacity < count || capacity > 4096 || table <= 0 ||
-                (table.ToInt64() & 3) != 0 || MemoryAccess.IsExecutableRange(table, 1)) continue;
+                (table & 3) != 0 || MemoryAccess.IsExecutableRange(table, 1)) continue;
             foreach (int stride in Strides)
             {
                 int size = count * stride;
@@ -1515,7 +1530,7 @@ internal sealed class SpecialAbilityProfileProbe(nint moduleBase, int moduleSize
                     int p = i * stride;
                     rows[i] = $"{i}:min={BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(p+8))},flags={data[p+12]}/{data[p+13]}/{data[p+14]}";
                 }
-                evidence.Add($"managerRva=0x{(manager.ToInt64()-moduleBase.ToInt64()):X}; headerCandidate={header}; count={count}; capacity={capacity}; stride={stride}; numericRows={count}; nonemptyNameHashes={hashMatches}/{ExpectedHashes}; rows=[{string.Join(",", rows)}]");
+                evidence.Add($"managerRva=0x{manager - moduleBase:X}; headerCandidate={header}; count={count}; capacity={capacity}; stride={stride}; numericRows={count}; nonemptyNameHashes={hashMatches}/{ExpectedHashes}; rows=[{string.Join(",", rows)}]");
             }
         }
     }

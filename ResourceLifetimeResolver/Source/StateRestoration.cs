@@ -1,104 +1,96 @@
-using System.Runtime.InteropServices;
-
+using Alloc8orStandardNatives.Source;
 using CommunityScriptHookVDotNetCore.Source;
 
 namespace ResourceLifetimeResolver.Source;
 
-internal sealed class NativeResourceOperations(IManualNativeInvoker native, ISpecialAbilityAssignmentReader? reader)
+internal sealed class NativeResourceOperations(IKnownNativeInvoker natives, ISpecialAbilityAssignmentReader? reader)
 {
-    private const ulong DoesEntityExist = 0x7239B21A38F536BA;
-
-    private const ulong RequestMovieInstance = 0xC514489CFB8AF806;
-    private const ulong ReleaseMovie = 0x1D132D614DD86811;
-    private const ulong GetSoundId = 0x430386FE9BF80B45;
-    private const ulong StopSound = 0xA3B0C41BA5CC0BB5;
-    private const ulong ReleaseSound = 0x353FC880830B88FA;
-
-    private const ulong RequestTexture = 0xDFA2EF8E04127DD5;
-    private const ulong ReleaseTexture = 0xBE2CACCF5A8AA805;
-
-    internal bool TryRequestTexture(string dictionary)
+    internal static SharedApplyResult Apply(Action native)
     {
-        nint address = Marshal.StringToCoTaskMemUTF8(dictionary);
+        using var untracked = ScriptResourceContext.Suspend();
         try
         {
-            return native.InvokeRaw(RequestTexture,
-                [unchecked((ulong)(nuint)address), 0], 0)
-                .Status is RawNativeCallStatus.Success;
+            native();
+            return SharedApplyResult.Applied;
         }
-        finally
-        {
-            Marshal.FreeCoTaskMem(address);
-        }
+        catch (NativeExecutionException exception) when (exception.ReachedGame) { return SharedApplyResult.Unverified; }
+        catch (InvalidOperationException) { return SharedApplyResult.Rejected; }
     }
 
-    internal bool TryReleaseTexture(string dictionary)
+    private static bool Try(Action native) => Apply(native) is SharedApplyResult.Applied;
+
+    private static bool TryRead<T>(Func<T> native, out T value)
     {
-        nint address = Marshal.StringToCoTaskMemUTF8(dictionary);
-        try
-        {
-            return native.InvokeRaw(ReleaseTexture,
-                [unchecked((ulong)(nuint)address)], 0)
-                .Status is RawNativeCallStatus.Success;
-        }
-        finally
-        {
-            Marshal.FreeCoTaskMem(address);
-        }
+        T result = default!;
+        bool success = Try(() => result = native());
+        value = result;
+        return success;
     }
 
-    internal int AcquireMovie(string name)
+    private static bool Test(Func<bool> native) => TryRead(native, out bool value) && value;
+
+    private bool TryByReference(string name, NativeAbiType type, int handle) =>
+        Try(() => natives.Invoke(name, [KnownNativeArgument.Output(new(type, unchecked((uint)handle)))]));
+
+    internal static bool TryRequestTexture(string dictionary) =>
+        Try(() => StandardNatives.REQUEST_STREAMED_TEXTURE_DICT(dictionary, false));
+
+    internal static bool TryReleaseTexture(string dictionary) =>
+        Try(() => StandardNatives.SET_STREAMED_TEXTURE_DICT_AS_NO_LONGER_NEEDED(dictionary));
+
+    internal static int AcquireMovie(string name) =>
+        Acquire(() => StandardNatives.REQUEST_SCALEFORM_MOVIE_INSTANCE(name), minimum: 1);
+
+    internal static int AcquireSound() => Acquire(StandardNatives.GET_SOUND_ID, minimum: 0);
+
+    private static int Acquire(Func<int> native, int minimum) =>
+        TryRead(native, out int handle) && handle >= minimum ? handle
+            : throw new InvalidOperationException("Native resource unavailable.");
+
+    private bool ReleaseMovie(int handle) =>
+        TryByReference("SET_SCALEFORM_MOVIE_AS_NO_LONGER_NEEDED", NativeAbiType.Int32Pointer, handle);
+
+    internal bool ReleaseTracked(TrackedHandleKind kind, int handle)
     {
-        nint address = Marshal.StringToCoTaskMemUTF8(name);
-        try
+        switch (kind)
         {
-            return ReadHandle(native.InvokeRaw(RequestMovieInstance,
-                [unchecked((ulong)(nuint)address)], 1), minimum: 1);
+            case TrackedHandleKind.Movie:
+                return ReleaseMovie(handle);
+            case TrackedHandleKind.Blip:
+                return !Test(() => StandardNatives.DOES_BLIP_EXIST(new(handle))) ||
+                    TryByReference("REMOVE_BLIP", NativeAbiType.BlipPointer, handle);
+            case TrackedHandleKind.Camera:
+                Cam camera = new(handle);
+                if (!Test(() => StandardNatives.DOES_CAM_EXIST(camera))) return true;
+                if (Test(() => StandardNatives.IS_CAM_RENDERING(camera)))
+                    Try(() => StandardNatives.RENDER_SCRIPT_CAMS(false, false, 0, true, false, default));
+                return Try(() => StandardNatives.DESTROY_CAM(camera, false));
+            case TrackedHandleKind.Fire:
+                return !Test(() => StandardNatives.DOES_ENTITY_EXIST(new(handle))) ||
+                    Try(() => StandardNatives.STOP_ENTITY_FIRE(new(handle)));
+            case TrackedHandleKind.AiWeaponDamage:
+                return Try(StandardNatives.RESET_AI_WEAPON_DAMAGE_MODIFIER);
+            default:
+                return !Test(() => StandardNatives.DOES_PARTICLE_FX_LOOPED_EXIST(handle)) ||
+                    Try(() => StandardNatives.REMOVE_PARTICLE_FX(handle, false));
         }
-        finally { Marshal.FreeCoTaskMem(address); }
-    }
-
-    internal int AcquireSound() => ReadHandle(native.InvokeRaw(GetSoundId, [], 1), 0);
-
-    private static int ReadHandle(RawNativeCallResult result, int minimum)
-    {
-        if (result.Status is not RawNativeCallStatus.Success || result.Results.Length == 0 ||
-            unchecked((int)result.Results[0]) < minimum)
-            throw new InvalidOperationException($"Native resource unavailable: {result.Status}.");
-        return unchecked((int)result.Results[0]);
     }
 
     internal bool ReleaseNative(bool movie, int handle)
     {
-        if (!movie)
-        {
-            var stopped = native.InvokeRaw(StopSound, [unchecked((uint)handle)], 0);
-            var released = native.InvokeRaw(ReleaseSound, [unchecked((uint)handle)], 0);
-            return stopped.Status is RawNativeCallStatus.Success &&
-                released.Status is RawNativeCallStatus.Success;
-        }
-        nint address = Marshal.AllocHGlobal(sizeof(int));
-        try
-        {
-            Marshal.WriteInt32(address, handle);
-            return native.InvokeRaw(ReleaseMovie, [unchecked((ulong)(nuint)address)], 0)
-                .Status is RawNativeCallStatus.Success;
-        }
-        finally { Marshal.FreeHGlobal(address); }
+        if (movie) return ReleaseMovie(handle);
+        bool stopped = Try(() => StandardNatives.STOP_SOUND(handle));
+        return Try(() => StandardNatives.RELEASE_SOUND_ID(handle)) && stopped;
     }
 
-    private const ulong PlayerId = 0x4F8644AF03D0E0D6;
-    private const ulong PlayerPedId = 0xD80958FC74E988A6;
-    private const ulong GetEntityModel = 0x9F47B058362C84B5;
-    private const ulong NetworkIsInSession = 0xCA97246103B63917;
-    private const ulong NetworkIsSessionActive = 0xD83C2B94E7508980;
-    private const ulong NetworkIsGameInProgress = 0x10FAB35428CCC9D7;
-    private const ulong IsSpecialAbilityActive = 0x3E5F7FC85D854E15;
-    private const ulong SpecialAbilityDeactivateFast = 0x9CB5CE07A3968D5A;
+    private static bool TryReadActive(int player, out bool active) =>
+        TryRead(() => StandardNatives.IS_SPECIAL_ABILITY_ACTIVE(new(player), default), out active);
 
-    private const ulong SetSpecialAbilityMp = 0xB214D570EAD7F81A;
-    private const ulong SpecialAbilityLock = 0x6A09D0D590A47D13;
-    private const ulong IsSpecialAbilityUnlocked = 0xC6017F6A6CDFA694;
+    private static bool TryReadUnlocked(uint model, out bool unlocked) =>
+        TryRead(() => StandardNatives.IS_SPECIAL_ABILITY_UNLOCKED(model), out unlocked);
+
+    private static bool TryDeactivate(int player) =>
+        Try(() => StandardNatives.SPECIAL_ABILITY_DEACTIVATE_FAST(new(player), default));
 
     private bool TryReadAssignment(int ped, out int type)
     {
@@ -116,13 +108,13 @@ internal sealed class NativeResourceOperations(IManualNativeInvoker native, ISpe
         bool? unlocked = null;
         if (original != selected)
         {
-            if (!TryReadAbilityNative(IsSpecialAbilityUnlocked, [0], out ulong value)) return false;
-            unlocked = value != 0;
+            if (!TryReadUnlocked(0, out bool value)) return false;
+            unlocked = value;
         }
         if (!CanTrackSpecialAbility(player, ped, model) ||
             !TryReadAssignment(ped, out int again) || again != original) return false;
-        bool? modelUnlocked = TryReadAbilityNative(IsSpecialAbilityUnlocked, [model], out ulong modelValue)
-            ? modelValue != 0 : null;
+        bool? modelUnlocked = TryReadUnlocked(model, out bool modelValue)
+            ? modelValue : null;
         if (!CanTrackSpecialAbility(player, ped, model) || !TryReadAssignment(ped, out int final) || final != original)
             return false;
         assignment = new(original, selected, unlocked, modelUnlocked);
@@ -143,36 +135,33 @@ internal sealed class NativeResourceOperations(IManualNativeInvoker native, ISpe
             return state.AssignmentRequested ? ScriptSpecialAbilityLeaseState.Failed : ScriptSpecialAbilityLeaseState.TargetChanged;
         }
         if (target is not AbilityTargetStatus.Matches ||
-            !TryReadAbilityNative(IsSpecialAbilityActive, [unchecked((uint)player), 0], out ulong active))
+            !TryReadActive(player, out bool active))
             return ScriptSpecialAbilityLeaseState.ReleasePending;
         if (!TryReadAssignment(ped, out int current))
             return ScriptSpecialAbilityLeaseState.ReleasePending;
         if (current != state.OriginalType && current != state.SelectedType)
             return ScriptSpecialAbilityLeaseState.Failed;
-        if (active != 0 && !state.ActivationRequested)
+        if (active && !state.ActivationRequested)
             return ScriptSpecialAbilityLeaseState.Failed;
 
         if (current == state.SelectedType)
         {
-            if (!deactivationIssued && (state.ActivationRequested || active != 0))
+            if (!deactivationIssued && (state.ActivationRequested || active))
             {
-                if (native.InvokeRaw(SpecialAbilityDeactivateFast, [unchecked((uint)player), 0], 0)
-                    .Status is not RawNativeCallStatus.Success) return ScriptSpecialAbilityLeaseState.ReleasePending;
+                if (!TryDeactivate(player)) return ScriptSpecialAbilityLeaseState.ReleasePending;
                 deactivationIssued = true;
                 return ScriptSpecialAbilityLeaseState.ReleasePending;
             }
-            if (active != 0) return ScriptSpecialAbilityLeaseState.ReleasePending;
+            if (active) return ScriptSpecialAbilityLeaseState.ReleasePending;
         }
-        else if (active != 0)
+        else if (active)
             return ScriptSpecialAbilityLeaseState.Failed;
 
         if (state.AssignmentRequested && current != state.OriginalType)
         {
             if (!assignmentRestoreIssued)
             {
-                if (native.InvokeRaw(SetSpecialAbilityMp,
-                        [unchecked((uint)player), unchecked((ulong)(long)state.OriginalType), 0], 0)
-                    .Status is not RawNativeCallStatus.Success) return ScriptSpecialAbilityLeaseState.ReleasePending;
+                if (!Try(() => StandardNatives.SET_SPECIAL_ABILITY_MP(new(player), state.OriginalType, default))) return ScriptSpecialAbilityLeaseState.ReleasePending;
                 assignmentRestoreIssued = true;
             }
             return ScriptSpecialAbilityLeaseState.ReleasePending;
@@ -180,15 +169,14 @@ internal sealed class NativeResourceOperations(IManualNativeInvoker native, ISpe
         if (current != state.OriginalType) return ScriptSpecialAbilityLeaseState.Failed;
         if (state.AssignmentRequested && state.OriginalZeroUnlocked is bool originalUnlock)
         {
-            if (!TryReadAbilityNative(IsSpecialAbilityUnlocked, [0], out ulong unlocked))
+            if (!TryReadUnlocked(0, out bool unlocked))
                 return ScriptSpecialAbilityLeaseState.ReleasePending;
-            if ((unlocked != 0) != originalUnlock)
+            if (unlocked != originalUnlock)
             {
                 if (originalUnlock) return ScriptSpecialAbilityLeaseState.Failed;
                 if (!unlockRestoreIssued)
                 {
-                    if (native.InvokeRaw(SpecialAbilityLock, [0, 1], 0)
-                        .Status is not RawNativeCallStatus.Success) return ScriptSpecialAbilityLeaseState.ReleasePending;
+                    if (!Try(() => StandardNatives.SPECIAL_ABILITY_LOCK(0u, new(1)))) return ScriptSpecialAbilityLeaseState.ReleasePending;
                     unlockRestoreIssued = true;
                 }
                 return ScriptSpecialAbilityLeaseState.ReleasePending;
@@ -198,35 +186,32 @@ internal sealed class NativeResourceOperations(IManualNativeInvoker native, ISpe
             return ScriptSpecialAbilityLeaseState.ReleasePending;
         return CheckAbilityTarget(player, ped, model) is AbilityTargetStatus.Matches &&
             TryReadAssignment(ped, out int restored) && restored == state.OriginalType &&
-            TryReadAbilityNative(IsSpecialAbilityActive, [unchecked((uint)player), 0], out ulong stillActive) && stillActive == 0
+            TryReadActive(player, out bool stillActive) && !stillActive
             ? ScriptSpecialAbilityLeaseState.Released : ScriptSpecialAbilityLeaseState.ReleasePending;
     }
 
-    private bool RestoreModelUnlock(uint model, NativeResourceLedger.AssignmentState state, ref bool issued)
+    private static bool RestoreModelUnlock(uint model, NativeResourceLedger.AssignmentState state, ref bool issued)
     {
         if (!state.ModelUnlockRequested) return true;
         if (state.OriginalModelUnlocked != false ||
-            !TryReadAbilityNative(IsSpecialAbilityUnlocked, [model], out ulong current)) return false;
-        if (current == 0)
+            !TryReadUnlocked(model, out bool current)) return false;
+        if (!current)
         {
             if (state.ModelUnlockBaselineObserved) return true;
             state.ModelUnlockBaselineObserved = true;
             return false;
         }
         state.ModelUnlockBaselineObserved = false;
-        if (!issued && native.InvokeRaw(SpecialAbilityLock, [model, 0], 0).Status is RawNativeCallStatus.Success)
+        if (!issued && Try(() => StandardNatives.SPECIAL_ABILITY_LOCK(model, default)))
             issued = true;
         return false;
     }
 
-    internal bool CanTrackSpecialAbility(int player, int ped, uint model)
-    {
-        return CheckAbilityTarget(player, ped, model) is AbilityTargetStatus.Matches &&
-            TryReadAbilityNative(IsSpecialAbilityActive, [unchecked((uint)player), 0], out ulong active) &&
-            active == 0;
-    }
+    internal static bool CanTrackSpecialAbility(int player, int ped, uint model) =>
+        CheckAbilityTarget(player, ped, model) is AbilityTargetStatus.Matches &&
+        TryReadActive(player, out bool active) && !active;
 
-    internal ScriptSpecialAbilityLeaseState ReleaseSpecialAbility(int player, int ped, uint model, ref bool deactivationIssued)
+    internal static ScriptSpecialAbilityLeaseState ReleaseSpecialAbility(int player, int ped, uint model, ref bool deactivationIssued)
     {
         AbilityTargetStatus target = CheckAbilityTarget(player, ped, model);
         if (target is AbilityTargetStatus.Changed)
@@ -236,14 +221,12 @@ internal sealed class NativeResourceOperations(IManualNativeInvoker native, ISpe
 
         if (!deactivationIssued)
         {
-            RawNativeCallResult result = native.InvokeRaw(SpecialAbilityDeactivateFast,
-                [unchecked((uint)player), 0], 0);
-            if (result.Status is not RawNativeCallStatus.Success)
+            if (!TryDeactivate(player))
                 return ScriptSpecialAbilityLeaseState.ReleasePending;
             deactivationIssued = true;
             return ScriptSpecialAbilityLeaseState.ReleasePending;
         }
-        if (!TryReadAbilityNative(IsSpecialAbilityActive, [unchecked((uint)player), 0], out ulong active) || active != 0)
+        if (!TryReadActive(player, out bool active) || active)
             return ScriptSpecialAbilityLeaseState.ReleasePending;
 
         return ScriptSpecialAbilityLeaseState.Released;
@@ -251,42 +234,21 @@ internal sealed class NativeResourceOperations(IManualNativeInvoker native, ISpe
 
     private enum AbilityTargetStatus { Unavailable, Changed, Matches }
 
-    private AbilityTargetStatus CheckAbilityTarget(int player, int ped, uint model)
+    private static AbilityTargetStatus CheckAbilityTarget(int player, int ped, uint model)
     {
-        if (!TryReadAbilityNative(NetworkIsInSession, [], out ulong inSession) ||
-            !TryReadAbilityNative(NetworkIsSessionActive, [], out ulong sessionActive) ||
-            !TryReadAbilityNative(NetworkIsGameInProgress, [], out ulong gameInProgress))
+        if (!TryRead(StandardNatives.NETWORK_IS_IN_SESSION, out bool inSession) ||
+            !TryRead(StandardNatives.NETWORK_IS_SESSION_ACTIVE, out bool sessionActive) ||
+            !TryRead(StandardNatives.NETWORK_IS_GAME_IN_PROGRESS, out bool gameInProgress) ||
+            inSession || sessionActive || gameInProgress)
             return AbilityTargetStatus.Unavailable;
-        if (inSession != 0 || sessionActive != 0 || gameInProgress != 0)
+        if (!TryRead(StandardNatives.PLAYER_ID, out Player currentPlayer) ||
+            !TryRead(StandardNatives.PLAYER_PED_ID, out Ped currentPed) || currentPed.Value <= 0)
             return AbilityTargetStatus.Unavailable;
-        if (!TryReadAbilityNative(PlayerId, [], out ulong currentPlayer) ||
-            !TryReadAbilityNative(PlayerPedId, [], out ulong currentPed) ||
-            unchecked((int)currentPed) <= 0)
-            return AbilityTargetStatus.Unavailable;
-        if (unchecked((int)currentPlayer) != player || unchecked((int)currentPed) != ped)
+        if (currentPlayer.Value != player || currentPed.Value != ped)
             return AbilityTargetStatus.Changed;
-        if (!TryExists(ped, out bool exists) || !exists ||
-            !TryReadAbilityNative(GetEntityModel, [unchecked((uint)ped)], out ulong currentModel))
+        if (!Test(() => StandardNatives.DOES_ENTITY_EXIST(new(ped))) ||
+            !TryRead(() => StandardNatives.GET_ENTITY_MODEL(new(ped)), out uint currentModel))
             return AbilityTargetStatus.Unavailable;
-        return unchecked((uint)currentModel) == model
-            ? AbilityTargetStatus.Matches : AbilityTargetStatus.Changed;
-    }
-
-    private bool TryReadAbilityNative(ulong hash, IReadOnlyList<ulong> args, out ulong value)
-    {
-        RawNativeCallResult result = native.InvokeRaw(hash, args, 1);
-        value = result.Results.Length == 0 ? 0 : result.Results[0];
-        return result.Status is RawNativeCallStatus.Success && result.Results.Length > 0;
-    }
-
-    private bool TryExists(int handle, out bool exists)
-    {
-        RawNativeCallResult result = native.InvokeRaw(
-            DoesEntityExist,
-            [unchecked((uint)handle)],
-            1);
-        exists = result.Results.Length > 0 && result.Results[0] != 0;
-        return result.Status is RawNativeCallStatus.Success &&
-            result.Results.Length > 0;
+        return currentModel == model ? AbilityTargetStatus.Matches : AbilityTargetStatus.Changed;
     }
 }

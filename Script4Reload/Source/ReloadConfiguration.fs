@@ -21,26 +21,25 @@ module internal ReloadConfiguration =
     [<Literal>]
     let private FileName = "Script4Reload.ini"
 
-    let private normalizeMode (value: string) =
-        if value.Equals("Manual", StringComparison.OrdinalIgnoreCase) then
-            "Manual"
-        elif value.Equals("Synchronized", StringComparison.OrdinalIgnoreCase) then
-            "Synchronized"
-        elif value.Equals("Hybrid", StringComparison.OrdinalIgnoreCase) then
-            "Hybrid"
-        else
-            null
+    let private modes hasInput =
+        if hasInput then [| ReloadMode.Hybrid; ReloadMode.Synchronized; ReloadMode.Manual |]
+        else [| ReloadMode.Synchronized |]
 
-    let private normalizeInput (value: string) =
-        let normalized = value.Trim()
-        if String.IsNullOrWhiteSpace normalized then null else normalized
+    let private tryMode hasInput (value: string) =
+        modes hasInput |> Array.tryFind (fun mode -> (string mode).Equals(value.Trim(), StringComparison.OrdinalIgnoreCase))
 
-    let inputExists extensionsDirectory =
-        try
-            let options = EnumerationOptions(RecurseSubdirectories = false, IgnoreInaccessible = true,
-                AttributesToSkip = FileAttributes.ReparsePoint, MatchCasing = MatchCasing.CaseInsensitive)
-            Directory.EnumerateFiles(extensionsDirectory, "ScriptHookInput.dll", options) |> Seq.isEmpty |> not
-        with :? DirectoryNotFoundException -> false
+    let private modeEntry hasInput =
+        RuntimeIniEntry("Mode", modes hasInput |> Array.head |> string,
+            Func<string, string | null>(fun value -> tryMode hasInput value |> Option.map string |> Option.toObj))
+
+    let private normalizeInput (value: string) : string | null =
+        match value.Trim() with
+        | "" -> null
+        | normalized -> normalized
+
+    let setMode extensionsDirectory (mode: ReloadMode) =
+        RuntimeIni.LoadOrCreate(Path.Combine(Path.GetFullPath extensionsDirectory, FileName), [| modeEntry true |],
+            fun _ -> Map.empty.Add("Mode", string mode)) |> ignore
 
     let loadOrCreate extensionsDirectory hasInput =
         let root = Path.GetFullPath extensionsDirectory
@@ -49,29 +48,18 @@ module internal ReloadConfiguration =
             RuntimeIni.LoadOrCreate(
                 Path.Combine(root, FileName),
                 [|
-                    RuntimeIniEntry(
-                        "Mode",
-                        "Manual",
-                        Func<string, string>(normalizeMode))
+                    modeEntry hasInput
                     if hasInput then
-                        RuntimeIniEntry("ReloadInput", "F11", Func<string, string>(normalizeInput))
+                        RuntimeIniEntry("ReloadInput", "F11", Func<string, string | null>(normalizeInput))
                     else RuntimeIniEntry.RemoveKey("ReloadInput")
                     RuntimeIniEntry(
                         "LogEnabled",
                         "true",
-                        Func<string, string>(RuntimeIni.NormalizeBoolean))
+                        Func<string, string | null>(RuntimeIni.NormalizeBoolean))
                 |])
 
-        let mode =
-            if loaded.Get("Mode").Equals("Synchronized", StringComparison.OrdinalIgnoreCase) then
-                ReloadMode.Synchronized
-            elif loaded.Get("Mode").Equals("Hybrid", StringComparison.OrdinalIgnoreCase) then
-                ReloadMode.Hybrid
-            else
-                ReloadMode.Manual
-
         {
-            Mode = mode
-            ReloadInput = if hasInput then loaded.Get("ReloadInput") else "F11"
-            LogEnabled = loaded.GetBoolean("LogEnabled")
+            Mode = (tryMode hasInput (loaded.Get "Mode")).Value
+            ReloadInput = if hasInput then loaded.Get "ReloadInput" else "F11"
+            LogEnabled = loaded.GetBoolean "LogEnabled"
         }, Option.ofObj loaded.Diagnostic

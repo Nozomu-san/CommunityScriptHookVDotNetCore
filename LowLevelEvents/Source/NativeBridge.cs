@@ -25,6 +25,9 @@ internal sealed class NativeBridge : IDisposable
         CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     private static extern uint CopyHiddenEvidence([Out] StringBuilder? output, uint capacity);
 
+    internal const uint HiddenFound = 2;
+    internal const uint RestartRequired = 4;
+
     internal static EventWaitHandle? OpenDiagnosticSignal()
     {
         try
@@ -41,7 +44,7 @@ internal sealed class NativeBridge : IDisposable
     {
         try
         {
-            if (DiagnosticScanState() != 2) return null;
+            if (DiagnosticScanState() is not (HiddenFound or RestartRequired)) return null;
             uint required = CopyHiddenEvidence(null, 0);
             if (required is <= 1 or > 16384) return null;
             StringBuilder report = new((int)required);
@@ -213,7 +216,8 @@ internal sealed class NativeBridge : IDisposable
         if (activation is LowLevelEventBridgeStatus.Uninitialized or LowLevelEventBridgeStatus.Initializing)
         {
             for (int attempts = 0; attempts < 200 && Status is
-                LowLevelEventBridgeStatus.Uninitialized or LowLevelEventBridgeStatus.Initializing; attempts++)
+                LowLevelEventBridgeStatus.Uninitialized or LowLevelEventBridgeStatus.Initializing;
+                attempts = Status is LowLevelEventBridgeStatus.Initializing ? 0 : attempts + 1)
                 await Task.Delay(50, cancellationToken).ConfigureAwait(false);
             if (Status == LowLevelEventBridgeStatus.HookNotFound) return null;
         }
@@ -332,6 +336,7 @@ internal sealed class NativeBridge : IDisposable
         Marshal.FreeHGlobal(_buffer);
     }
 
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport(
         "kernel32.dll",
         EntryPoint = "GetModuleHandleW",

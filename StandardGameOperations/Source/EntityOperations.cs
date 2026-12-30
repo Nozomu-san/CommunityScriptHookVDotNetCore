@@ -25,47 +25,52 @@ public readonly record struct EntityPopulationCounts(
 
 public static class OwnedEntityExtensions
 {
-    public static Ped TrackOwned(this Ped ped, IScriptResourceScope resources)
+    extension(Ped ped)
     {
-        ArgumentNullException.ThrowIfNull(resources);
-        resources.TrackEntity(ScriptOwnedEntityKind.Ped, ped.Value);
-        return ped;
+        public Ped TrackOwned(IScriptResourceScope resources)
+        {
+            ArgumentNullException.ThrowIfNull(resources);
+            resources.TrackEntity(ScriptOwnedEntityKind.Ped, ped.Value);
+            return ped;
+        }
+
+        public bool ForgetOwned(IScriptResourceScope resources)
+        {
+            ArgumentNullException.ThrowIfNull(resources);
+            return resources.ForgetEntity(ScriptOwnedEntityKind.Ped, ped.Value);
+        }
     }
 
-    public static Vehicle TrackOwned(
-        this Vehicle vehicle, IScriptResourceScope resources)
+    extension(Vehicle vehicle)
     {
-        ArgumentNullException.ThrowIfNull(resources);
-        resources.TrackEntity(ScriptOwnedEntityKind.Vehicle, vehicle.Value);
-        return vehicle;
+        public Vehicle TrackOwned(IScriptResourceScope resources)
+        {
+            ArgumentNullException.ThrowIfNull(resources);
+            resources.TrackEntity(ScriptOwnedEntityKind.Vehicle, vehicle.Value);
+            return vehicle;
+        }
+
+        public bool ForgetOwned(IScriptResourceScope resources)
+        {
+            ArgumentNullException.ThrowIfNull(resources);
+            return resources.ForgetEntity(ScriptOwnedEntityKind.Vehicle, vehicle.Value);
+        }
     }
 
-    public static GameObject TrackOwned(
-        this GameObject gameObject, IScriptResourceScope resources)
+    extension(GameObject gameObject)
     {
-        ArgumentNullException.ThrowIfNull(resources);
-        resources.TrackEntity(ScriptOwnedEntityKind.Object, gameObject.Value);
-        return gameObject;
-    }
+        public GameObject TrackOwned(IScriptResourceScope resources)
+        {
+            ArgumentNullException.ThrowIfNull(resources);
+            resources.TrackEntity(ScriptOwnedEntityKind.Object, gameObject.Value);
+            return gameObject;
+        }
 
-    public static bool ForgetOwned(this Ped ped, IScriptResourceScope resources)
-    {
-        ArgumentNullException.ThrowIfNull(resources);
-        return resources.ForgetEntity(ScriptOwnedEntityKind.Ped, ped.Value);
-    }
-
-    public static bool ForgetOwned(
-        this Vehicle vehicle, IScriptResourceScope resources)
-    {
-        ArgumentNullException.ThrowIfNull(resources);
-        return resources.ForgetEntity(ScriptOwnedEntityKind.Vehicle, vehicle.Value);
-    }
-
-    public static bool ForgetOwned(
-        this GameObject gameObject, IScriptResourceScope resources)
-    {
-        ArgumentNullException.ThrowIfNull(resources);
-        return resources.ForgetEntity(ScriptOwnedEntityKind.Object, gameObject.Value);
+        public bool ForgetOwned(IScriptResourceScope resources)
+        {
+            ArgumentNullException.ThrowIfNull(resources);
+            return resources.ForgetEntity(ScriptOwnedEntityKind.Object, gameObject.Value);
+        }
     }
 }
 

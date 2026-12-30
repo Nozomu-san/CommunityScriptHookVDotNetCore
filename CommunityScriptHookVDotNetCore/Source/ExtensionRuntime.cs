@@ -48,6 +48,7 @@ internal interface IRuntimeExtensionReloadController
     void AdvanceReload();
     RuntimeExtensionReloadSnapshot ReloadSnapshot { get; }
     IReadOnlyCollection<string> UnavailableAssemblyNames { get; }
+    bool ProvidesCapability(string capability);
 }
 
 internal sealed class RuntimeExtensionManager(
@@ -62,16 +63,10 @@ internal sealed class RuntimeExtensionManager(
 {
     private static readonly TimeSpan RootInitializationTimeout =
         Timeout.InfiniteTimeSpan;
-    private static readonly long ReadyNoticeTicks = Stopwatch.Frequency;
-    private static readonly long ReadyTimeoutTicks = 2L * Stopwatch.Frequency;
     private static readonly int MaximumConcurrentInitializations =
         Math.Clamp(Environment.ProcessorCount, 2, 8);
     private static readonly Assembly ContractAssembly =
         typeof(IScript4RuntimeExtension).Assembly;
-    private static readonly string ContractAssemblyName =
-        ContractAssembly.GetName().Name
-        ?? throw new InvalidOperationException(
-            "The runtime-extension contract assembly has no simple name.");
 
     private static readonly string[] CoreCapabilities =
     [
@@ -94,6 +89,13 @@ internal sealed class RuntimeExtensionManager(
     private readonly Dictionary<string, RuntimeResourceLedger.ResourceScope> _resourceScopes =
         [with(StringComparer.OrdinalIgnoreCase)];
 
+    private const string ResourceLifetime = "resource.lifetime";
+    private readonly List<(Func<bool> IsReleased, TaskCompletionSource Completion)> _releases = [];
+
+    internal IEnumerable<RuntimeCallable> Callables => _active
+        .Where(active => !active.Unavailable && !active.Descriptor.Provides.Contains(
+            "native.call.admission", StringComparer.OrdinalIgnoreCase))
+        .SelectMany(active => RuntimeCallables.StaticClasses(active.Descriptor.Id, active.Instance.GetType().Assembly));
     private ulong _nextResourceEpoch;
     private readonly List<PendingRuntimeExtension> _initializing = [];
     private readonly List<RuntimeExtensionDescriptor> _pendingInitialization = [];
@@ -110,6 +112,8 @@ internal sealed class RuntimeExtensionManager(
     private IReadOnlyList<RuntimeExtensionDescriptor> _committedDescriptors = [];
     private RuntimeExtensionReloadPlan? _reloadPlan;
     private RuntimeExtensionReloadState _reloadState;
+    private bool _generationPrepared;
+    private readonly HashSet<string> _uncleanAssemblies = [with(StringComparer.OrdinalIgnoreCase)];
     private string? _reloadDiagnostic;
     private readonly CancellationTokenSource _startup = new();
     private Task<RuntimeImageBatch>? _initialCaptureTask;
@@ -144,6 +148,10 @@ internal sealed class RuntimeExtensionManager(
             _reloadState,
             _reloadPlan?.TargetIds.Count ?? 0,
             _reloadDiagnostic);
+
+    bool IRuntimeExtensionReloadController.ProvidesCapability(string capability) =>
+        _committedDescriptors.Any(item => !_unavailableAssemblies.Contains(item.AssemblyName) &&
+            item.Provides.Contains(capability, StringComparer.OrdinalIgnoreCase));
 
     IReadOnlyCollection<string> IRuntimeExtensionReloadController.UnavailableAssemblyNames =>
         _unavailableAssemblies;
@@ -196,9 +204,7 @@ internal sealed class RuntimeExtensionManager(
             HashSet<string> retained = [with(StringComparer.OrdinalIgnoreCase)];
             foreach (var active in _active)
                 if (active.Instance is IRuntimeDiagnosticOnlyExtension { IsDiagnosticOnly: true } ||
-                    IsReloadObserver(active) ||
-                    active.Descriptor.Provides.Contains("input.actions", StringComparer.OrdinalIgnoreCase) ||
-                    active.Descriptor.Provides.Contains("resource.lifetime", StringComparer.OrdinalIgnoreCase))
+                    IsReloadObserver(active))
                     retained.Add(active.Descriptor.Id);
             bool grew;
             do
@@ -210,7 +216,9 @@ internal sealed class RuntimeExtensionManager(
                         if (active.Descriptor.ProviderIds.Contains(provider.Descriptor.Id, StringComparer.OrdinalIgnoreCase) ||
                             provider.Descriptor.Provides.Any(capability =>
                                 active.Descriptor.Requires.Contains(capability, StringComparer.OrdinalIgnoreCase) ||
-                                active.RuntimeRequirements.Contains(capability)))
+                                active.RuntimeRequirements.Contains(capability) ||
+                                capability.Equals(ResourceLifetime, StringComparison.OrdinalIgnoreCase) &&
+                                _resourceScopes.TryGetValue(active.Descriptor.Id, out var scope) && scope.IsBound))
                             grew |= retained.Add(provider.Descriptor.Id);
                 }
             } while (grew);
@@ -241,10 +249,7 @@ internal sealed class RuntimeExtensionManager(
             if (oldSnapshot is null ||
                 !oldSnapshot.TryGet(name, out RootAssemblyImage? oldImage) ||
                 !nextSnapshot.TryGet(name, out RootAssemblyImage? nextImage) ||
-                !oldImage.Assembly.AsSpan().SequenceEqual(nextImage.Assembly) ||
-                (oldImage.Symbols is null) != (nextImage.Symbols is null) ||
-                (oldImage.Symbols is not null &&
-                 !oldImage.Symbols.AsSpan().SequenceEqual(nextImage.Symbols!)))
+                !oldImage.Assembly.AsSpan().SequenceEqual(nextImage.Assembly))
             {
                 changedImages.Add(name);
             }
@@ -287,7 +292,9 @@ internal sealed class RuntimeExtensionManager(
                     e.Descriptor.Id.Equals(descriptor.Id, StringComparison.OrdinalIgnoreCase));
                 if (descriptor.ProviderIds.Any(targets.Contains) ||
                     descriptor.Requires.Any(removed.Contains) ||
-                    active is not null && active.RuntimeRequirements.Any(removed.Contains))
+                    active is not null && active.RuntimeRequirements.Any(removed.Contains) ||
+                    removed.Contains(ResourceLifetime) &&
+                    _resourceScopes.TryGetValue(descriptor.Id, out var scope) && scope.IsBound)
                     grew |= targets.Add(descriptor.Id);
             }
         }
@@ -364,9 +371,7 @@ internal sealed class RuntimeExtensionManager(
             _reloadState = RuntimeExtensionReloadState.Retiring;
 
             HashSet<string> targets = [with(plan.TargetIds, StringComparer.OrdinalIgnoreCase)];
-            Task? predecessor = null;
-            ActiveRuntimeExtension[] retiring = [.. _active.AsEnumerable()
-                .Reverse().Where(e => targets.Contains(e.Descriptor.Id))];
+            ActiveRuntimeExtension[] retiring = [.. _active.Where(e => targets.Contains(e.Descriptor.Id))];
             foreach (ActiveRuntimeExtension active in retiring)
             {
                 active.Unavailable = true;
@@ -377,14 +382,11 @@ internal sealed class RuntimeExtensionManager(
                     _availableCapabilities.Remove(capability);
                 }
                 services.RevokeOwner(active.Descriptor.Id);
-                predecessor = BeginRetirement(
-                    active.Descriptor,
-                    active.Instance,
-                    "runtime-extension reload",
-                    predecessor);
             }
             foreach (ActiveRuntimeExtension active in retiring)
                 _active.Remove(active);
+            BeginRetirement(retiring, "runtime-extension reload",
+                plan.NextDescriptors.Any(next => next.Provides.Contains(ResourceLifetime, StringComparer.OrdinalIgnoreCase)));
             log.Information(
                 $"Runtime-extension reload queued {plan.TargetIds.Count} affected extension(s); " +
                 "independent extensions retain their RAM contexts and services.");
@@ -430,6 +432,16 @@ internal sealed class RuntimeExtensionManager(
                 return;
             }
 
+            if (_generationPrepared)
+            {
+                if (RetiredImages.IsReleasing) return;
+                _generationPrepared = false;
+                HoldUnreleasedExtensions();
+                BeginPreload();
+                _reloadState = RuntimeExtensionReloadState.Initializing;
+                return;
+            }
+
             RuntimeExtensionReloadPlan plan = _reloadPlan
                 ?? throw new InvalidOperationException(
                     "The runtime-extension reload plan is unavailable.");
@@ -456,8 +468,10 @@ internal sealed class RuntimeExtensionManager(
                 binaryTargetIds: [with(
                     plan.BinaryTargetIds,
                     StringComparer.OrdinalIgnoreCase)]);
-            BeginPreload();
-            _reloadState = RuntimeExtensionReloadState.Initializing;
+            _generationPrepared = true;
+            resources.ParkRetainedState();
+            RetiredImages.Release(log);
+            return;
         }
 
         if (_reloadState is not RuntimeExtensionReloadState.Initializing)
@@ -502,6 +516,21 @@ internal sealed class RuntimeExtensionManager(
         _reloadState = RuntimeExtensionReloadState.Completed;
         log.Information(
             $"Runtime-extension reload completed with {_active.Count} active extension(s). ");
+    }
+
+    private void HoldUnreleasedExtensions()
+    {
+        foreach (RuntimeExtensionDescriptor descriptor in _pendingInitialization.ToArray())
+        {
+            bool isRetained = RetiredImages.IsRetained(descriptor.AssemblyName);
+            if (!isRetained && !_uncleanAssemblies.Contains(descriptor.AssemblyName)) continue;
+            _pendingInitialization.Remove(descriptor);
+            MarkUnavailable(descriptor);
+            log.Information(isRetained
+                ? $"Extension '{descriptor.Id}' was not loaded: its old image is still in memory."
+                : $"Extension '{descriptor.Id}' was isolated: its last session did not clean up.");
+        }
+        _uncleanAssemblies.Clear();
     }
 
     private void RecordBlockedSources(RootAssemblySnapshot snapshot)
@@ -790,8 +819,8 @@ internal sealed class RuntimeExtensionManager(
                     _active.Add(new(
                         pending.Descriptor,
                         pending.Instance,
-                        authority,
-                        Stopwatch.GetTimestamp()));
+                        authority));
+                    ReadinessClock.Extend();
                     _admittedExtensionIds.Remove(pending.Descriptor.Id);
                     log.Information(
                         $"Runtime extension '{pending.Descriptor.Id}' initialized " +
@@ -929,7 +958,7 @@ internal sealed class RuntimeExtensionManager(
                 nativeAuthority,
                 gameThreadFunctionAuthority,
                 eventPublishingAuthority);
-            var resourceScope = resources.CreateScope($"extensions:{descriptor.Id}",
+            var resourceScope = resources.CreateExtensionScope($"extensions:{descriptor.Id}",
                 descriptor.EntryType, ++_nextResourceEpoch);
             RuntimeExtensionContext context = new(
                 rootDirectory,
@@ -943,9 +972,11 @@ internal sealed class RuntimeExtensionManager(
             _resourceScopes[descriptor.Id] =
                 resourceScope;
 
-            ManagedLifecycleOperation operation = ManagedLifecycleOperation.Start(
-                token => instance.InitializeAsync(context, token),
-                RootInitializationTimeout);
+            ManagedLifecycleOperation operation;
+            using (ScriptResourceContext.Enter(resourceScope.Context))
+                operation = ManagedLifecycleOperation.Start(
+                    token => instance.InitializeAsync(context, token),
+                    RootInitializationTimeout);
 
             log.Information(
                 $"Runtime extension '{descriptor.Id}' initialization started; " +
@@ -1004,21 +1035,6 @@ internal sealed class RuntimeExtensionManager(
             if (active.Unavailable ||
                 _admittedExtensionIds.Contains(active.Descriptor.Id))
             {
-                continue;
-            }
-
-            long waiting = Math.Max(0, now - active.ReadyStartedAt);
-            if (waiting >= ReadyTimeoutTicks)
-            {
-                log.Error(
-                    $"Runtime extension '{active.Descriptor.Id}' did not signal " +
-                    "readiness within 2 seconds after initialization completed.",
-                    source: active.Descriptor.Id,
-                    origin: active.Descriptor.EntryType,
-                    impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
-                    summary: $"Runtime extension '{active.Descriptor.Id}' timed out waiting for readiness.");
-                Quarantine(active.Descriptor.Id, "extension readiness timeout");
-                ready = false;
                 continue;
             }
 
@@ -1086,6 +1102,7 @@ internal sealed class RuntimeExtensionManager(
                     continue;
                 }
                 _admittedExtensionIds.Add(active.Descriptor.Id);
+                ReadinessClock.Extend();
                 foreach (string capability in availableCapabilities)
                 {
                     _availableCapabilities.Add(capability);
@@ -1099,9 +1116,20 @@ internal sealed class RuntimeExtensionManager(
             }
 
             ready = false;
-            if (waiting >= ReadyNoticeTicks && !active.ReadyNoticeLogged)
+            active.Readiness.Advance();
+            if (active.Readiness.IsExpired)
             {
-                active.ReadyNoticeLogged = true;
+                log.Error(
+                    $"Runtime extension '{active.Descriptor.Id}' did not become ready " +
+                    "and nothing else it could wait for was still loading.",
+                    source: active.Descriptor.Id,
+                    origin: active.Descriptor.EntryType,
+                    impact: RuntimeDiagnosticImpact.LifecycleUnavailable,
+                    summary: $"Runtime extension '{active.Descriptor.Id}' timed out waiting for readiness.");
+                Quarantine(active.Descriptor.Id, "extension readiness timeout");
+            }
+            else if (active.Readiness.TakeNotice())
+            {
                 log.Warning(
                     $"Runtime extension '{active.Descriptor.Id}' is still awaiting " +
                     "its post-initialization readiness signal.",
@@ -1156,6 +1184,7 @@ internal sealed class RuntimeExtensionManager(
             {
                 using IDisposable scope =
                     ManagedLifecycleAuthorityContext.Enter(active.Authority);
+                using IDisposable owner = ScriptResourceContext.Enter(_resourceScopes[active.Descriptor.Id].Context);
                 if (reloadOnly)
                     ((IRuntimeReloadFrameParticipant)active.Instance).AdvanceReloadFrame(context);
                 else
@@ -1365,10 +1394,9 @@ internal sealed class RuntimeExtensionManager(
         {
             _active.Remove(active);
         }
-        Task? predecessor = null;
+        BeginRetirement(affected, reason, hasSuccessor: false);
         foreach (ActiveRuntimeExtension active in affected.Reverse())
         {
-            predecessor = BeginRetirement(active.Descriptor, active.Instance, reason, predecessor);
             if (active.Descriptor.Id.Equals(
                     extensionId,
                     StringComparison.OrdinalIgnoreCase))
@@ -1389,6 +1417,50 @@ internal sealed class RuntimeExtensionManager(
                         $"Runtime extension '{active.Descriptor.Id}' was stopped because a required extension became unavailable.");
             }
         }
+    }
+
+    private Task WhenReleased(Func<bool> isReleased)
+    {
+        TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _releases.Add((isReleased, completion));
+        return completion.Task;
+    }
+
+    private void BeginRetirement(ActiveRuntimeExtension[] retiring, string reason, bool hasSuccessor)
+    {
+        RuntimeResourceLedger.ResourceScope[] owned = [.. retiring
+            .Select(active => _resourceScopes.GetValueOrDefault(active.Descriptor.Id))
+            .OfType<RuntimeResourceLedger.ResourceScope>().Where(scope => scope.IsBound)];
+        foreach (var scope in owned) scope.Retire();
+        Task? predecessor = owned.Length == 0 ? null : WhenReleased(() => owned.All(scope => scope.IsCompleted));
+
+        HashSet<string> cleanup = [with(StringComparer.OrdinalIgnoreCase)];
+        foreach (var active in retiring)
+            if (active.Descriptor.Provides.Contains(ResourceLifetime, StringComparer.OrdinalIgnoreCase))
+                cleanup.Add(active.Descriptor.Id);
+        bool grew = cleanup.Count != 0;
+        while (grew)
+        {
+            grew = false;
+            foreach (var user in retiring.Where(active => cleanup.Contains(active.Descriptor.Id)).ToArray())
+                foreach (var provider in retiring)
+                    if (user.Descriptor.ProviderIds.Contains(provider.Descriptor.Id, StringComparer.OrdinalIgnoreCase) ||
+                        provider.Descriptor.Provides.Any(capability => user.Descriptor.Requires.Contains(capability, StringComparer.OrdinalIgnoreCase)))
+                        grew |= cleanup.Add(provider.Descriptor.Id);
+        }
+        foreach (var active in retiring.Reverse().Where(active => !cleanup.Contains(active.Descriptor.Id)))
+            predecessor = BeginRetirement(active.Descriptor, active.Instance, reason, predecessor);
+        if (cleanup.Count == 0) return;
+        Task released = WhenReleased(() =>
+        {
+            if (resources.HasOpenScopes) return false;
+            if (!hasSuccessor && !resources.ReconcileRetainedSources(new HashSet<string>()))
+                log.Error("Some shared game state could not be restored before cleanup stopped.");
+            return true;
+        });
+        predecessor = predecessor is null ? released : Task.WhenAll(predecessor, released);
+        foreach (var active in retiring.Reverse().Where(active => cleanup.Contains(active.Descriptor.Id)))
+            predecessor = BeginRetirement(active.Descriptor, active.Instance, reason, predecessor);
     }
 
     private void MarkUnavailable(RuntimeExtensionDescriptor descriptor)
@@ -1427,6 +1499,13 @@ internal sealed class RuntimeExtensionManager(
 
     private void ObserveRetirements()
     {
+        for (int index = _releases.Count - 1; index >= 0; --index)
+        {
+            var (isReleased, completion) = _releases[index];
+            if (!_shutdown && !isReleased()) continue;
+            _releases.RemoveAt(index);
+            completion.TrySetResult();
+        }
         for (int index = _retiring.Count - 1; index >= 0; --index)
         {
             RetiringRuntimeExtension retiring = _retiring[index];
@@ -1449,7 +1528,7 @@ internal sealed class RuntimeExtensionManager(
                     out RuntimeResourceLedger.ResourceScope? scope))
             {
                 scope.Retire();
-                if (!scope.IsCompleted)
+                if (!_shutdown && !scope.IsCompleted)
                 {
                     continue;
                 }
@@ -1461,7 +1540,7 @@ internal sealed class RuntimeExtensionManager(
                     if (_reloadState is RuntimeExtensionReloadState.Retiring or
                         RuntimeExtensionReloadState.Initializing)
                     {
-                        _reloadState = RuntimeExtensionReloadState.Failed;
+                        _uncleanAssemblies.Add(retiring.Descriptor.AssemblyName);
                     }
                     log.Error(_reloadDiagnostic);
                 }
@@ -1520,11 +1599,9 @@ internal sealed class RuntimeExtensionManager(
     private sealed class ActiveRuntimeExtension(
         RuntimeExtensionDescriptor descriptor,
         IScript4RuntimeExtension instance,
-        ManagedLifecycleAuthority authority,
-        long readyStartedAt)
+        ManagedLifecycleAuthority authority)
     {
-        public long ReadyStartedAt { get; } = readyStartedAt;
-        public bool ReadyNoticeLogged { get; set; }
+        public ReadinessClock Readiness { get; } = new();
         public RuntimeExtensionDescriptor Descriptor { get; } = descriptor;
         public IScript4RuntimeExtension Instance { get; } = instance;
         public ManagedLifecycleAuthority Authority { get; } = authority;
@@ -1603,6 +1680,32 @@ internal static class ManagedLifecycleAuthorityContext
             _previous = null;
         }
     }
+}
+
+internal sealed class ReadinessClock
+{
+    private static readonly long Limit = 2L * Stopwatch.Frequency;
+    private static readonly long MaximumStep = Stopwatch.Frequency / 10;
+    private static long _progress;
+    private long _seen = Volatile.Read(ref _progress);
+    private long _last;
+    private long _waited;
+    private bool _noticed;
+
+    internal static void Extend() => Interlocked.Increment(ref _progress);
+
+    internal bool IsExpired => _waited >= Limit;
+
+    internal void Advance()
+    {
+        long now = Stopwatch.GetTimestamp();
+        long progress = Volatile.Read(ref _progress);
+        if (progress != _seen) (_seen, _waited) = (progress, 0);
+        else if (_last != 0) _waited += Math.Clamp(now - _last, 0, MaximumStep);
+        _last = now;
+    }
+
+    internal bool TakeNotice() => !_noticed && _waited >= Limit / 2 && (_noticed = true);
 }
 
 internal sealed class ManagedLifecycleOperation : IDisposable
@@ -2190,6 +2293,7 @@ internal sealed class RootAssemblyResolver : IDisposable
     {
         Assembly[] loaded = [.. root.Context.Assemblies];
         RuntimeExtensionAssemblyRegistry.Unregister(loaded);
+        RetiredImages.Track(root.Name, root.Context);
         root.Context.Unload();
     }
 

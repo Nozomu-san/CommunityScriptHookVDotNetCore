@@ -84,59 +84,62 @@ public sealed class ScriptEventSourceUnavailableException(string message) :
 
 public static class ScriptEventFeedExtensions
 {
-    public static void RequireAvailable(this IScriptEventFeed feed)
+    extension(IScriptEventFeed feed)
     {
-        ArgumentNullException.ThrowIfNull(feed);
-        if (feed.Availability is not ScriptEventFeedAvailability.Available)
+        public void RequireAvailable()
         {
-            throw new ScriptEventSourceUnavailableException(
-                "The required event source is unavailable and no backup was selected.");
+            ArgumentNullException.ThrowIfNull(feed);
+            if (feed.Availability is not ScriptEventFeedAvailability.Available)
+            {
+                throw new ScriptEventSourceUnavailableException(
+                    "The required event source is unavailable and no backup was selected.");
+            }
+        }
+
+        public bool TrySubscribe(
+            IEnumerable<uint> eventIds,
+            CancellationToken lifetimeToken,
+            [NotNullWhen(true)] out IScriptEventSubscription? subscription,
+            int capacity = 256,
+            int entityHandle = 0)
+        {
+            ArgumentNullException.ThrowIfNull(feed);
+            if (feed.Availability is not ScriptEventFeedAvailability.Available)
+            {
+                subscription = null;
+                return false;
+            }
+            try
+            {
+                subscription = feed.Subscribe(
+                    eventIds,
+                    lifetimeToken,
+                    capacity,
+                    entityHandle);
+                return true;
+            }
+            catch (ScriptEventSourceUnavailableException)
+            {
+                subscription = null;
+                return false;
+            }
         }
     }
 
-    public static bool TrySubscribe(
-        this IScriptEventFeed feed,
-        IEnumerable<uint> eventIds,
-        CancellationToken lifetimeToken,
-        [NotNullWhen(true)] out IScriptEventSubscription? subscription,
-        int capacity = 256,
-        int entityHandle = 0)
+    extension(IScriptEventSubscription subscription)
     {
-        ArgumentNullException.ThrowIfNull(feed);
-        if (feed.Availability is not ScriptEventFeedAvailability.Available)
+        public bool TryReadOptional(out ScriptEventRecord value)
         {
-            subscription = null;
-            return false;
-        }
-        try
-        {
-            subscription = feed.Subscribe(
-                eventIds,
-                lifetimeToken,
-                capacity,
-                entityHandle);
-            return true;
-        }
-        catch (ScriptEventSourceUnavailableException)
-        {
-            subscription = null;
-            return false;
-        }
-    }
-
-    public static bool TryReadOptional(
-        this IScriptEventSubscription subscription,
-        out ScriptEventRecord value)
-    {
-        ArgumentNullException.ThrowIfNull(subscription);
-        try
-        {
-            return subscription.TryRead(out value);
-        }
-        catch (ScriptEventSourceUnavailableException)
-        {
-            value = default;
-            return false;
+            ArgumentNullException.ThrowIfNull(subscription);
+            try
+            {
+                return subscription.TryRead(out value);
+            }
+            catch (ScriptEventSourceUnavailableException)
+            {
+                value = default;
+                return false;
+            }
         }
     }
 }
@@ -400,6 +403,25 @@ public static class ScriptResourceContext
         Current.Value = owner;
         return new RestoreScope(previous);
     }
+
+    public static IDisposable Suspend()
+    {
+        var previous = Current.Value;
+        Current.Value = null;
+        return new RestoreScope(previous);
+    }
+
+    public static RawNativeCallResult Invoke(NativeInvocation transport, ulong hash, IReadOnlyList<ulong> arguments, int resultCount)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        if (Owner is not IScriptNativeTracking tracking) return transport(hash, arguments, resultCount);
+        NativeTracking decision = tracking.Begin(hash, arguments, out var result);
+        if (decision is NativeTracking.Handled) return result;
+        result = transport(hash, arguments, resultCount);
+        if (decision is NativeTracking.Observed && result.Status is RawNativeCallStatus.Success) tracking.Complete(hash, result);
+        return result;
+    }
+
     private sealed class RestoreScope(IScriptResourceScope? previous) : IDisposable
     {
         public void Dispose() => Current.Value = previous;
@@ -437,9 +459,39 @@ public interface IRuntimeResourceScope : IScriptResourceScope
     void MarkFailed();
 }
 
-public interface IScriptResourceCreation
+public enum NativeTracking { None, Handled, Observed }
+
+public interface IScriptNativeTracking
 {
-    RawNativeCallResult CreateEntity(string nativeName, ulong hash, IReadOnlyList<ulong> arguments);
+    NativeTracking Begin(ulong hash, IReadOnlyList<ulong> arguments, out RawNativeCallResult result);
+    void Complete(ulong hash, RawNativeCallResult result);
+}
+
+public delegate RawNativeCallResult NativeInvocation(ulong hash, IReadOnlyList<ulong> arguments, int resultCount);
+
+public interface IRuntimeNativeTracker
+{
+    bool Tracks(ulong hash);
+}
+
+public enum RuntimeResourceResult { Resolved, Absent, Unverified, Pending, Rejected }
+
+public interface IRuntimeResourceRegistration
+{
+    bool IsOpen { get; }
+    bool Complete();
+}
+
+public interface IRuntimeResourceGroup
+{
+    IDisposable Enter();
+    Task<RuntimeResourceResult> CloseAsync(bool releaseToGame);
+}
+
+public interface IRuntimeResourceServices
+{
+    IRuntimeResourceRegistration Register(string kind, Func<bool, RuntimeResourceResult> restore);
+    IRuntimeResourceGroup CreateGroup();
 }
 
 public interface IScriptResourceOperations
@@ -455,17 +507,65 @@ public static class RuntimeExecutionContext
 internal sealed class RuntimeResourceLedger(RuntimeServiceRegistry services)
 {
     private readonly ManagedLifecycleAuthority _retirementAuthority = new();
+    private readonly Lock _gate = new();
     private readonly Dictionary<IRuntimeResourceProvider, int> _providers = [with(ReferenceEqualityComparer.Instance)];
+    private readonly HashSet<string> _extensionSources = [with(StringComparer.OrdinalIgnoreCase)];
+    private readonly List<RuntimeRetainedResource> _parked = [];
     private bool _failed;
 
-    internal bool HasCleanupFailure => _failed || _providers.Keys.Any(provider => provider.HasCleanupFailure);
+    private IRuntimeResourceProvider[] Providers { get { lock (_gate) return [.. _providers.Keys]; } }
+
+    internal bool HasOpenScopes { get { lock (_gate) return _providers.Values.Any(count => count != 0); } }
+
+    internal bool HasCleanupFailure => _failed || Providers.Any(provider => provider.HasCleanupFailure);
 
     internal ResourceScope CreateScope(string source, string owner, ulong lifecycleEpoch)
     {
-        IRuntimeResourceProvider? provider = null;
-        if (source.StartsWith("scripts4:", StringComparison.Ordinal)) services.TryGet(out provider);
+        services.TryGet<IRuntimeResourceProvider>(out var provider);
+        return new(this, provider, provider is null ? null : Open(provider, source, owner, lifecycleEpoch));
+    }
+
+    internal ResourceScope CreateExtensionScope(string source, string owner, ulong lifecycleEpoch) =>
+        new(this, source, owner, lifecycleEpoch);
+
+    private IRuntimeResourceScope Open(IRuntimeResourceProvider provider, string source, string owner, ulong lifecycleEpoch)
+    {
+        lock (_gate)
+        {
+            AdoptRetainedState(provider);
+            var scope = provider.CreateScope(source, owner, lifecycleEpoch);
+            _providers[provider] = _providers.GetValueOrDefault(provider) + 1;
+            return scope;
+        }
+    }
+
+    internal void ParkRetainedState()
+    {
+        services.TryGet<IRuntimeResourceProvider>(out var current);
+        lock (_gate)
+            foreach (var provider in _providers.Keys.ToArray())
+            {
+                if (ReferenceEquals(provider, current) || _providers[provider] != 0) continue;
+                if (provider is IRuntimePersistentResourceProvider retained)
+                {
+                    _parked.AddRange(retained.SnapshotRetainedResources());
+                    retained.DetachRetainedResources();
+                }
+                _providers.Remove(provider);
+            }
+    }
+
+    private void AdoptRetainedState(IRuntimeResourceProvider provider)
+    {
         if (provider is IRuntimePersistentResourceProvider persistent)
         {
+            if (_parked.Count != 0)
+            {
+                if (!persistent.TryAdoptRetainedResources([.. _parked]))
+                    throw new InvalidOperationException("Resource provider replacement could not safely transfer retained state.");
+                _parked.Clear();
+                _providers.TryAdd(provider, 0);
+            }
             foreach (var previous in _providers.Keys.ToArray())
             {
                 if (ReferenceEquals(previous, provider) || previous is not IRuntimePersistentResourceProvider retained)
@@ -478,9 +578,6 @@ internal sealed class RuntimeResourceLedger(RuntimeServiceRegistry services)
                 _providers.Remove(previous);
             }
         }
-        var scope = provider?.CreateScope(source, owner, lifecycleEpoch);
-        if (provider is not null) _providers[provider] = _providers.GetValueOrDefault(provider) + 1;
-        return new(this, provider, scope);
     }
 
     internal bool ReconcileRetainedSources(IReadOnlySet<string> activeSources)
@@ -488,14 +585,18 @@ internal sealed class RuntimeResourceLedger(RuntimeServiceRegistry services)
         using var authority = ManagedLifecycleAuthorityContext.Enter(_retirementAuthority);
         services.TryGet<IRuntimeResourceProvider>(out var current);
         bool complete = true;
-        var none = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var provider in _providers.Keys.ToArray())
+        HashSet<string> none = [with(StringComparer.OrdinalIgnoreCase)];
+        HashSet<string> sources = [with(activeSources, StringComparer.OrdinalIgnoreCase)];
+        lock (_gate)
+        {
+            sources.UnionWith(_extensionSources);
+            if (current is not null) AdoptRetainedState(current);
+        }
+        foreach (var provider in Providers)
         {
             if (provider is IRuntimePersistentResourceProvider retained)
-                complete &= retained.ReconcileRetainedSources(ReferenceEquals(provider, current) ? activeSources : none);
-            if (_providers[provider] == 0 && (provider is not IRuntimePersistentResourceProvider remaining ||
-                remaining.SnapshotRetainedResources().Count == 0))
-                _providers.Remove(provider);
+                complete &= retained.ReconcileRetainedSources(ReferenceEquals(provider, current) ? sources : none);
+            lock (_gate) Forget(provider);
         }
         return complete;
     }
@@ -503,12 +604,47 @@ internal sealed class RuntimeResourceLedger(RuntimeServiceRegistry services)
     internal void AdvanceFrame()
     {
         using var authority = ManagedLifecycleAuthorityContext.Enter(_retirementAuthority);
-        foreach (var provider in _providers.Keys.ToArray()) provider.AdvanceRetirement();
+        foreach (var provider in Providers) provider.AdvanceRetirement();
+    }
+
+    private void Forget(IRuntimeResourceProvider provider)
+    {
+        if (_providers.GetValueOrDefault(provider) == 0 && (provider is not IRuntimePersistentResourceProvider retained ||
+            retained.SnapshotRetainedResources().Count == 0))
+            _providers.Remove(provider);
     }
 
     internal sealed class ResourceScope(RuntimeResourceLedger ledger, IRuntimeResourceProvider? provider, IRuntimeResourceScope? scope)
     {
-        internal IScriptResourceScope Context => scope is null ? EmptyResourceScope.Instance : scope;
+        private readonly string? _source;
+        private readonly string _owner = "";
+        private readonly ulong _epoch;
+        private readonly IScriptResourceScope? _context;
+        private bool _retired;
+
+        internal ResourceScope(RuntimeResourceLedger ledger, string source, string owner, ulong epoch) : this(ledger, null, null)
+        {
+            (_source, _owner, _epoch) = (source, owner, epoch);
+            _context = new ExtensionResourceScope(this);
+        }
+
+        internal bool IsBound => scope is not null;
+
+        internal IRuntimeResourceScope? BindFor(ulong hash)
+        {
+            if (scope is not null || _source is null) return scope;
+            if (!ledger.HasTracker(hash, out var tracker)) return null;
+            lock (ledger._gate)
+            {
+                if (_retired || scope is not null) return scope;
+                scope = ledger.Open(tracker, _source, _owner, _epoch);
+                provider = tracker;
+                ledger._extensionSources.Add(_source);
+                return scope;
+            }
+        }
+
+        internal IScriptResourceScope Context => _context ?? scope ?? (IScriptResourceScope)EmptyResourceScope.Instance;
         private bool _released;
         internal bool IsCompleted
         {
@@ -519,25 +655,55 @@ internal sealed class RuntimeResourceLedger(RuntimeServiceRegistry services)
                 {
                     _released = true;
                     ledger._failed |= provider.HasCleanupFailure;
-                    int remaining = Math.Max(0, ledger._providers[provider] - 1);
-                    if (remaining == 0 && (provider is not IRuntimePersistentResourceProvider persistent ||
-                        persistent.SnapshotRetainedResources().Count == 0)) ledger._providers.Remove(provider);
-                    else ledger._providers[provider] = remaining;
+                    lock (ledger._gate)
+                    {
+                        ledger._providers[provider] = Math.Max(0, ledger._providers.GetValueOrDefault(provider) - 1);
+                        ledger.Forget(provider);
+                    }
                 }
                 return true;
             }
         }
         internal bool IsFailed => scope?.IsFailed ?? false;
         internal void RetireNativeResources() => scope?.CloseAdmission();
-        internal void Retire() => scope?.Retire();
+        internal void Retire()
+        {
+            lock (ledger._gate)
+            {
+                _retired = true;
+                if (_source is not null) ledger._extensionSources.Remove(_source);
+            }
+            scope?.Retire();
+        }
         internal void MarkFailed() { ledger._failed = true; scope?.MarkFailed(); }
+    }
+
+    private bool HasTracker(ulong hash, [NotNullWhen(true)] out IRuntimeResourceProvider? provider) =>
+        services.TryGet(out provider) && provider is IRuntimeNativeTracker tracker && tracker.Tracks(hash);
+
+    private sealed class ExtensionResourceScope(ResourceScope owner) : IScriptResourceScope, IScriptNativeTracking
+    {
+        public void TrackEntity(ScriptOwnedEntityKind kind, int handle) { }
+        public bool ForgetEntity(ScriptOwnedEntityKind kind, int handle) => false;
+        public NativeTracking Begin(ulong hash, IReadOnlyList<ulong> arguments, out RawNativeCallResult result)
+        {
+            result = default;
+            if (owner.BindFor(hash) is not { } scope || scope is not IScriptNativeTracking tracking) return NativeTracking.None;
+            using var active = ScriptResourceContext.Enter(scope);
+            return tracking.Begin(hash, arguments, out result);
+        }
+        public void Complete(ulong hash, RawNativeCallResult result)
+        {
+            if (owner.BindFor(hash) is not { } scope || scope is not IScriptNativeTracking tracking) return;
+            using var active = ScriptResourceContext.Enter(scope);
+            tracking.Complete(hash, result);
+        }
     }
 
     private sealed class EmptyResourceScope : IScriptResourceScope
     {
         internal static readonly EmptyResourceScope Instance = new();
-        public void TrackEntity(ScriptOwnedEntityKind kind, int handle) =>
-            throw new InvalidOperationException("Resource lifetime provider is unavailable.");
+        public void TrackEntity(ScriptOwnedEntityKind kind, int handle) { }
         public bool ForgetEntity(ScriptOwnedEntityKind kind, int handle) => false;
     }
 }

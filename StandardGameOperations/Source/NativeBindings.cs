@@ -1,6 +1,4 @@
 using System.Numerics;
-using System.Runtime.InteropServices;
-using CommunityScriptHookVDotNetCore.Source;
 using Alloc8orStandardNatives.Source;
 
 namespace StandardGameOperations.Source;
@@ -12,20 +10,16 @@ internal sealed class NativeBindings
     private readonly ulong _getLastDamageBone;
     private readonly ulong _getAmmoInClip;
     private readonly ulong _getNearbyPeds;
+    private readonly ulong _getShapeTestResult;
     private readonly IStandardNatives _natives;
-    private readonly IManualNativeInvoker _manual;
-    private readonly INativeSequence _sequence;
 
     internal NativeBindings(
         IStandardNatives natives,
-        IKnownNativeInvoker known,
-        IManualNativeInvoker manual, INativeSequence sequence)
+        IKnownNativeInvoker known)
     {
         ArgumentNullException.ThrowIfNull(natives);
         _known = known ?? throw new ArgumentNullException(nameof(known));
         _natives = natives;
-        _manual = manual ?? throw new ArgumentNullException(nameof(manual));
-        _sequence = sequence ?? throw new ArgumentNullException(nameof(sequence));
         _getLastImpact = ResolveCallable(
             natives.Catalog,
             _known,
@@ -42,6 +36,10 @@ internal sealed class NativeBindings
             natives.Catalog,
             _known,
             "GET_PED_NEARBY_PEDS");
+        _getShapeTestResult = ResolveCallable(
+            natives.Catalog,
+            _known,
+            "GET_SHAPE_TEST_RESULT");
     }
 
     internal static void ApplyPedHealthDamage(Ped victim, int damageAmount) =>
@@ -170,6 +168,37 @@ internal sealed class NativeBindings
         return [.. result];
     }
 
+
+    internal bool TryProbe(Vector3 start, Vector3 end, int flags, int ignoredEntity, out int entity, out Vector3 position)
+    {
+        return Probe(start, end, flags, ignoredEntity, out entity, out position) && entity != 0 && IsFinite(position);
+    }
+
+    internal bool IsBlocked(Vector3 start, Vector3 end, int flags) => Probe(start, end, flags, 0, out _, out _);
+
+    private bool Probe(Vector3 start, Vector3 end, int flags, int ignoredEntity, out int entity, out Vector3 position)
+    {
+        entity = 0;
+        position = default;
+        int probe = StandardNatives.START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(
+            start.X, start.Y, start.Z, end.X, end.Y, end.Z, flags, new(ignoredEntity), 7);
+        if (probe == 0) return false;
+        KnownNativeOutput hit = new(NativeAbiType.Boolean32Pointer);
+        KnownNativeOutput found = new(NativeAbiType.EntityPointer);
+        KnownNativeVector3Output place = new();
+        int state = _known.Invoke(_getShapeTestResult,
+        [
+            KnownNativeArgument.Int32(probe),
+            KnownNativeArgument.Output(hit),
+            KnownNativeArgument.Vector3Output(place),
+            KnownNativeArgument.Vector3Output(new()),
+            KnownNativeArgument.Output(found)
+        ]).AsInt32();
+        if (state != 2 || hit.Value is not true) return false;
+        entity = found.Value is int handle ? handle : 0;
+        position = place.Value;
+        return true;
+    }
 
     internal bool TryGetSafePedPosition(Vector3 origin, bool onlyOnPavement,
         int flags, out Vector3 position)

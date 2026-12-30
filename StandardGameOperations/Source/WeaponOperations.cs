@@ -17,6 +17,8 @@ public interface IWeaponOperations
     bool IsWeaponInHand(Ped ped);
     bool TryGetCurrentMaximumRange(Ped ped, out float range);
     int GetDamageType(uint weaponHash);
+    bool FiresExplosives(Ped ped, uint weaponHash);
+    IDisposable DeclareExplosive(uint weaponHash, uint ammoType);
     bool TryGetTimeBetweenShots(uint weaponHash, out float seconds);
     bool TryGetDamage(
         uint weaponHash,
@@ -28,6 +30,30 @@ internal sealed class WeaponOperations(
     IEntityOperations entities,
     NativeBindings known) : IWeaponOperations
 {
+    private const int ExplosiveDamageType = 5;
+    private static readonly Dictionary<uint, uint> ExplosiveMagazines = new()
+    {
+        [Joaat("WEAPON_HEAVYSNIPER_MK2")] = Joaat("COMPONENT_HEAVYSNIPER_MK2_CLIP_EXPLOSIVE"),
+        [Joaat("WEAPON_PUMPSHOTGUN_MK2")] = Joaat("COMPONENT_PUMPSHOTGUN_MK2_CLIP_EXPLOSIVE")
+    };
+
+    private readonly Lock _explosiveGate = new();
+    private readonly List<ExplosiveDeclaration> _explosives = [];
+
+    private static uint Joaat(string name)
+    {
+        uint hash = 0;
+        foreach (char character in name)
+        {
+            hash += char.ToLowerInvariant(character);
+            hash += hash << 10;
+            hash ^= hash >> 6;
+        }
+        hash += hash << 3;
+        hash ^= hash >> 11;
+        return hash + (hash << 15);
+    }
+
     private readonly IEntityOperations _entities =
         entities ?? throw new ArgumentNullException(nameof(entities));
     private readonly NativeBindings _known =
@@ -152,6 +178,40 @@ internal sealed class WeaponOperations(
         weaponHash == 0
             ? 0
             : StandardNatives.GET_WEAPON_DAMAGE_TYPE(weaponHash);
+
+    public bool FiresExplosives(Ped ped, uint weaponHash) =>
+        GetDamageType(weaponHash) == ExplosiveDamageType ||
+        ExplosiveMagazines.TryGetValue(weaponHash, out uint magazine) &&
+        IsComponentActive(ped, weaponHash, magazine) ||
+        IsDeclaredExplosive(ped, weaponHash);
+
+    public IDisposable DeclareExplosive(uint weaponHash, uint ammoType)
+    {
+        ExplosiveDeclaration declaration = new(this, weaponHash, ammoType);
+        lock (_explosiveGate) _explosives.Add(declaration);
+        return declaration;
+    }
+
+    private bool IsDeclaredExplosive(Ped ped, uint weaponHash)
+    {
+        lock (_explosiveGate)
+        {
+            if (!_explosives.Exists(known => known.WeaponHash == weaponHash)) return false;
+            uint ammoType = GetAmmoType(ped, weaponHash);
+            return _explosives.Exists(known => known.WeaponHash == weaponHash && known.AmmoType == ammoType);
+        }
+    }
+
+    private sealed class ExplosiveDeclaration(WeaponOperations owner, uint weaponHash, uint ammoType) : IDisposable
+    {
+        public uint WeaponHash { get; } = weaponHash;
+        public uint AmmoType { get; } = ammoType;
+
+        public void Dispose()
+        {
+            lock (owner._explosiveGate) owner._explosives.Remove(this);
+        }
+    }
 
     public bool TryGetTimeBetweenShots(
         uint weaponHash,

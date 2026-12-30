@@ -10,10 +10,14 @@
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <functional>
 #include <iterator>
+#include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -31,27 +35,13 @@ namespace
         if (!CEventGenerator::Configuration::HostAvailable()) throw ScanCancelled{};
     }
 
-    constexpr std::array<PatternByte, 19> PedEventPattern{
-        0x83, 0xBF, -1, -1, 0x00, 0x00, -1, 0x75, -1,
-        0x48, 0x8B, 0xCF, 0xE8, -1, -1, -1, -1, 0x83, 0xBF
-    };
+    using CEventGenerator::GameEdition;
+    using CEventGenerator::Configuration::EventLayout;
+    using CEventGenerator::Configuration::LayoutRole;
+    using CEventGenerator::Configuration::Signature;
 
-    constexpr std::array<PatternByte, 16> GlobalEventPattern{
-        0x81, 0xBF, -1, -1, 0x00, 0x00, -1, -1,
-        0x00, 0x00, 0x75, -1, 0x48, 0x8B, 0xCF, 0xE8
-    };
-
-    constexpr std::array<PatternByte, 9> DamageEventPattern{
-        0x21, 0x4D, 0xD8, 0x21, 0x4D, 0xDC, 0x41, 0x8B, 0xD8
-    };
-
-    constexpr std::array<PatternByte, 6> DamageProcessPatternCurrent{
-        0x41, 0x8A, 0x40, 0x08, 0x84, 0xC1
-    };
-
-    constexpr std::array<PatternByte, 7> DamageProcessPatternLegacy{
-        0x41, 0x80, 0x60, 0x09, 0xFC, 0x24, 0x40
-    };
+    constexpr std::uint8_t EventTypeSlot = 0x48;
+    EventLayout Layout;
 
     constexpr std::array<PatternByte, 8> EnhancedCEventCountPattern{
         0x8B, 0xAD, -1, -1, -1, -1, 0x80, 0x3D
@@ -59,11 +49,6 @@ namespace
 
     constexpr std::array<PatternByte, 4> EnhancedCEventStackPattern{
         0x48, 0x8B, 0x9C, 0xC8
-    };
-
-    constexpr std::array<PatternByte, 20> EnhancedEventTypePattern{
-        0x80, 0xBF, -1, -1, -1, -1, -1, 0x75, -1, 0x48,
-        0x8B, 0x07, 0x48, 0x89, 0xF9, 0x48, 0x89, 0xDA, 0xFF, 0x50
     };
 
     constexpr std::array<PatternByte, 14> ShvdnSwitch2NmVtablePattern{
@@ -166,7 +151,7 @@ namespace
                 nt.FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER) >
                 nt.OptionalHeader.SizeOfHeaders)
             return {};
-        return {base, nt.OptionalHeader.SizeOfImage};
+        return {.Base = base, .Size = nt.OptionalHeader.SizeOfImage};
     }
 
     [[nodiscard]] std::vector<const std::byte*> FindAll(
@@ -237,7 +222,7 @@ namespace
             const std::size_t size = std::min<std::size_t>(
                 section.Misc.VirtualSize,
                 image.Size - section.VirtualAddress);
-            return {image.Base + section.VirtualAddress, size};
+            return {.Base = image.Base + section.VirtualAddress, .Size = size};
         }
         return {};
     }
@@ -309,8 +294,8 @@ namespace
                         reinterpret_cast<const std::byte*>(address))
                     ranges.back().Size += end - address;
                 else
-                    ranges.push_back({reinterpret_cast<const std::byte*>(address),
-                        end - address});
+                    ranges.push_back({.Base = reinterpret_cast<const std::byte*>(address),
+                        .Size = end - address});
             }
             address = end;
         }
@@ -352,7 +337,7 @@ namespace
                 const auto first = std::max(start, pageStart);
                 const auto last = std::min(end, pageStart + page.Size);
                 if (first < last)
-                    ranges.push_back({reinterpret_cast<const std::byte*>(first), last - first});
+                    ranges.push_back({.Base = reinterpret_cast<const std::byte*>(first), .Size = last - first});
             }
         }
         std::ranges::sort(ranges, {}, &ImageView::Base);
@@ -419,7 +404,7 @@ namespace
             const std::size_t size = std::min<std::size_t>(
                 requested, image.Size - section.VirtualAddress);
             if (size == 0) continue;
-            const ImageView view{image.Base + section.VirtualAddress, size};
+            const ImageView view{.Base = image.Base + section.VirtualAddress, .Size = size};
             if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 &&
                 diagnostics.EnhancedExecutableSectionCount <
                     diagnostics.EnhancedExecutableSections.size())
@@ -515,7 +500,7 @@ namespace
             return {};
         }
 
-        return {function->BeginAddress, function->EndAddress};
+        return {.BeginRva = function->BeginAddress, .EndRva = function->EndAddress};
     }
 
 
@@ -585,8 +570,8 @@ namespace
             return {};
         }
         cursor += 4u + immediate;
-        return {cursor, static_cast<std::uint8_t>(base + ((rex & 1u) ? 8u : 0u)),
-            opcode == 0x81u};
+        return {.Length = cursor, .GroupRegister = static_cast<std::uint8_t>(base + ((rex & 1u) ? 8u : 0u)),
+            .WideImmediate = opcode == 0x81u};
     }
 
     [[nodiscard]] bool IsEnhancedGroupTransfer(
@@ -772,7 +757,7 @@ namespace
                         if (const std::byte* target =
                             ResolveEnhancedCallableTarget(image, call))
                         {
-                            return {target, transfer, call, pointer};
+                            return {.Callee = target, .Transfer = transfer, .Callsite = call, .Indirect = pointer};
                         }
                     }
                 }
@@ -832,10 +817,10 @@ namespace
                     });
                 if (!duplicate)
                 {
-                    result.push_back({entry, resolution.Callee,
-                        range.Base + offset, resolution.Transfer, resolution.Callsite,
-                        decoded.GroupRegister, decoded.WideImmediate,
-                        resolution.Indirect});
+                    result.push_back({.Entry = entry, .Callee = resolution.Callee,
+                        .Comparison = range.Base + offset, .Transfer = resolution.Transfer, .Callsite = resolution.Callsite,
+                        .GroupRegister = decoded.GroupRegister, .WideImmediate = decoded.WideImmediate,
+                        .Indirect = resolution.Indirect});
                     if (result.size() > maximum)
                     {
                         return result;
@@ -1157,7 +1142,7 @@ namespace
                     trace.RdxWriteOffset = static_cast<std::uint32_t>(cursor);
                 }
             };
-            const auto invalidate = [&]()
+            const auto invalidate = [&]
             {
                 trace.RcxState = trace.RdxState = 0u;
                 trace.RcxWriteOffset = trace.RdxWriteOffset = UINT32_MAX;
@@ -1475,8 +1460,8 @@ namespace
                 else
                 {
                     IncomingCfgRegisterState accumulated{
-                        result.RcxMask, result.RdxMask,
-                        result.RcxWriteOffset, result.RdxWriteOffset};
+                        .RcxMask = result.RcxMask, .RdxMask = result.RdxMask,
+                        .RcxWriteOffset = result.RcxWriteOffset, .RdxWriteOffset = result.RdxWriteOffset};
                     merge(accumulated, state);
                     result.RcxMask = accumulated.RcxMask;
                     result.RdxMask = accumulated.RdxMask;
@@ -1614,7 +1599,7 @@ namespace
                 state.RcxWriteOffset = state.RdxWriteOffset =
                     static_cast<std::uint32_t>(offset);
             }
-            enqueue(offset + length, state);
+            enqueue(static_cast<std::size_t>(offset) + length, state);
         }
         if (!pending.empty()) ++result.UnknownExits;
         return result;
@@ -1629,7 +1614,7 @@ namespace
         {
             return;
         }
-        const std::uintptr_t base =
+        const auto base =
             reinterpret_cast<std::uintptr_t>(image.Base);
         const std::uintptr_t limit = base + image.Size;
         if (limit < base)
@@ -1655,7 +1640,7 @@ namespace
             {
                 break;
             }
-            const std::uintptr_t regionBase =
+            const auto regionBase =
                 reinterpret_cast<std::uintptr_t>(info.BaseAddress);
             const std::uintptr_t regionLimit = regionBase + info.RegionSize;
             if (regionLimit <= address || regionLimit < regionBase)
@@ -1891,7 +1876,7 @@ namespace
                     groups.push_back({candidate.Callee, function});
                     found = groups.end() - 1;
                 }
-                const std::size_t index = static_cast<std::size_t>(
+                const auto index = static_cast<std::size_t>(
                     found - groups.begin());
                 if (kind == 1u)
                 {
@@ -1992,7 +1977,7 @@ namespace
             }
             for (std::uint32_t kind : {1u, 2u})
             {
-                const auto found = std::find_if(receivers.begin(), receivers.end(),
+                const auto found = std::ranges::find_if(receivers,
                     [&](const ReceiverEvidence& receiver)
                     {
                         return receiver.GroupIndex == index &&
@@ -2020,7 +2005,7 @@ namespace
         for (std::size_t index = 0; index < selected.Entries.size(); ++index)
         {
             const auto& source = index == 2 ? global : ped;
-            const auto match = std::find_if(source.begin(), source.end(),
+            const auto match = std::ranges::find_if(source,
                 [&](const EnhancedReceiverCandidate& item)
                 {
                     return item.Entry == selected.Entries[index] &&
@@ -2328,7 +2313,7 @@ namespace
             {
                 return;
             }
-            owners.push_back({rva, kind});
+            owners.push_back({.Rva = rva, .Kind = kind});
         };
         addOwner(anchors.CEventCountFunctionRva, 5u);
         addOwner(anchors.EventTypeFunctionRva, 6u);
@@ -2499,7 +2484,7 @@ namespace
                             recentInstructions.end(), recentInstructions.begin());
                         --recentCount;
                     }
-                    recentInstructions[recentCount++] = {cursor, decoded};
+                    recentInstructions[recentCount++] = {.Rva = cursor, .Instruction = decoded};
                 }
                 cursor += length;
             }
@@ -2644,9 +2629,9 @@ namespace
         {
             return {};
         }
-        const std::uintptr_t pageBegin =
+        const auto pageBegin =
             reinterpret_cast<std::uintptr_t>(page.BaseAddress);
-        const std::uintptr_t current =
+        const auto current =
             reinterpret_cast<std::uintptr_t>(address);
         if (current < pageBegin || current - pageBegin >= page.RegionSize)
         {
@@ -2695,7 +2680,7 @@ namespace
         {
             return {};
         }
-        return {{target, end}, decodedCount};
+        return {.Region = {.BeginRva = target, .EndRva = end}, .Instructions = decodedCount};
     }
 
     void TraceEnhancedControlFlow(ImageView image, std::uint32_t suspect,
@@ -2732,12 +2717,12 @@ namespace
         visited.reserve(instructionLimit);
         std::vector<RuntimeFunctionView> regions{origin};
         std::vector<RuntimeFunctionView> provisionalRegions;
-        std::vector<PendingBlock> pending{{origin.BeginRva, 0u}};
+        std::vector<PendingBlock> pending{{.Rva = origin.BeginRva, .CrossDepth = 0u}};
         result.AcceptedFunctionRegions = 1u;
 
         const auto resolveRegion = [&](std::uint32_t rva) -> RuntimeFunctionView
         {
-            const auto it = std::find_if(regions.begin(), regions.end(),
+            const auto it = std::ranges::find_if(regions,
                 [rva](const RuntimeFunctionView& region)
                 {
                     return rva >= region.BeginRva && rva < region.EndRva;
@@ -2860,8 +2845,8 @@ namespace
                             }
                             if (!visited.contains(rva))
                             {
-                                pending.push_back({rva,
-                                    depth + (external ? 1u : 0u)});
+                                pending.push_back({.Rva = rva,
+                                    .CrossDepth = depth + (external ? 1u : 0u)});
                             }
                             if (external)
                             {
@@ -3285,7 +3270,7 @@ namespace
             std::uint32_t reg = 0xFFFFFFFFu, std::int32_t displacement = 0,
             std::uintptr_t absolute = 0u)
         {
-            definition = {kind, rva, reg, displacement, absolute};
+            definition = {.Kind = kind, .InstructionRva = rva, .SourceRegister = reg, .Displacement = displacement, .Absolute = absolute};
         };
         const auto reg = GeneralRegister(instruction.modrm_reg,
             instruction.rex_r != 0u);
@@ -3568,7 +3553,7 @@ namespace
             std::int32_t displacement = 0,
             std::uintptr_t absolute = 0u)
         {
-            definition = {kind, rva, source, displacement, absolute};
+            definition = {.Kind = kind, .InstructionRva = rva, .SourceRegister = source, .Displacement = displacement, .Absolute = absolute};
         };
         const auto reg = GeneralRegister(instruction.modrm_reg,
             instruction.rex_r != 0u);
@@ -4035,7 +4020,7 @@ namespace
             const auto slot = static_cast<std::uint32_t>(absolute - base);
             const auto section = FindImageSection(image, slot);
             if (section.End < slot ||
-                section.End - slot < sizeof(std::uintptr_t) ||
+                static_cast<std::size_t>(section.End) - slot < sizeof(std::uintptr_t) ||
                 (section.Characteristics & IMAGE_SCN_MEM_WRITE) != 0u)
             {
                 return false;
@@ -4117,8 +4102,8 @@ namespace
             RuntimeFunctionView Range{};
             bool Provisional{};
         };
-        std::vector<EntryRegion> regions{{rootRegion, false}};
-        std::vector<EntryState> pending{{rootRegion.BeginRva, 0u, 0u, 0u}};
+        std::vector<EntryRegion> regions{{.Range = rootRegion, .Provisional = false}};
+        std::vector<EntryState> pending{{.Rva = rootRegion.BeginRva, .Definition = 0u, .RegionIndex = 0u, .Depth = 0u}};
         struct VisitKey final
         {
             std::uint32_t Rva{};
@@ -4301,7 +4286,7 @@ namespace
             if (index == regions.size())
             {
                 index = regions.size();
-                regions.push_back({destination, provisional});
+                regions.push_back({.Range = destination, .Provisional = provisional});
                 evidence.EntryAcceptedRegions =
                     static_cast<std::uint32_t>(regions.size());
                 evidence.EntryProvisionalRegions += provisional ? 1u : 0u;
@@ -4334,11 +4319,11 @@ namespace
                 }
                 continue;
             }
-            const VisitKey key{state.Rva, state.PreviousRva,
-                state.Definition, state.RegionIndex, state.Rax,
-                state.Rdi, state.Rbx, state.RaxBase,
-                state.RaxBaseParent, state.RaxBaseGrandparent,
-                state.RdiBase, state.RbxBase, state.Rsi, state.Rdx};
+            const VisitKey key{.Rva = state.Rva, .PreviousRva = state.PreviousRva,
+                .Definition = state.Definition, .Region = state.RegionIndex, .Rax = state.Rax,
+                .Rdi = state.Rdi, .Rbx = state.Rbx, .RaxBase = state.RaxBase,
+                .RaxBaseParent = state.RaxBaseParent, .RaxBaseGrandparent = state.RaxBaseGrandparent,
+                .RdiBase = state.RdiBase, .RbxBase = state.RbxBase, .Rsi = state.Rsi, .Rdx = state.Rdx};
             const auto [it, inserted] = bestDepth.try_emplace(key, state.Depth);
             if (!inserted)
             {
@@ -4494,7 +4479,7 @@ namespace
                  (instruction.modrm_reg == 2u ||
                   instruction.modrm_reg == 3u)))
             {
-                state.Rdx = {7u, state.Rva};
+                state.Rdx = {.Kind = 7u, .InstructionRva = state.Rva};
             }
             else
             {
@@ -4710,14 +4695,14 @@ namespace
                     if (state.Rax.InstructionRva < image.Size)
                     {
                         std::array<std::uint8_t, 15> definitionBytes{};
-                        const auto available = CaptureReadableBytes(
+                        const auto definitionAvailable = CaptureReadableBytes(
                             image, state.Rax.InstructionRva, definitionBytes);
                         hde64s definitionInstruction{};
-                        const auto definitionLength = available == 0u ? 0u :
+                        const auto definitionLength = definitionAvailable == 0u ? 0u :
                             hde64_disasm(definitionBytes.data(),
                                 &definitionInstruction);
                         if (definitionLength != 0u &&
-                            definitionLength <= available &&
+                            definitionLength <= definitionAvailable &&
                             (definitionInstruction.flags & F_ERROR) == 0u)
                         {
                             sample.RaxDefinitionOpcode = definitionInstruction.opcode;
@@ -4958,7 +4943,7 @@ namespace
         {
             return;
         }
-        const std::uint32_t sharedRva = static_cast<std::uint32_t>(
+        const auto sharedRva = static_cast<std::uint32_t>(
             selected.Callee - image.Base);
         struct RankedEvidence final
         {
@@ -5054,7 +5039,7 @@ namespace
                         evidence.BaseRegister = decoded.modrm_rm |
                             (decoded.rex_b ? 8u : 0u);
                     }
-                    collected.push_back({evidence, priority});
+                    collected.push_back({.Data = evidence, .Priority = priority});
                 }
                 cursor += length;
             }
@@ -5198,15 +5183,15 @@ namespace
 
     [[nodiscard]] void* FindLegacyDamageProcess(ImageView image)
     {
-        const auto current = FindAllExecutable(image, DamageProcessPatternCurrent, 2);
-        const auto legacy = FindAllExecutable(image, DamageProcessPatternLegacy, 2);
+        const auto current = FindAllExecutable(image, Layout[LayoutRole::DamageProcess].Bytes, 2);
+        const auto legacy = FindAllExecutable(image, Layout[LayoutRole::DamageProcessOlder].Bytes, 2);
         if (current.size() == 1 && legacy.empty())
         {
-            return ResolveLegacyEntry(image, current[0], 0x56);
+            return ResolveLegacyEntry(image, current[0], Layout[LayoutRole::DamageProcess].Entry);
         }
         if (legacy.size() == 1 && current.empty())
         {
-            return ResolveLegacyEntry(image, legacy[0], 0x5D);
+            return ResolveLegacyEntry(image, legacy[0], Layout[LayoutRole::DamageProcessOlder].Entry);
         }
         return nullptr;
     }
@@ -5252,15 +5237,44 @@ namespace
         return HIWORD(fixed->dwFileVersionLS);
     }
 
-    [[nodiscard]] CEventGenerator::EventLocatorResult LocateLegacy(
+    [[nodiscard]] void** FindLegacyGunTaskSlot(ImageView image, std::uint32_t gameBuild)
+    {
+        constexpr std::array<PatternByte, 21> constructor{
+            0x48, 0x89, 0x44, 0x24, 0x20, 0xE8, -1, -1, -1, -1,
+            0x48, 0x8D, 0x05, -1, -1, -1, -1, 0x48, 0x8D, 0x8B, 0x20};
+        constexpr std::size_t displacementOffset = 13;
+        constexpr std::size_t nextInstruction = 17;
+        constexpr std::size_t processStatesIndex = 14;
+        const std::byte* table{};
+        for (const auto* match : FindAllExecutable(image, constructor, 16))
+        {
+            if (!Contains(image, match, constructor.size() + 1) ||
+                std::to_integer<std::uint8_t>(match[constructor.size()]) != 0x01) continue;
+            const auto* candidate = match + nextInstruction + ReadInt32(match + displacementOffset);
+            if (table != nullptr && table != candidate) return nullptr;
+            table = candidate;
+        }
+        const std::size_t index = processStatesIndex + (gameBuild >= 2802 ? 6u : 0u);
+        const auto* slot = table == nullptr ? nullptr : table + index * sizeof(void*);
+        if (slot == nullptr || !Contains(image, slot, sizeof(void*)) ||
+            reinterpret_cast<std::uintptr_t>(slot) % sizeof(void*) != 0) return nullptr;
+        const std::byte* target{};
+        SIZE_T read{};
+        if (!ReadProcessMemory(GetCurrentProcess(), slot, &target, sizeof(target), &read) ||
+            read != sizeof(target) || !Contains(image, target, 1) ||
+            !IsExecutableImageAddress(image, static_cast<std::uint32_t>(target - image.Base))) return nullptr;
+        return reinterpret_cast<void**>(const_cast<std::byte*>(slot));
+    }
+
+    void LocateLegacy(
         ImageView image,
-        CEventGenerator::EventLocatorResult result)
+        CEventGenerator::EventLocatorResult& result)
     {
         using namespace CEventGenerator;
 
-        const auto pedMatches = FindAllExecutable(image, PedEventPattern, 4);
-        const auto globalMatches = FindAllExecutable(image, GlobalEventPattern, 2);
-        const auto damageMatches = FindAllExecutable(image, DamageEventPattern, 2);
+        const auto pedMatches = FindAllExecutable(image, Layout[LayoutRole::Ped].Bytes, 4);
+        const auto globalMatches = FindAllExecutable(image, Layout[LayoutRole::Global].Bytes, 2);
+        const auto damageMatches = FindAllExecutable(image, Layout[LayoutRole::Damage].Bytes, 2);
         result.Diagnostics.PedMatchCount =
             static_cast<std::uint32_t>(pedMatches.size());
         result.Diagnostics.GlobalMatchCount =
@@ -5271,24 +5285,25 @@ namespace
         if (pedMatches.size() != 2)
         {
             result.Diagnostics.Failure = LocatorFailure::PedMatchCount;
-            return result;
+            return;
         }
         if (globalMatches.size() != 1)
         {
             result.Diagnostics.Failure = LocatorFailure::GlobalMatchCount;
-            return result;
+            return;
         }
         if (damageMatches.size() != 1)
         {
             result.Diagnostics.Failure = LocatorFailure::DamageMatchCount;
-            return result;
+            return;
         }
 
-        result.Targets.Functions[0] = ResolveLegacyEntry(image, pedMatches[0], 0x36);
-        result.Targets.Functions[1] = ResolveLegacyEntry(image, pedMatches[1], 0x36);
-        result.Targets.Functions[2] = ResolveLegacyEntry(image, globalMatches[0], 0x36);
-        result.Targets.DamageFunction = ResolveLegacyEntry(image, damageMatches[0], 0x1F);
+        result.Targets.Functions[0] = ResolveLegacyEntry(image, pedMatches[0], Layout[LayoutRole::Ped].Entry);
+        result.Targets.Functions[1] = ResolveLegacyEntry(image, pedMatches[1], Layout[LayoutRole::Ped].Entry);
+        result.Targets.Functions[2] = ResolveLegacyEntry(image, globalMatches[0], Layout[LayoutRole::Global].Entry);
+        result.Targets.DamageFunction = ResolveLegacyEntry(image, damageMatches[0], Layout[LayoutRole::Damage].Entry);
         result.Targets.DamageProcessFunction = FindLegacyDamageProcess(image);
+        result.Targets.GunTaskSlot = FindLegacyGunTaskSlot(image, result.Targets.GameBuild);
         const std::uint32_t legacySlotShift =
             result.Targets.GameBuild >= 2802 ? 6u : 0u;
         result.Targets.EventIdVFuncOffset =
@@ -5310,7 +5325,7 @@ namespace
             result.Targets.DamageFunction == result.Targets.Functions[2])
         {
             result.Diagnostics.Failure = LocatorFailure::TargetInvalid;
-            return result;
+            return;
         }
 
         if (result.Targets.DamageProcessFunction == result.Targets.DamageFunction ||
@@ -5323,7 +5338,6 @@ namespace
 
         result.Diagnostics.Failure = LocatorFailure::None;
         result.State = Status::Ready;
-        return result;
     }
 
     [[nodiscard]] const std::byte* ResolveFiveMReceiverEntry(
@@ -5336,7 +5350,7 @@ namespace
         {
             return nullptr;
         }
-        const std::size_t rva = static_cast<std::size_t>(match - image.Base);
+        const auto rva = static_cast<std::size_t>(match - image.Base);
         if (rva < entryBackOffset)
         {
             return nullptr;
@@ -5366,14 +5380,135 @@ namespace
         return entry;
     }
 
+    [[nodiscard]] std::span<const LayoutRole> RequiredRoles(GameEdition edition) noexcept
+    {
+        static constexpr std::array Roles{
+            LayoutRole::Ped, LayoutRole::Global, LayoutRole::Damage, LayoutRole::EventType};
+        return std::span(Roles).first(edition == GameEdition::Enhanced ? 4 : 3);
+    }
+
+    [[nodiscard]] constexpr std::size_t ExpectedMatches(LayoutRole role) noexcept
+    {
+        return role == LayoutRole::Ped ? 2 : 1;
+    }
+
+    [[nodiscard]] bool SignatureUsable(ImageView image, GameEdition edition, LayoutRole role,
+        const Signature& signature)
+    {
+        const auto expected = ExpectedMatches(role);
+        const auto matches = FindAllExecutable(image, signature.Bytes, expected + 1);
+        if (matches.size() != expected) return false;
+        if (role == LayoutRole::EventType)
+        {
+            const auto* slot = matches.front() + signature.Bytes.size();
+            return Contains(image, slot, 1) && ResolveRuntimeFunction(image, matches.front()) &&
+                ByteAt(slot) == EventTypeSlot;
+        }
+        std::vector<const void*> entries;
+        for (const auto* match : matches)
+        {
+            const void* entry = edition == GameEdition::Enhanced
+                ? ResolveFiveMReceiverEntry(image, match, signature.Entry, signature.Bytes.size())
+                : ResolveLegacyEntry(image, match, signature.Entry);
+            if (!entry || std::ranges::contains(entries, entry)) return false;
+            entries.push_back(entry);
+        }
+        return true;
+    }
+
+    [[nodiscard]] std::optional<Signature> RelaxSignature(ImageView image, GameEdition edition,
+        LayoutRole role, const Signature& source, std::span<const std::size_t> allowed = {})
+    {
+        constexpr std::size_t SearchLimit = 4096;
+        const auto size = source.Bytes.size();
+        std::vector<std::size_t> operands;
+        std::vector<std::uint8_t> bytes(size);
+        for (const bool front : {true, false})
+        {
+            std::vector<PatternByte> anchor = source.Bytes;
+            std::ranges::fill(front ? std::span(anchor).subspan(size / 2) : std::span(anchor).first(size / 2),
+                PatternByte{-1});
+            const auto matches = FindAllExecutable(image, anchor, SearchLimit + 1);
+            if (matches.size() > SearchLimit) continue;
+            for (const auto* match : matches)
+            {
+                if (!ReadImageBytes(image, reinterpret_cast<std::uintptr_t>(match), bytes.data(), size, true)) continue;
+                std::size_t different = 0, operand = 0;
+                for (std::size_t i = 0; i < size && different < 2; ++i)
+                    if (source.Bytes[i] >= 0 && bytes[i] != static_cast<std::uint8_t>(source.Bytes[i]))
+                    { ++different; operand = i; }
+                if (different == 1 && operand != 0 && !std::ranges::contains(operands, operand) &&
+                    (allowed.empty() || std::ranges::contains(allowed, operand)))
+                    operands.push_back(operand);
+            }
+        }
+        std::optional<Signature> found;
+        for (const auto operand : operands)
+        {
+            Signature relaxed = source;
+            relaxed.Bytes[operand] = -1;
+            if (!SignatureUsable(image, edition, role, relaxed)) continue;
+            if (found) return std::nullopt;
+            found = std::move(relaxed);
+        }
+        return found;
+    }
+
+    [[nodiscard]] std::optional<Signature> FindHiddenSignature(ImageView image, GameEdition edition,
+        LayoutRole role, const Signature& source)
+    {
+        const auto expected = ExpectedMatches(role);
+        const auto matches = FindAllExecutable(image, source.Bytes, expected + 1);
+        if (role != LayoutRole::EventType && matches.size() == expected)
+        {
+            Signature moved = source;
+            const auto function = ResolveRuntimeFunction(image, matches.front());
+            const auto rva = static_cast<std::uint32_t>(matches.front() - image.Base);
+            if (function && rva > function.BeginRva && rva - function.BeginRva <= 0x200u)
+            {
+                moved.Entry = rva - function.BeginRva;
+                if (SignatureUsable(image, edition, role, moved)) return moved;
+            }
+        }
+        return RelaxSignature(image, edition, role, source);
+    }
+
+    [[nodiscard]] bool SelectLayout(ImageView image, GameEdition edition)
+    {
+        const auto& builtIn = CEventGenerator::Configuration::BuiltInLayout();
+        const auto useBuiltIn = [&](LayoutRole role)
+        {
+            if (SignatureUsable(image, edition, role, Layout[role])) return true;
+            if (Layout[role] == builtIn[role] || !SignatureUsable(image, edition, role, builtIn[role])) return false;
+            Layout[role] = builtIn[role];
+            return true;
+        };
+        bool fallback = false;
+        for (const auto role : RequiredRoles(edition))
+        {
+            if (useBuiltIn(role) || edition != GameEdition::Legacy) continue;
+            const auto operands = role == LayoutRole::Damage
+                ? std::array<std::size_t, 2>{2, 5} : std::array<std::size_t, 2>{4, 5};
+            if (auto relaxed = RelaxSignature(image, edition, role, builtIn[role], operands))
+            {
+                Layout[role] = std::move(*relaxed);
+                fallback = true;
+            }
+        }
+        if (edition == GameEdition::Legacy)
+            for (const auto role : {LayoutRole::DamageProcess, LayoutRole::DamageProcessOlder})
+                static_cast<void>(useBuiltIn(role));
+        return fallback;
+    }
+
     [[nodiscard]] bool TryLocateEnhancedFiveMReceivers(
         ImageView image,
         CEventGenerator::EventLocatorResult& result)
     {
         using namespace CEventGenerator;
-        const auto ped = FindAllExecutable(image, PedEventPattern, 3);
-        const auto global = FindAllExecutable(image, GlobalEventPattern, 2);
-        const auto damage = FindAllExecutable(image, DamageEventPattern, 2);
+        const auto ped = FindAllExecutable(image, Layout[LayoutRole::Ped].Bytes, 3);
+        const auto global = FindAllExecutable(image, Layout[LayoutRole::Global].Bytes, 2);
+        const auto damage = FindAllExecutable(image, Layout[LayoutRole::Damage].Bytes, 2);
         auto& diagnostic = result.Diagnostics;
         diagnostic.FiveMPedSignatureCount =
             static_cast<std::uint32_t>(ped.size());
@@ -5387,18 +5522,20 @@ namespace
             return false;
         }
 
-        constexpr std::size_t EventEntryBackOffset = 0x36;
-        constexpr std::size_t DamageEntryBackOffset = 0x1F;
+        const auto& pedLayout = Layout[LayoutRole::Ped];
+        const auto& globalLayout = Layout[LayoutRole::Global];
+        const auto& damageLayout = Layout[LayoutRole::Damage];
+        const auto& typePattern = Layout[LayoutRole::EventType].Bytes;
         std::array<const std::byte*, 3> functions{
-            ResolveFiveMReceiverEntry(image, ped[0], EventEntryBackOffset,
-                PedEventPattern.size()),
-            ResolveFiveMReceiverEntry(image, ped[1], EventEntryBackOffset,
-                PedEventPattern.size()),
-            ResolveFiveMReceiverEntry(image, global[0], EventEntryBackOffset,
-                GlobalEventPattern.size())
+            ResolveFiveMReceiverEntry(image, ped[0], pedLayout.Entry,
+                pedLayout.Bytes.size()),
+            ResolveFiveMReceiverEntry(image, ped[1], pedLayout.Entry,
+                pedLayout.Bytes.size()),
+            ResolveFiveMReceiverEntry(image, global[0], globalLayout.Entry,
+                globalLayout.Bytes.size())
         };
         const std::byte* damageEntry = ResolveFiveMReceiverEntry(
-            image, damage[0], DamageEntryBackOffset, DamageEventPattern.size());
+            image, damage[0], damageLayout.Entry, damageLayout.Bytes.size());
         diagnostic.FiveMReceiverPathStatus = 2;
         if (std::ranges::any_of(functions,
                 [](const std::byte* function) { return function == nullptr; }) ||
@@ -5411,17 +5548,16 @@ namespace
             return false;
         }
 
-        constexpr std::uint32_t FiveMIdSlot = 0x48;
-        const auto typeAnchors = FindAllExecutable(image, EnhancedEventTypePattern, 2);
+        const auto typeAnchors = FindAllExecutable(image, typePattern, 2);
         diagnostic.EventTypeAnchorCount =
             static_cast<std::uint32_t>(typeAnchors.size());
         diagnostic.FiveMReceiverPathStatus = 3;
         if (typeAnchors.size() != 1 ||
             !Contains(image, typeAnchors[0] +
-                EnhancedEventTypePattern.size(), sizeof(std::uint8_t)) ||
+                typePattern.size(), sizeof(std::uint8_t)) ||
             !ResolveRuntimeFunction(image, typeAnchors[0]) ||
-            ByteAt(typeAnchors[0] + EnhancedEventTypePattern.size()) !=
-                FiveMIdSlot)
+            ByteAt(typeAnchors[0] + typePattern.size()) !=
+                EventTypeSlot)
         {
             return false;
         }
@@ -5433,28 +5569,28 @@ namespace
         }
         result.Targets.DamageFunction = const_cast<std::byte*>(damageEntry);
         result.Targets.DamageProcessFunction = nullptr;
-        result.Targets.EventIdVFuncOffset = FiveMIdSlot;
+        result.Targets.EventIdVFuncOffset = EventTypeSlot;
         result.Targets.EventArgumentsVFuncOffset = 0x60;
         result.Targets.EventEntityVFuncOffset = 0xF8;
         diagnostic.PedMatchCount = 2;
         diagnostic.GlobalMatchCount = 1;
         diagnostic.DamageMatchCount = 1;
-        diagnostic.EventTypeVFuncOffset = FiveMIdSlot;
+        diagnostic.EventTypeVFuncOffset = EventTypeSlot;
         diagnostic.FiveMReceiverPathStatus = 4;
         diagnostic.Failure = LocatorFailure::None;
         result.State = Status::Ready;
         return true;
     }
 
-    template<std::size_t N, std::size_t F>
+    template<std::size_t F>
     void AuditSplitSignature(ImageView image,
-        const std::array<PatternByte, N>& pattern,
+        std::span<const PatternByte> pattern,
         const std::array<std::size_t, F>& lengths,
         CEventGenerator::SplitSignatureDiagnostic& diagnostic)
     {
         constexpr std::size_t SearchLimit = 8192;
-        const std::span<const PatternByte> bytes(pattern);
-        const auto first = FindAllExecutable(image, bytes.first(lengths[0]), SearchLimit + 1);
+        if (std::ranges::fold_left(lengths, std::size_t{}, std::plus{}) != pattern.size()) return;
+        const auto first = FindAllExecutable(image, pattern.first(lengths[0]), SearchLimit + 1);
         diagnostic.FirstFragmentHits = static_cast<std::uint32_t>(first.size());
         diagnostic.Truncated = first.size() > SearchLimit ? 1u : 0u;
         const auto base = reinterpret_cast<std::uintptr_t>(image.Base);
@@ -5548,13 +5684,13 @@ namespace
         CEventGenerator::EventLocatorDiagnostics& diagnostics)
     {
         auto& audit = diagnostics.EnhancedSplitSignatures;
-        AuditSplitSignature(image, PedEventPattern,
+        AuditSplitSignature(image, Layout[LayoutRole::Ped].Bytes,
             std::array<std::size_t, 5>{7,2,3,5,2}, audit[0]);
-        AuditSplitSignature(image, GlobalEventPattern,
+        AuditSplitSignature(image, Layout[LayoutRole::Global].Bytes,
             std::array<std::size_t, 4>{10,2,3,1}, audit[1]);
-        AuditSplitSignature(image, DamageEventPattern,
+        AuditSplitSignature(image, Layout[LayoutRole::Damage].Bytes,
             std::array<std::size_t, 3>{3,3,3}, audit[2]);
-        AuditSplitSignature(image, EnhancedEventTypePattern,
+        AuditSplitSignature(image, Layout[LayoutRole::EventType].Bytes,
             std::array<std::size_t, 6>{7,2,3,3,3,2}, audit[3]);
     }
 
@@ -5738,18 +5874,19 @@ namespace
                         const auto size = std::min<std::size_t>(frame.Size(), 4096u);
                         std::vector<std::byte> code(size);
                         IncomingCfgTrace cfg{};
-                        if (callsite - frame.BeginRva < size && ReadImageBytes(image,
+                        const std::size_t callsiteOffset = static_cast<std::size_t>(callsite) - frame.BeginRva;
+                        if (callsiteOffset < size && ReadImageBytes(image,
                                 reinterpret_cast<std::uintptr_t>(image.Base + frame.BeginRva),
                                 code.data(), code.size(), true))
-                            cfg = TraceIncomingCallerGraph(code.data(), code.size(), callsite - frame.BeginRva);
+                            cfg = TraceIncomingCallerGraph(code.data(), code.size(), callsiteOffset);
                         else ++diagnostic.ConstructorCallerReadFailures;
                         if (cfg.Boundary)
                         {
                             ++diagnostic.ConstructorCallerCfgBoundaries;
                             callers.insert(frame.BeginRva);
                         }
-                        const ConstructorCallerEvidence evidence{entry, frame.BeginRva, callsite,
-                            frame.EndRva, boundary, cfg.Boundary != 0u, cfg.UnknownExits};
+                        const ConstructorCallerEvidence evidence{.ConstructorRva = entry, .CallerRva = frame.BeginRva, .CallsiteRva = callsite,
+                            .CallerEndRva = frame.EndRva, .LinearBoundary = boundary, .CfgBoundary = cfg.Boundary != 0u, .CfgUnknownExits = cfg.UnknownExits};
                         auto& samples = diagnostic.ConstructorCallers;
                         if (diagnostic.ConstructorCallerShown < samples.size())
                             samples[diagnostic.ConstructorCallerShown++] = evidence;
@@ -5999,7 +6136,7 @@ namespace
         const auto offset = static_cast<std::int64_t>(value.Offset) + delta;
         if (value.Origin != SemanticOrigin::Stack || offset < -0x10000 || offset > 0x10000)
             return {};
-        return {SemanticOrigin::Stack, static_cast<std::int32_t>(offset)};
+        return {.Origin = SemanticOrigin::Stack, .Offset = static_cast<std::int32_t>(offset)};
     }
 
     void SemanticTransfer(const hde64s& d, std::span<const std::uint8_t> bytes,
@@ -6025,7 +6162,7 @@ namespace
         { state[4] = OffsetStack(state[4], -8); return; }
         if (op >= 0x58u && op <= 0x5Fu)
         {
-            const auto dest = static_cast<unsigned>(op & 7u) + (d.rex_b ? 8u : 0u);
+            const auto dest = (op & 7u) + (d.rex_b ? 8u : 0u);
             state[4] = OffsetStack(state[4], 8);
             state[dest] = {};
             return;
@@ -6066,8 +6203,8 @@ namespace
                     if (source.Origin == Arg1) value.Origin = Table1;
                 }
                 if (op == 0x8Bu && !d.rex_w && !d.p_66 && source.Origin == Arg0 && *disp >= 0)
-                    value = {Field0, *disp};
-                if (op == 0x8Au && OffsetStack(source, *disp) == SemanticValue{Stack, 0x28})
+                    value = {.Origin = Field0, .Offset = *disp};
+                if (op == 0x8Au && OffsetStack(source, *disp) == SemanticValue{.Origin = Stack, .Offset = 0x28})
                     value.Origin = Fifth;
             }
             if (op == 0x8Au)
@@ -6131,8 +6268,8 @@ namespace
         if (op == 0x0Fu && d.opcode2 == 0xB6u && modrm)
         {
             const bool fromFifth = (directReg && (d.rex || rm < 4u) && state[rm].Origin == Fifth) ||
-                (base && disp && OffsetStack(state[*base], *disp) == SemanticValue{Stack, 0x28});
-            state[reg] = fromFifth && !d.p_66 ? SemanticValue{Fifth} : SemanticValue{};
+                (base && disp && OffsetStack(state[*base], *disp) == SemanticValue{.Origin = Stack, .Offset = 0x28});
+            state[reg] = fromFifth && !d.p_66 ? SemanticValue{.Origin = Fifth} : SemanticValue{};
             return;
         }
         if ((op == 0x69u || op == 0x6Bu || op == 0x63u ||
@@ -6149,9 +6286,9 @@ namespace
             return;
         }
         if (op >= 0xB8u && op <= 0xBFu)
-        { state[static_cast<unsigned>(op & 7u) + (d.rex_b ? 8u : 0u)] = {}; return; }
+        { state[static_cast<std::size_t>(op & 7u) + (d.rex_b ? 8u : 0u)] = {}; return; }
         if (op >= 0xB0u && op <= 0xB7u)
-        { invalidateByte(static_cast<unsigned>(op & 7u) + (d.rex_b ? 8u : 0u)); return; }
+        { invalidateByte((op & 7u) + (d.rex_b ? 8u : 0u)); return; }
         if ((op == 0xC6u || op == 0xC7u) && modrm && d.modrm_reg == 0u)
         {
             if (directReg)
@@ -6209,7 +6346,7 @@ namespace
             if (found == nodes.end())
             {
                 if (nodes.size() >= Limit) { evidence.BudgetExceeded = true; return false; }
-                nodes.emplace(rva, SemanticNode{state, 0});
+                nodes.emplace(rva, SemanticNode{.State = state, .Length = 0});
                 pending.push_back(rva);
             }
             else
@@ -6350,7 +6487,7 @@ namespace
                     (d.opcode == 0x8Au || d.opcode == 0x8Bu ||
                      (d.opcode == 0x0Fu && (d.opcode2 == 0xB6u || d.opcode2 == 0xBEu))))
                     ++evidence.HigherStackLoads;
-                if (stack == SemanticValue{Stack, 0x28} &&
+                if (stack == SemanticValue{.Origin = Stack, .Offset = 0x28} &&
                     (d.opcode == 0x8Au || (d.opcode == 0x0Fu &&
                      (d.opcode2 == 0xB6u || d.opcode2 == 0xBEu))))
                     evidence.ArgumentMask |= 16u;
@@ -6480,8 +6617,8 @@ namespace
         {
             if (range.Size > MaxBytes - d.SemanticSnapshotBytes)
             { ++d.SemanticSnapshotFailures; d.SemanticBudgetExceeded = true; continue; }
-            SemanticRange segment{static_cast<std::uint32_t>(range.Base - image.Base),
-                std::vector<std::uint8_t>(range.Size)};
+            SemanticRange segment{.Rva = static_cast<std::uint32_t>(range.Base - image.Base),
+                .Bytes = std::vector<std::uint8_t>(range.Size)};
             if (!ReadImageBytes(image, base + segment.Rva, segment.Bytes.data(), segment.Bytes.size(), true))
             { ++d.SemanticSnapshotFailures; continue; }
             d.SemanticSnapshotBytes += segment.Bytes.size();
@@ -6517,7 +6654,7 @@ namespace
         {
             if (!row.BeginAddress || row.BeginAddress >= row.EndAddress || row.EndAddress > image.Size)
             { ++d.SemanticInvalidEntries; continue; }
-            entries.push_back({row.BeginAddress, row.EndAddress});
+            entries.push_back({.BeginRva = row.BeginAddress, .EndRva = row.EndAddress});
         }
         std::ranges::sort(entries, [](const auto& a, const auto& b)
         { return a.BeginRva != b.BeginRva ? a.BeginRva < b.BeginRva : a.EndRva < b.EndRva; });
@@ -6948,8 +7085,8 @@ namespace
             d.FocusedCallers[role * 2 + 1] = targets[1];
             for (const auto callee : std::span(targets).first(2))
             {
-                const auto frame = ResolveRuntimeFunction(image, image.Base + callee);
-                if (frame.BeginRva != callee) receiverSemantics = false;
+                const auto calleeFrame = ResolveRuntimeFunction(image, image.Base + callee);
+                if (calleeFrame.BeginRva != callee) receiverSemantics = false;
             }
             const auto trace = TraceSemanticEndpoint(snapshot, frame, receiverBudget, constructors);
             receiverSemantics = receiverSemantics && FocusedComplete(trace) &&
@@ -7053,7 +7190,7 @@ namespace
             d.FocusedDamageDirectMask = e.ArgumentMask;
             if (trace.FirstCallRva == damageFrame.BeginRva + 0x31u &&
                 trace.FirstCallState[2].Origin == SemanticOrigin::Arg1 &&
-                trace.FirstCallState[1] == SemanticValue{SemanticOrigin::Stack, -0x58})
+                trace.FirstCallState[1] == SemanticValue{.Origin = SemanticOrigin::Stack, .Offset = -0x58})
                 d.FocusedDamageForwardMask = 2u;
             constexpr std::array<std::size_t, 6> offsets{0x31, 0x5C, 0x69, 0x71, 0x8F, 0xA3};
             std::array<std::uint32_t, offsets.size()> callees{};
@@ -7071,7 +7208,7 @@ namespace
             const auto lockAddress = ripTarget(bytes, damageFrame.BeginRva, 0x52u, 7u, 3u);
             const auto helperLockAddress = ripTarget(helperBytesB, helperB, 0x18u, 7u, 3u);
             const bool distinct = std::ranges::all_of(callees, [](auto rva) { return rva != 0; }) &&
-                [&]() { auto sorted = callees; std::ranges::sort(sorted);
+                [&] { std::array<std::uint32_t, offsets.size()> sorted = callees; std::ranges::sort(sorted);
                     return std::ranges::adjacent_find(sorted) == sorted.end(); }();
             const bool wrapperComplete = FocusedComplete(trace) && e.DirectCalls == 6u &&
                 trace.Calls.size() == 6u && distinct &&
@@ -7120,7 +7257,7 @@ namespace
                 };
                 const auto lowSlot = std::min(enter.SlotRva, exit.SlotRva);
                 const auto highSlot = std::max(enter.SlotRva, exit.SlotRva);
-                if (highSlot - lowSlot < sizeof(std::uintptr_t) ||
+                if (static_cast<std::size_t>(highSlot) - lowSlot < sizeof(std::uintptr_t) ||
                     targetsWrapper(enter, exit) || targetsWrapper(exit, enter))
                 {
                     enter.Failure = exit.Failure = FocusedDependencyFailure::PairConflict;
@@ -7129,11 +7266,11 @@ namespace
             }
             if (!d.FocusedMissingDependencies) d.FocusedDamageEvidenceMask |= 8u;
             if (d.FocusedDamageEvidenceMask == 15u) d.FocusedDamageProfiles = 1u;
-            auto evidence = e;
+            SemanticEndpointEvidence evidence = e;
             evidence.Role = 3u;
             evidence.Score = SemanticScore(trace, 3u);
-            d.FocusedDamage[0] = {evidence, FocusedCallCount(trace, helperA),
-                FocusedCallCount(trace, helperB), true};
+            d.FocusedDamage[0] = {.Endpoint = evidence, .HelperACalls = FocusedCallCount(trace, helperA),
+                .HelperBCalls = FocusedCallCount(trace, helperB), .ProfileMatch = true};
             d.FocusedDamageShown = 1u;
         }
         if (d.FocusedDamageProfiles != 1u) d.FocusedBlockers |= 16u;
@@ -7199,12 +7336,12 @@ namespace
                 {
                     if (reverse.size() >= MaxReverse) { d.FocusedDiagnosticLimited = true; continue; }
                     const auto rank = RankSemanticSeed(bytes.first(std::min(bytes.size(), std::size_t{4096})))[3];
-                    reverse.push_back({frame, a, b, profile, rank});
+                    reverse.push_back({.Frame = frame, .A = a, .B = b, .Profile = profile, .Rank = rank});
                 }
                 else if (bytes.size() <= 4096u)
                 {
                     const auto rank = RankSemanticSeed(bytes)[3];
-                    if (rank && single.size() < MaxReverse) single.push_back({frame, a, b, profile, rank});
+                    if (rank && single.size() < MaxReverse) single.push_back({.Frame = frame, .A = a, .B = b, .Profile = profile, .Rank = rank});
                 }
             }
             std::ranges::sort(reverse, [](const auto& a, const auto& b)
@@ -7236,7 +7373,7 @@ namespace
                 auto e = trace.Evidence;
                 e.Role = 3u;
                 e.Score = SemanticScore(trace, 3u);
-                damage.push_back({e, a, b, seed.Profile});
+                damage.push_back({.Endpoint = e, .HelperACalls = a, .HelperBCalls = b, .ProfileMatch = seed.Profile});
 
             }
             std::ranges::sort(damage, [](const auto& a, const auto& b)
@@ -7259,10 +7396,10 @@ namespace
                 d.FocusedDamage[d.FocusedDamageShown++] = candidate;
             }
         }
-        const auto typeAnchors = FindAllExecutable(image, EnhancedEventTypePattern, 2);
-        if (typeAnchors.size() != 1 || !Contains(image, typeAnchors.front() + EnhancedEventTypePattern.size(), 1) ||
+        const auto typeAnchors = FindAllExecutable(image, Layout[LayoutRole::EventType].Bytes, 2);
+        if (typeAnchors.size() != 1 || !Contains(image, typeAnchors.front() + Layout[LayoutRole::EventType].Bytes.size(), 1) ||
             !ResolveRuntimeFunction(image, typeAnchors.front()) ||
-            ByteAt(typeAnchors.front() + EnhancedEventTypePattern.size()) != 0x48u)
+            ByteAt(typeAnchors.front() + Layout[LayoutRole::EventType].Bytes.size()) != EventTypeSlot)
             d.FocusedBlockers |= 32u;
         if (d.FocusedBlockers) return false;
 
@@ -7290,7 +7427,7 @@ namespace
             if (evidence.Kind == FocusedDependencyKind::ConditionalTail)
                 return evidence.RecheckFailure == FocusedDependencyFailure::None;
             return evidence.Kind == FocusedDependencyKind::RuntimeFrame &&
-                unchanged(RuntimeFunctionView{evidence.EntryRva, evidence.EndRva});
+                unchanged(RuntimeFunctionView{.BeginRva = evidence.EntryRva, .EndRva = evidence.EndRva});
         };
         d.FocusedLeafLiveFailureMask = RecheckFocusedLeaves(image, d);
         if (!std::ranges::all_of(receivers, unchanged) || !unchanged(damageFrame) ||
@@ -7353,7 +7490,7 @@ namespace
             for (std::size_t role = 0; role < targets.size(); ++role)
             {
                 const auto frame = ResolveRuntimeFunction(image, static_cast<const std::byte*>(targets[role]));
-                if (frame) seeds[role].push_back({frame, 1u});
+                if (frame) seeds[role].push_back({.Frame = frame, .Score = 1u});
             }
         }
         else
@@ -7375,7 +7512,7 @@ namespace
                 if (constructorCallers.contains(frame.BeginRva))
                     for (auto& score : scores) if (score) score += 10u;
                 for (std::size_t role = 0; role < scores.size(); ++role)
-                    if (scores[role]) seeds[role].push_back({frame, scores[role]});
+                    if (scores[role]) seeds[role].push_back({.Frame = frame, .Score = scores[role]});
             }
             const auto addCandidates = [&](std::span<const EnhancedReceiverCandidate> source,
                 std::size_t role)
@@ -7384,8 +7521,8 @@ namespace
                 {
                     const auto frame = ResolveRuntimeFunction(image, candidate.Entry);
                     if (!frame) continue;
-                    seeds[role].push_back({frame, 80u});
-                    if (role == 0u) seeds[1].push_back({frame, 80u});
+                    seeds[role].push_back({.Frame = frame, .Score = 80u});
+                    if (role == 0u) seeds[1].push_back({.Frame = frame, .Score = 80u});
                 }
             };
             addCandidates(pedCandidates, 0u);
@@ -7394,7 +7531,7 @@ namespace
             {
                 if (rva >= image.Size) continue;
                 const auto frame = ResolveRuntimeFunction(image, image.Base + rva);
-                if (frame) for (auto& role : seeds) role.push_back({frame, 30u});
+                if (frame) for (auto& role : seeds) role.push_back({.Frame = frame, .Score = 30u});
             }
         }
         std::array<std::vector<SemanticAuditResult>, 4> ranked;
@@ -7404,6 +7541,8 @@ namespace
         for (std::size_t role = 0; role < seeds.size(); ++role)
         {
             auto& candidates = seeds[role];
+            auto& rows = ranked[role];
+            auto& rowCount = d.SemanticCandidates[role];
             d.SemanticSeeds[role] = static_cast<std::uint32_t>(candidates.size());
             std::ranges::sort(candidates, [](const auto& a, const auto& b)
             { return a.Score != b.Score ? a.Score > b.Score : a.Frame.BeginRva < b.Frame.BeginRva; });
@@ -7416,7 +7555,7 @@ namespace
                 { d.SemanticBudgetExceeded = true; break; }
                 const auto [it, inserted] = cache.try_emplace(seed.Frame.BeginRva);
                 if (inserted) it->second = TraceSemanticEndpoint(snapshot, seed.Frame, remaining, constructors);
-                auto trace = it->second;
+                SemanticAuditResult trace = it->second;
                 if (trace.Evidence.BudgetExceeded)
                 {
                     d.SemanticBudgetExceeded = true;
@@ -7434,11 +7573,10 @@ namespace
                     e.ReceiverComparisons = trace.OriginComparisons[role];
                     e.ComparisonField = trace.ConflictingFields[role] ? 0u : trace.Fields[role];
                 }
-                ranked[role].push_back(std::move(trace));
+                rows.push_back(std::move(trace));
             }
             d.SemanticInstructionCount += RoleBudget - remaining;
-            auto& rows = ranked[role];
-            d.SemanticCandidates[role] = static_cast<std::uint32_t>(rows.size());
+            rowCount = static_cast<std::uint32_t>(rows.size());
             std::ranges::sort(rows, [](const auto& a, const auto& b)
             {
                 const auto& l = a.Evidence;
@@ -7459,9 +7597,101 @@ namespace
         result.Diagnostics.SemanticAuditFailed = true;
     }
 
-    [[nodiscard]] CEventGenerator::EventLocatorResult LocateEnhanced(
+    [[nodiscard]] std::optional<Signature> DescribeEntries(ImageView image, LayoutRole role,
+        std::span<const std::byte* const> entries)
+    {
+        constexpr std::size_t Window = 48, Prologue = 16, Reach = 0x200, Attempts = 24;
+        std::size_t attempts = 0, offset = 0;
+        const auto first = ResolveRuntimeFunction(image, entries.front());
+        if (!first || image.Base + first.BeginRva != entries.front()) return std::nullopt;
+        std::vector<std::pair<std::size_t, hde64s>> code;
+        while (offset < Reach && offset < first.Size())
+        {
+            std::array<std::uint8_t, 16> bytes{};
+            if (!ReadImageBytes(image, reinterpret_cast<std::uintptr_t>(entries.front()) + offset,
+                    bytes.data(), bytes.size(), true)) break;
+            hde64s instruction{};
+            const auto length = hde64_disasm(bytes.data(), &instruction);
+            if (!length || (instruction.flags & F_ERROR)) break;
+            code.emplace_back(offset, instruction);
+            offset += length;
+        }
+        for (std::size_t begin = 1; begin < code.size() && attempts < Attempts; ++begin)
+        {
+            const auto start = code[begin].first;
+            if (start < Prologue) continue;
+            Signature signature;
+            signature.Entry = static_cast<std::uint32_t>(start);
+            for (auto next = begin; next < code.size(); ++next)
+            {
+                const auto& [at, instruction] = code[next];
+                if (at + instruction.len - start > Window) break;
+                std::array<std::uint8_t, 16> bytes{};
+                if (!ReadImageBytes(image, reinterpret_cast<std::uintptr_t>(entries.front()) + at,
+                        bytes.data(), instruction.len, true)) break;
+                std::size_t operand = instruction.len;
+                if (instruction.flags & F_IMM32) operand -= 4;
+                else if (instruction.flags & F_IMM8) operand -= 1;
+                else if (instruction.flags & F_IMM16) operand -= 2;
+                else if (instruction.flags & F_IMM64) operand -= 8;
+                const auto displacement = (instruction.flags & F_DISP32) && operand >= 4 ? operand - 4 : operand;
+                for (std::size_t i = 0; i < instruction.len; ++i)
+                    signature.Bytes.push_back(i >= displacement && (i < operand || (instruction.flags & F_IMM32))
+                        ? PatternByte{-1} : static_cast<PatternByte>(bytes[i]));
+            }
+            for (const auto* entry : entries.subspan(1))
+            {
+                std::vector<std::uint8_t> other(signature.Bytes.size());
+                if (other.empty() || !ReadImageBytes(image, reinterpret_cast<std::uintptr_t>(entry) + start,
+                        other.data(), other.size(), true)) return std::nullopt;
+                for (std::size_t i = 0; i < other.size(); ++i)
+                    if (signature.Bytes[i] >= 0 && signature.Bytes[i] != other[i]) signature.Bytes[i] = -1;
+            }
+            while (!signature.Bytes.empty() && signature.Bytes.back() < 0) signature.Bytes.pop_back();
+            if (signature.Bytes.empty() || signature.Bytes.front() < 0 ||
+                std::ranges::count_if(signature.Bytes, [](PatternByte value) { return value >= 0; }) < 12) continue;
+            ++attempts;
+            CheckScanAuthority();
+            if (SignatureUsable(image, GameEdition::Enhanced, role, signature)) return signature;
+        }
+        return std::nullopt;
+    }
+
+    void DeriveEnhancedLayout(ImageView image, const CEventGenerator::EventLocatorResult& located)
+    {
+        const EventLayout previous = Layout;
+        const auto& targets = located.Targets;
+        const auto entry = [](const void* target) { return static_cast<const std::byte*>(target); };
+        const std::array ped{entry(targets.Functions[0]), entry(targets.Functions[1])};
+        const std::array global{entry(targets.Functions[2])};
+        const std::array damage{entry(targets.DamageFunction)};
+        const auto same = [&]
+        {
+            const auto direct = std::make_unique<CEventGenerator::EventLocatorResult>();
+            direct->Targets = targets;
+            if (!TryLocateEnhancedFiveMReceivers(image, *direct)) return false;
+            return std::ranges::is_permutation(direct->Targets.Functions, targets.Functions) &&
+                direct->Targets.DamageFunction == targets.DamageFunction;
+        };
+        const auto describe = [&](LayoutRole role, std::span<const std::byte* const> entries)
+        {
+            const auto matches = FindAllExecutable(image, Layout[role].Bytes, entries.size() + 1);
+            if (matches.size() == entries.size() && std::ranges::all_of(matches, [&](const std::byte* match)
+                { return std::ranges::contains(entries, ResolveFiveMReceiverEntry(image, match, Layout[role].Entry, Layout[role].Bytes.size())); }))
+                return true;
+            auto signature = DescribeEntries(image, role, entries);
+            if (!signature) return false;
+            Layout[role] = std::move(*signature);
+            return true;
+        };
+        if (!describe(LayoutRole::Ped, ped) || !describe(LayoutRole::Global, global) ||
+            !describe(LayoutRole::Damage, damage) || !same()) Layout = previous;
+    }
+
+    void LocateEnhanced(
         ImageView image,
-        CEventGenerator::EventLocatorResult result)
+        CEventGenerator::EventLocatorResult& result,
+        bool selectLayout)
     {
         using namespace CEventGenerator;
 
@@ -7470,10 +7700,24 @@ namespace
 
         if (TryLocateEnhancedFiveMReceivers(image, result))
         {
-            return result;
+            return;
+        }
+        if (selectLayout && Layout != Configuration::ConfiguredLayout())
+        {
+            Layout = Configuration::ConfiguredLayout();
+            static_cast<void>(SelectLayout(image, GameEdition::Enhanced));
+            if (TryLocateEnhancedFiveMReceivers(image, result)) return;
         }
 
-        Configuration::ReportFallbackStarted();
+        {
+            const auto& d = result.Diagnostics;
+            std::array<char, 160> detail{};
+            static_cast<void>(std::snprintf(detail.data(), detail.size(),
+                " Direct matches: PedEvent=%u/2, GlobalEvent=%u/1, DamageEvent=%u/1, EventType=%u/1, stage=%u.",
+                d.FiveMPedSignatureCount, d.FiveMGlobalSignatureCount, d.FiveMDamageSignatureCount,
+                d.EventTypeAnchorCount, d.FiveMReceiverPathStatus));
+            Configuration::ReportFallbackStarted(detail.data());
+        }
         result.UsedFallback = true;
         const bool logging = Configuration::LogEnabled();
         if (logging) RecordEnhancedSplitSignatures(image, result.Diagnostics);
@@ -7510,11 +7754,11 @@ namespace
         CheckScanAuthority();
         RecordSemanticEndpoints(image, result, constructors, constructorCallers, pedMatches, globalMatches);
         CheckScanAuthority();
-        if (result.State == Status::Ready) return result;
+        if (result.State == Status::Ready) return;
         if (!Configuration::LogEnabled())
         {
             result.Diagnostics.Failure = LocatorFailure::EnhancedDispatchUnresolved;
-            return result;
+            return;
         }
         RecordEnhancedOutgoingAbi(
             image, pedMatches, 1u, result.Diagnostics);
@@ -7551,7 +7795,7 @@ namespace
             usePointerFallback ? 1u : 0u;
         result.Diagnostics.EnhancedCorrelationGroupCount =
             correlation.UniqueGroups;
-        const auto damageMatches = FindAllExecutable(image, DamageEventPattern, 2);
+        const auto damageMatches = FindAllExecutable(image, Layout[LayoutRole::Damage].Bytes, 2);
         RecordEnhancedReceiverEvidence(
             image, pedMatches, globalMatches, usePointerFallback,
             result.Diagnostics);
@@ -7656,7 +7900,7 @@ namespace
         if (countAnchors.size() != 1)
         {
             result.Diagnostics.Failure = LocatorFailure::EnhancedCEventCountAnchor;
-            return result;
+            return;
         }
 
         const RuntimeFunctionView countFunction =
@@ -7664,13 +7908,13 @@ namespace
         if (!countFunction)
         {
             result.Diagnostics.Failure = LocatorFailure::EnhancedStructureInvalid;
-            return result;
+            return;
         }
         result.Diagnostics.CEventCountFunctionRva = countFunction.BeginRva;
         result.Diagnostics.CEventCountFunctionSize = countFunction.Size();
 
         const auto stackAnchors = FindAll(
-            {image.Base + countFunction.BeginRva, countFunction.Size()},
+            {.Base = image.Base + countFunction.BeginRva, .Size = countFunction.Size()},
             EnhancedCEventStackPattern,
             4);
         result.Diagnostics.CEventStackAnchorCount =
@@ -7678,34 +7922,35 @@ namespace
         if (stackAnchors.size() != 1)
         {
             result.Diagnostics.Failure = LocatorFailure::EnhancedCEventStackAnchor;
-            return result;
+            return;
         }
         result.Diagnostics.CEventStackFunctionMatchCount = 1;
         result.Diagnostics.CEventStackAnchorRva = static_cast<std::uint32_t>(
             stackAnchors.front() - image.Base);
 
-        const auto typeAnchors = FindAllExecutable(image, EnhancedEventTypePattern, 4);
+        const auto typeAnchors = FindAllExecutable(image, Layout[LayoutRole::EventType].Bytes, 4);
         result.Diagnostics.EventTypeAnchorCount =
             static_cast<std::uint32_t>(typeAnchors.size());
         if (typeAnchors.size() != 1)
         {
             result.Diagnostics.Failure = LocatorFailure::EnhancedEventTypeAnchor;
-            return result;
+            return;
         }
 
+        const auto typeLength = Layout[LayoutRole::EventType].Bytes.size();
         const RuntimeFunctionView typeFunction =
             ResolveRuntimeFunction(image, typeAnchors.front());
         if (!typeFunction ||
             !Contains(image, countAnchors.front() + 2, sizeof(std::int32_t)) ||
             !Contains(image, stackAnchors.front() + 4, sizeof(std::int32_t)) ||
-            !Contains(image, typeAnchors.front() + 20, sizeof(std::uint8_t)))
+            !Contains(image, typeAnchors.front() + typeLength, sizeof(std::uint8_t)))
         {
             result.Diagnostics.Failure = LocatorFailure::EnhancedStructureInvalid;
-            return result;
+            return;
         }
 
         const auto typeLikeCalls = FindAll(
-            {image.Base + typeFunction.BeginRva, typeFunction.Size()},
+            {.Base = image.Base + typeFunction.BeginRva, .Size = typeFunction.Size()},
             EnhancedTypeLikeCallPattern, 4);
         result.Diagnostics.EnhancedTypeLikeCallPatternCount =
             static_cast<std::uint32_t>(typeLikeCalls.size());
@@ -7726,14 +7971,14 @@ namespace
         const std::int32_t countOffset = ReadInt32(countAnchors.front() + 2);
         const std::int32_t stackOffset = ReadInt32(stackAnchors.front() + 4);
         const std::uint32_t typeOffset =
-            std::to_integer<std::uint8_t>(typeAnchors.front()[20]);
+            std::to_integer<std::uint8_t>(typeAnchors.front()[typeLength]);
         if (countOffset <= 0 || stackOffset <= 0 ||
             countOffset > 0x10000 || stackOffset > 0x10000 ||
             typeOffset == 0 || typeOffset > 0x800 ||
             typeOffset % sizeof(void*) != 0)
         {
             result.Diagnostics.Failure = LocatorFailure::EnhancedStructureInvalid;
-            return result;
+            return;
         }
 
         result.Diagnostics.CEventCountOffset =
@@ -7742,13 +7987,13 @@ namespace
             static_cast<std::uint32_t>(stackOffset);
         result.Diagnostics.EventTypeVFuncOffset = typeOffset;
         result.Diagnostics.EnhancedSecondarySlotOffset = typeOffset;
-        const auto* secondaryCall = typeAnchors.front() + 18;
+        const auto* secondaryCall = typeAnchors.front() + typeLength - 2;
         if (typeLikeCalls.size() == 1 &&
             result.Diagnostics.EnhancedTypeLikeSlotOffset != 0 &&
             typeLikeCalls.front() < secondaryCall &&
-            Contains(image, typeAnchors.front() + 21, 5))
+            Contains(image, typeAnchors.front() + typeLength + 1, 5))
         {
-            const auto* compare = typeAnchors.front() + 21;
+            const auto* compare = typeAnchors.front() + typeLength + 1;
             result.Diagnostics.EnhancedTypeLikeSavedReturnBranch =
                 ByteAt(compare) == 0x41 && ByteAt(compare + 1) == 0x83 &&
                 ByteAt(compare + 2) == 0xFE && ByteAt(compare + 3) == 0x04 &&
@@ -7792,7 +8037,6 @@ namespace
         RecordEnhancedControlFlowEvidence(image, result.Diagnostics);
         RecordEnhancedStackPathEvidence(image, result.Diagnostics);
         result.Diagnostics.Failure = LocatorFailure::EnhancedDispatchUnresolved;
-        return result;
     }
 
 }
@@ -7805,93 +8049,96 @@ namespace CEventGenerator
         return diagnostics.FocusedLeafLiveFailureMask;
     }
 
-    bool FindLegacyDiagnosticEvidence() noexcept
+    bool FindHiddenLayout(EventLayout& layout) noexcept
     try
     {
         const auto image = GetImageView();
-        if (!image.Base || !Configuration::LogEnabled()) return false;
+        const auto edition = DetectEdition(GetExecutablePath());
+        if (!image.Base || edition == GameEdition::Unknown || !Configuration::LogEnabled()) return false;
+        layout = Layout;
         bool found = false;
-        const auto inspect = [&](auto pattern, auto offsets, const char* role, std::size_t expected,
-            std::size_t entryBack)
+        for (const auto role : RequiredRoles(edition))
         {
-            const auto exact = FindAllExecutable(image, pattern, expected + 1);
-            if (exact.size() >= expected) return;
-            for (auto offset : offsets)
-            {
-                CheckScanAuthority();
-                auto relaxed = pattern;
-                relaxed[offset] = -1;
-                const auto candidates = FindAllExecutable(image, relaxed, expected + 1);
-                if (candidates.size() != expected) continue;
-                std::vector<std::uint32_t> entries;
-                bool valid = true;
-                for (const auto* match : candidates)
-                {
-                    const auto* entry = ResolveFiveMReceiverEntry(image, match, entryBack, pattern.size());
-                    if (!entry) { valid = false; break; }
-                    const auto rva = static_cast<std::uint32_t>(entry - image.Base);
-                    if (std::ranges::contains(entries, rva)) { valid = false; break; }
-                    entries.push_back(rva);
-                }
-                if (!valid) continue;
-                for (const auto rva : entries)
-                    Configuration::RecordHiddenEvidence(
-                        "LegacyDiagnosticCandidate;Role=%s;EntryRva=0x%X;RelaxedOperand=%zu;UniqueRuntimeBoundary=1;HookAdmission=no",
-                        role, rva, static_cast<std::size_t>(offset));
-                found = true;
-                return;
-            }
-        };
-        inspect(PedEventPattern, std::array<std::size_t, 2>{4, 5}, "Ped", 2, 0x36);
-        inspect(GlobalEventPattern, std::array<std::size_t, 2>{4, 5}, "Global", 1, 0x36);
-        inspect(DamageEventPattern, std::array<std::size_t, 2>{2, 5}, "Damage", 1, 0x1F);
+            CheckScanAuthority();
+            if (SignatureUsable(image, edition, role, layout[role])) continue;
+            auto hidden = FindHiddenSignature(image, edition, role, Configuration::BuiltInLayout()[role]);
+            if (!hidden && Layout[role] != Configuration::BuiltInLayout()[role])
+                hidden = FindHiddenSignature(image, edition, role, Layout[role]);
+            if (!hidden) continue;
+            Configuration::RecordHiddenEvidence("HiddenLayoutCandidate;Role=%zu;Pattern=%s;EntryOffset=0x%X",
+                std::to_underlying(role), Configuration::FormatPattern(hidden->Bytes).c_str(), hidden->Entry);
+            layout[role] = std::move(*hidden);
+            found = true;
+        }
         return found;
     }
     catch (...) { return false; }
 
-    EventLocatorResult LocateEventHooks() noexcept
+    static void ResetResult(EventLocatorResult& result) noexcept
+    {
+        std::destroy_at(&result);
+        std::construct_at(&result);
+    }
+
+    void LocateEventHooks(EventLocatorResult& result, const EventLayout* candidate) noexcept
     try
     {
         CheckScanAuthority();
-        EventLocatorResult result{};
+        ResetResult(result);
         const auto path = GetExecutablePath();
-        result.Targets.Edition = DetectEdition(path);
-        result.Targets.GameBuild = GetGameBuild(path);
+        const auto edition = DetectEdition(path);
+        const auto build = GetGameBuild(path);
+        result.Targets.Edition = edition;
+        result.Targets.GameBuild = build;
 
-        if (result.Targets.Edition == GameEdition::Unknown)
+        if (edition == GameEdition::Unknown)
         {
             result.Diagnostics.Failure = LocatorFailure::EditionUnsupported;
             result.State = Status::UnsupportedGameBuild;
-            return result;
+            return;
         }
 
         const ImageView image = GetImageView();
         if (image.Base == nullptr)
         {
             result.Diagnostics.Failure = LocatorFailure::ImageUnavailable;
-            return result;
+            return;
         }
 
-        auto located = result.Targets.Edition == GameEdition::Enhanced
-            ? LocateEnhanced(image, result) : LocateLegacy(image, result);
-        if (located.State == Status::Ready && located.Targets.Edition == GameEdition::Legacy)
-            RecordSemanticEndpoints(image, located, {}, {});
+        Layout = candidate ? *candidate : Configuration::BuiltInLayout();
+        if (edition == GameEdition::Enhanced) LocateEnhanced(image, result, candidate == nullptr);
+        else LocateLegacy(image, result);
+        if (!candidate && edition == GameEdition::Legacy &&
+            (result.State != Status::Ready || (!result.Targets.DamageProcessFunction &&
+                Layout != Configuration::ConfiguredLayout())))
+        {
+            Layout = Configuration::ConfiguredLayout();
+            const bool fallback = SelectLayout(image, GameEdition::Legacy);
+            if (fallback) Configuration::ReportFallbackStarted();
+            ResetResult(result);
+            result.Targets.Edition = edition;
+            result.Targets.GameBuild = build;
+            LocateLegacy(image, result);
+            result.UsedFallback = fallback;
+        }
+        if (!candidate && result.State == Status::Ready && result.UsedFallback && edition == GameEdition::Enhanced)
+            DeriveEnhancedLayout(image, result);
+        result.Layout = Layout;
+        if (result.State == Status::Ready && edition == GameEdition::Legacy)
+            RecordSemanticEndpoints(image, result, {}, {});
         CheckScanAuthority();
-        if (located.State == Status::Uninitialized || located.State == Status::Initializing)
-            located.State = Status::HookNotFound;
-        return located;
+        if (result.State == Status::Uninitialized || result.State == Status::Initializing)
+            result.State = Status::HookNotFound;
     }
     catch (const ScanCancelled&)
     {
-        EventLocatorResult result{};
+        ResetResult(result);
         result.State = Status::Stopping;
-        return result;
     }
     catch (...)
     {
-        EventLocatorResult result{};
+        ResetResult(result);
         result.Diagnostics.Failure = LocatorFailure::ImageUnavailable;
         result.State = Status::HookInstallationFailed;
-        return result;
     }
 }

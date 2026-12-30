@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Configuration.hpp"
 #include "EventAbi.hpp"
 
 #include <algorithm>
@@ -802,6 +803,7 @@ namespace CEventGenerator
         std::array<void*, 3> Functions{};
         void* DamageFunction{};
         void* DamageProcessFunction{};
+        void** GunTaskSlot{};
         std::uint32_t EventIdVFuncOffset{};
         std::uint32_t EventArgumentsVFuncOffset{};
         std::uint32_t EventEntityVFuncOffset{};
@@ -1157,9 +1159,11 @@ namespace CEventGenerator
         Status State{Status::HookNotFound};
         EventHookTargets Targets{};
         EventLocatorDiagnostics Diagnostics{};
+        Configuration::EventLayout Layout{};
     };
 
-    [[nodiscard]] EventLocatorResult LocateEventHooks() noexcept;
-    [[nodiscard]] bool FindLegacyDiagnosticEvidence() noexcept;
+    void LocateEventHooks(EventLocatorResult& result,
+        const Configuration::EventLayout* candidate = nullptr) noexcept;
+    [[nodiscard]] bool FindHiddenLayout(Configuration::EventLayout& layout) noexcept;
     [[nodiscard]] std::uint32_t RecheckFocusedLeafDependencies(EventLocatorDiagnostics& diagnostics) noexcept;
 }

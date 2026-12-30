@@ -8,7 +8,6 @@ namespace LocalNativeMemories.Source;
 internal static class MemoryAccess
 {
     private const uint MemCommit = 0x1000;
-
     private const uint PageNoAccess = 0x01;
     private const uint PageReadOnly = 0x02;
     private const uint PageReadWrite = 0x04;
@@ -225,13 +224,13 @@ internal static class MemoryAccess
 
         if (!TryReadBytes(
                 address,
-                IntPtr.Size,
+                nint.Size,
                 out byte[] bytes))
         {
             return false;
         }
 
-        value = IntPtr.Size == sizeof(long)
+        value = nint.Size == sizeof(long)
             ? (nint)BitConverter.ToInt64(bytes)
             : (nint)BitConverter.ToInt32(bytes);
 

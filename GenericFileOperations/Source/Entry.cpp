@@ -20,7 +20,7 @@ extern "C" __declspec(dllexport) GenericFileOperations::Status WINAPI GFO_GetApi
     HMODULE pinned{};
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
         reinterpret_cast<LPCWSTR>(&GFO_GetApiV1), &pinned)) return Status::Unavailable;
-    *output = Api{sizeof(Api), AbiVersion, &Open, &Publish, &Read, &FileDrops, &Close, &DroppedRecords};
+    *output = Api{.Size = sizeof(Api), .Version = AbiVersion, .Open = &Open, .Publish = &Publish, .Read = &Read, .FileDrops = &FileDrops, .Close = &Close, .DroppedRecords = &DroppedRecords};
     return Status::Success;
 }
 

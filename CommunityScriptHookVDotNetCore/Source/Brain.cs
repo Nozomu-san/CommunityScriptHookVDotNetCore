@@ -17,7 +17,7 @@ namespace CommunityScriptHookVDotNetCore.Source;
 public static class Brain
 {
     [UnmanagedCallersOnly(
-        CallConvs = new[] { typeof(CallConvCdecl) })]
+        CallConvs = [typeof(CallConvCdecl)])]
     public static int Run(nint request, int requestSize)
     {
         try

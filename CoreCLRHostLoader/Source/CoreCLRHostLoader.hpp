@@ -7,15 +7,18 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <psapi.h>
 #include "IniEngine.hpp"
 #include "../../GenericFileOperations/Source/Contracts.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -37,8 +40,8 @@ namespace CoreCLRHostLoader
     using LogLevel = GenericFileOperations::Severity;
     using LogResult = GenericFileOperations::Status;
     using LogRecord = GenericFileOperations::Record;
-    using LogStatus = GenericFileOperations::LogStatus;
-    using LogMode = GenericFileOperations::LogMode;
+    using GenericFileOperations::LogStatus;
+    using GenericFileOperations::LogMode;
 
     struct LogRequest final
     {
@@ -72,12 +75,33 @@ namespace CoreCLRHostLoader
     static_assert(offsetof(LogRequest, Sink) == 40);
     static_assert(std::is_standard_layout_v<HostServices> && std::is_standard_layout_v<LogRequest>);
 
+    inline HMODULE FindHostModule() noexcept
+    {
+        static std::atomic<HMODULE> found{};
+        if (const auto known = found.load(std::memory_order_acquire)) return known;
+        std::array<HMODULE, 1024> modules{};
+        DWORD bytes{};
+        if (!K32EnumProcessModules(GetCurrentProcess(), modules.data(), sizeof(modules), &bytes)) return nullptr;
+        for (const auto module : std::span(modules).first((std::min)(modules.size(), bytes / sizeof(HMODULE))))
+            if (GetProcAddress(module, "CCHL_GetServices"))
+            {
+                found.store(module, std::memory_order_release);
+                return module;
+            }
+        return nullptr;
+    }
+
+    template <typename T>
+    T HostExport(const char* name) noexcept
+    {
+        const auto module = FindHostModule();
+        return module ? reinterpret_cast<T>(GetProcAddress(module, name)) : nullptr;
+    }
+
     inline const HostServices* GetServices() noexcept
     {
         using Get = const HostServices* (WINAPI*)(std::uint32_t, std::uint32_t) noexcept;
-        const auto module = GetModuleHandleW(L"CoreCLRHostLoader.asi");
-        if (!module) return nullptr;
-        const auto get = reinterpret_cast<Get>(GetProcAddress(module, "CCHL_GetServices"));
+        const auto get = HostExport<Get>("CCHL_GetServices");
         constexpr HostServices expected{};
         return get ? get(expected.Size, expected.Version) : nullptr;
     }
@@ -93,25 +117,19 @@ namespace CoreCLRHostLoader
     {
         if (message.empty() || message.size() >= UserNotificationCapacity) return false;
         using Post = std::uint32_t(WINAPI*)(std::uint32_t, const wchar_t*, std::uint32_t) noexcept;
-        const auto module = GetModuleHandleW(L"CoreCLRHostLoader.asi");
-        if (!module) return false;
-        const auto post = reinterpret_cast<Post>(GetProcAddress(module, "CCHL_PostUserNotification"));
+        const auto post = HostExport<Post>("CCHL_PostUserNotification");
         return post && post(std::to_underlying(color), message.data(), static_cast<std::uint32_t>(message.size())) == 1;
     }
 
     inline LogResult SetLogMirror(std::uint64_t sink, bool enabled = true) noexcept
     {
-        const auto module = GetModuleHandleW(L"CoreCLRHostLoader.asi");
-        const auto set = module ? reinterpret_cast<GenericFileOperations::SetMirrorFn>(
-            GetProcAddress(module, "CCHL_SetLogMirror")) : nullptr;
+        const auto set = HostExport<GenericFileOperations::SetMirrorFn>("CCHL_SetLogMirror");
         return set ? set(sink, enabled ? 1u : 0u) : LogResult::Unavailable;
     }
 
     inline LogResult FlushLog(std::uint64_t sink) noexcept
     {
-        const auto module = GetModuleHandleW(L"CoreCLRHostLoader.asi");
-        const auto flush = module ? reinterpret_cast<GenericFileOperations::FlushFn>(
-            GetProcAddress(module, "CCHL_FlushFileLog")) : nullptr;
+        const auto flush = HostExport<GenericFileOperations::FlushFn>("CCHL_FlushFileLog");
         return flush ? flush(sink) : LogResult::Unavailable;
     }
 
@@ -293,8 +311,6 @@ namespace CoreCLRHostLoader
         HANDLE FrameRequestedEvent = nullptr;
         HANDLE FrameCompletedEvent = nullptr;
         HANDLE StopRequestedEvent = nullptr;
-        HANDLE NativeRequestedEvent = nullptr;
-        HANDLE NativeCompletedEvent = nullptr;
         FrameMailbox* Frame = nullptr;
         NativeCallMailbox* NativeCall = nullptr;
         std::uint64_t PerformanceFrequency = 0;
@@ -313,12 +329,12 @@ namespace CoreCLRHostLoader
     static_assert(offsetof(NativeCallMailbox, Target) == 24);
     static_assert(offsetof(NativeCallMailbox, Arguments) == 32);
     static_assert(offsetof(NativeCallMailbox, Results) == 288);
-    static_assert(sizeof(BrainRunRequest) == 88);
+    static_assert(sizeof(BrainRunRequest) == 72);
     static_assert(alignof(BrainRunRequest) == 8);
     static_assert(offsetof(BrainRunRequest, Capabilities) == 8);
-    static_assert(offsetof(BrainRunRequest, Frame) == 64);
-    static_assert(offsetof(BrainRunRequest, NativeCall) == 72);
-    static_assert(offsetof(BrainRunRequest, PerformanceFrequency) == 80);
+    static_assert(offsetof(BrainRunRequest, Frame) == 48);
+    static_assert(offsetof(BrainRunRequest, NativeCall) == 56);
+    static_assert(offsetof(BrainRunRequest, PerformanceFrequency) == 64);
 
     [[nodiscard]] std::optional<std::wstring> DecodeUtf8(std::string_view bytes);
 

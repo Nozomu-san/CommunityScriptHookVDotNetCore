@@ -11,7 +11,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $compilerSource = @'
-#nullable enable
+#:property LangVersion=15.0
+#:property Nullable=enable
+#:property CheckForOverflowUnderflow=true
+#:property TreatWarningsAsErrors=true
+#:property PublishAot=false
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -25,22 +29,26 @@ using System.Text.RegularExpressions;
 
 namespace Alloc8orStandardNatives.CatalogTool;
 
-public static class CatalogCompiler
+internal static partial class CatalogCompiler
 {
     private const ushort FormatVersion = 3;
     private static readonly UTF8Encoding Utf8 = new(false);
-    private static readonly Regex IdentifierRegex = new(
+    [GeneratedRegex(
         """^[A-Za-z_][A-Za-z0-9_]*$""",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled);
-    private static readonly Regex ByteRegex = new(
+        RegexOptions.CultureInvariant)]
+    private static partial Regex IdentifierRegex { get; }
+    [GeneratedRegex(
         """0x(?<byte>[0-9A-Fa-f]{2})""",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled);
-    private static readonly Regex IntegerConstantRegex = new(
+        RegexOptions.CultureInvariant)]
+    private static partial Regex ByteRegex { get; }
+    [GeneratedRegex(
         """internal\s+const\s+int\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?<value>[0-9]+)\s*;""",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled);
-    private static readonly Regex StringConstantRegex = new(
+        RegexOptions.CultureInvariant)]
+    private static partial Regex IntegerConstantRegex { get; }
+    [GeneratedRegex(
         """internal\s+const\s+string\s+(?<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*"(?<value>[0-9A-Fa-f]+)"\s*;""",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        RegexOptions.CultureInvariant)]
+    private static partial Regex StringConstantRegex { get; }
 
     private static readonly Dictionary<string, AbiType> NativeTypes =
         new(StringComparer.Ordinal)
@@ -162,10 +170,12 @@ public static class CatalogCompiler
         "var", "when", "where", "with", "yield"
     ];
 
-    public static int Run(
+    private static int Main(string[] args) => Run(args[0], args[1]["name=".Length..], args[2]["hash=".Length..], bool.Parse(args[3]));
+
+    private static int Run(
         string sourceDirectory,
-        string? inspectName,
-        string? inspectHash,
+        string inspectName,
+        string inspectHash,
         bool verifyOnly)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceDirectory);
@@ -1162,7 +1172,7 @@ public static class CatalogCompiler
                     builder.Append(", ");
                 }
                 builder.Append("0x")
-                    .Append(catalog.Packed[offset + index].ToString("X2"));
+                    .Append(catalog.Packed[offset + index].ToString("X2", CultureInfo.InvariantCulture));
             }
             builder.AppendLine(",");
         }
@@ -1362,12 +1372,13 @@ public static class CatalogCompiler
     private static string EscapeIdentifier(string value) =>
         Keywords.Contains(value) ? "@" + value : value;
 
+    private static bool IsSameText(string left, string right) =>
+        left.ReplaceLineEndings("\n").TrimEnd('\n') == right.ReplaceLineEndings("\n").TrimEnd('\n');
+
     private static void VerifyGeneratedSource(string path, string expected)
     {
         string actual = File.ReadAllText(path, Utf8);
-        if (!actual.ReplaceLineEndings("\n").Equals(
-                expected.ReplaceLineEndings("\n"),
-                StringComparison.Ordinal))
+        if (!IsSameText(actual, expected))
         {
             throw new InvalidDataException(
                 $"{Path.GetFileName(path)} is stale relative to the catalog generator. " +
@@ -1379,8 +1390,7 @@ public static class CatalogCompiler
     {
         byte[] updated = Utf8.GetBytes(content);
         if (File.Exists(path) &&
-            File.ReadAllText(path, Utf8).ReplaceLineEndings("\n").Equals(
-                content.ReplaceLineEndings("\n"), StringComparison.Ordinal))
+            IsSameText(File.ReadAllText(path, Utf8), content))
         {
             return false;
         }
@@ -1605,7 +1615,7 @@ public static class CatalogCompiler
         string ClrType,
         string Invoker);
 
-    private readonly record struct ParameterProjection( 
+    private readonly record struct ParameterProjection(
         string? ClrType,
         string Factory,
         bool UseValueProperty,
@@ -1633,7 +1643,7 @@ public static class CatalogCompiler
             [with(StringComparer.Ordinal)];
         private readonly List<string> _values = [];
 
-        internal IReadOnlyList<string> Values => _values;
+        internal List<string> Values => _values;
 
         internal int GetIndex(string value)
         {
@@ -1650,41 +1660,16 @@ public static class CatalogCompiler
 }
 '@
 
-if (-not [string]::IsNullOrWhiteSpace($InspectName) -and
-    -not [string]::IsNullOrWhiteSpace($InspectHash)) {
+if ($InspectName -and $InspectHash) {
     throw 'Specify either -InspectName or -InspectHash, not both.'
 }
 
-$tempDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ('ASN-' + [Guid]::NewGuid().ToString('N'))
+$tempDirectory = Join-Path ([System.IO.Path]::GetTempPath()) "ASN-$((New-Guid).ToString('N'))"
 $null = New-Item -ItemType Directory -Path $tempDirectory
 try {
-    $project = @'
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <OutputType>Exe</OutputType>
-    <TargetFramework>net11.0</TargetFramework>
-    <LangVersion>15.0</LangVersion>
-    <Nullable>enable</Nullable>
-    <CheckForOverflowUnderflow>true</CheckForOverflowUnderflow>
-    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-  </PropertyGroup>
-</Project>
-'@
-    $program = @'
-internal static class Entry
-{
-    private static int Main(string[] args) =>
-        Alloc8orStandardNatives.CatalogTool.CatalogCompiler.Run(
-            args[0], args[1].Length == 5 ? null : args[1][5..],
-            args[2].Length == 5 ? null : args[2][5..],
-            bool.Parse(args[3]));
-}
-'@
-    $utf8 = [System.Text.UTF8Encoding]::new($false)
-    [System.IO.File]::WriteAllText((Join-Path $tempDirectory 'CatalogTool.csproj'), $project, $utf8)
-    [System.IO.File]::WriteAllText((Join-Path $tempDirectory 'CatalogCompiler.cs'), $compilerSource, $utf8)
-    [System.IO.File]::WriteAllText((Join-Path $tempDirectory 'Program.cs'), $program, $utf8)
-    & dotnet run --project (Join-Path $tempDirectory 'CatalogTool.csproj') --configuration Release -- $PSScriptRoot ("name=$InspectName") ("hash=$InspectHash") ($VerifyOnly.IsPresent.ToString())
+    $source = Join-Path $tempDirectory 'CatalogTool.cs'
+    Set-Content -LiteralPath $source -Value $compilerSource -Encoding utf8NoBOM
+    & dotnet run --file $source --configuration Release -- $PSScriptRoot "name=$InspectName" "hash=$InspectHash" $VerifyOnly.IsPresent
     if ($LASTEXITCODE -ne 0) { throw "Catalog generator failed with exit code $LASTEXITCODE." }
 }
 finally {

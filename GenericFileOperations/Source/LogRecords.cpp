@@ -57,11 +57,7 @@ namespace GenericFileOperations
                 if (wait) { AcquireSRWLockExclusive(&Gate); Acquired = true; }
                 else Acquired = TryAcquireSRWLockExclusive(&Gate) != FALSE;
             }
-            void Release() noexcept
-            {
-                if (std::exchange(Acquired, false)) ReleaseSRWLockExclusive(&Gate);
-            }
-            ~Lock() { Release(); }
+            ~Lock() { if (Acquired) ReleaseSRWLockExclusive(&Gate); }
         };
 
         std::size_t BoundedLength(const wchar_t* text, std::size_t capacity) noexcept
@@ -103,7 +99,7 @@ namespace GenericFileOperations
                 const auto target = std::filesystem::path(path).lexically_normal();
                 if (!target.is_absolute() ||
                     CompareStringOrdinal(target.extension().c_str(), -1, L".log", -1, TRUE) != CSTR_EQUAL ||
-                    target.relative_path().native().find(L':') != std::wstring::npos)
+                    target.relative_path().native().contains(L':'))
                     return Status::InvalidArgument;
                 full = target.wstring();
             }
@@ -149,29 +145,32 @@ namespace GenericFileOperations
         if (!id || std::to_underlying(level) > std::to_underlying(Severity::Error) ||
             (length && !message) || (dataLength && !data))
             return Status::InvalidArgument;
-        Lock lock(true);
-        auto* sink = Find(id);
-        if (!sink) return Status::InvalidArgument;
-        const auto serial = Store->NextSequence++;
-        auto& record = Store->Records[(serial - 1) % Store->Records.size()];
-        record = {};
-        record.Sequence = serial;
-        record.Level = level;
-        FILETIME time{};
-        GetSystemTimeAsFileTime(&time);
-        record.UtcFileTime = (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
-        record.SourceLength = static_cast<std::uint32_t>(sink->Source.size());
-        std::ranges::copy(sink->Source, record.Source);
-        record.MessageLength = length;
-        if (length) std::memcpy(record.Message, message, length * sizeof(wchar_t));
-        record.DataKind = (kind & ~MirrorRecordFlag) | (sink->Mirror ? MirrorRecordFlag : 0u);
-        record.DataLength = dataLength;
-        if (dataLength) std::memcpy(record.Data, data, dataLength);
-        const bool startWriter = sink->File && QueueFile(sink->File, record);
-        if (sink->Mirror)
-            for (const auto& subscriber : Store->Subscribers)
-                if (subscriber.Signal) SetEvent(subscriber.Signal);
-        lock.Release();
+        std::uint64_t serial{};
+        bool startWriter{};
+        {
+            Lock lock(true);
+            auto* sink = Find(id);
+            if (!sink) return Status::InvalidArgument;
+            serial = Store->NextSequence++;
+            auto& record = Store->Records[(serial - 1) % Store->Records.size()];
+            record = {};
+            record.Sequence = serial;
+            record.Level = level;
+            FILETIME time{};
+            GetSystemTimeAsFileTime(&time);
+            record.UtcFileTime = (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+            record.SourceLength = static_cast<std::uint32_t>(sink->Source.size());
+            std::ranges::copy(sink->Source, record.Source);
+            record.MessageLength = length;
+            if (length) std::memcpy(record.Message, message, length * sizeof(wchar_t));
+            record.DataKind = (kind & ~MirrorRecordFlag) | (sink->Mirror ? MirrorRecordFlag : 0u);
+            record.DataLength = dataLength;
+            if (dataLength) std::memcpy(record.Data, data, dataLength);
+            startWriter = sink->File && QueueFile(sink->File, record);
+            if (sink->Mirror)
+                for (const auto& subscriber : Store->Subscribers)
+                    if (subscriber.Signal) SetEvent(subscriber.Signal);
+        }
         if (startWriter) ScheduleWriter();
         if (sequence) *sequence = serial;
         return Status::Success;
@@ -215,7 +214,7 @@ namespace GenericFileOperations
             for (auto& subscriber : Store->Subscribers)
             {
                 if (subscriber.Id) continue;
-                subscriber = {Store->NextSubscriber++, copy};
+                subscriber = {.Id = Store->NextSubscriber++, .Signal = copy};
                 *id = subscriber.Id;
                 *cursor = replay ? 0 : Store->NextSequence;
                 if (replay) SetEvent(copy);

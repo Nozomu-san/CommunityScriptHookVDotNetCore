@@ -333,8 +333,8 @@ namespace CoreCLRHostLoader
 
     const HostServices& ServiceTable() noexcept
     {
-        static constexpr HostServices services{sizeof(HostServices), 1, &Available, &SyncRequest, &OpenLog,
-            &PublishLog, &ReadLog, &CloseLog, &QueryLog};
+        static constexpr HostServices services{.Size = sizeof(HostServices), .Version = 1, .IsAvailable = &Available, .SyncIni = &SyncRequest, .OpenLog = &OpenLog,
+            .PublishLog = &PublishLog, .ReadLog = &ReadLog, .CloseLog = &CloseLog, .GetLogStatus = &QueryLog};
         return services;
     }
 
@@ -381,15 +381,19 @@ namespace CoreCLRHostLoader
             const bool connected = Logger.Connect(state.Paths.Directory);
             GfoPresent.store(connected, std::memory_order_release);
             auto configured = Configure(state.Paths.Configuration, state.Configuration);
-            if (!configured) return std::unexpected(configured.error());
+            if (!configured) state.Configuration = {};
             if (!HostAcceptingWork()) return std::unexpected(L"Host authority was revoked.");
             std::uint64_t sink{};
             if (OpenSink(state.Paths.Directory, ProductName.data(), state.Configuration.LogEnabled, sink, true) == LogResult::Success)
                 LogSink.store(sink, std::memory_order_release);
             Ready.store(true, std::memory_order_release);
             CCHL_LOG(LogLevel::Information, std::wstring(ProductName) + L" initialized.");
-            if (*configured) CCHL_LOG(LogLevel::Information, L"Host configuration synchronized.");
-            CCHL_LOG(LogLevel::Information, L"Configuration is ready: " + state.Paths.Configuration.wstring());
+            if (!configured) CCHL_LOG(LogLevel::Warning, configured.error() + L" Built-in defaults are used.");
+            else
+            {
+                if (*configured) CCHL_LOG(LogLevel::Information, L"Host configuration synchronized.");
+                CCHL_LOG(LogLevel::Information, L"Configuration is ready: " + state.Paths.Configuration.wstring());
+            }
             NotifyNativeTools(state.Paths.Directory, "CCHL_OnHostReady", true);
             return state;
         }

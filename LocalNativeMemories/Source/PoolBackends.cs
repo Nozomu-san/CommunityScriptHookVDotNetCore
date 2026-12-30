@@ -1,3 +1,4 @@
+using System.Globalization;
 using CommunityScriptHookVDotNetCore.Source;
 using System.Numerics;
 
@@ -12,53 +13,73 @@ internal enum PoolBackendKind
 internal readonly record struct PoolBackendLocation(
     LocalPoolKinds Kind,
     PoolBackendKind Backend,
-    nint Address);
+    nint Address,
+    string Pattern = "",
+    nint Match = 0);
 
 internal static class FunctionLocator
 {
-    internal static IEnumerable<nint> FindRelaxedMatches(ILocalMemory memory, string pattern, CancellationToken token)
+    internal static IEnumerable<(nint Address, string Pattern)> FindRelaxedMatches(ILocalMemory memory, string pattern, CancellationToken token)
     {
         string[] bytes = pattern.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (bytes.Length < 8) yield break;
         for (int index = Math.Max(3, bytes.Length / 2); index < bytes.Length - 2; index++)
         {
             token.ThrowIfCancellationRequested();
-            if (bytes[index].Contains('?')) continue;
+            if (bytes[index].Contains('?', StringComparison.Ordinal)) continue;
             string original = bytes[index];
             bytes[index] = "?";
+            string relaxed = string.Join(' ', bytes);
             var scan = memory is LocalMemoryService
-                ? LocalMemoryService.FindPatterns(string.Join(' ', bytes), 64, token)
-                : memory.FindPatterns(string.Join(' ', bytes), 64);
+                ? LocalMemoryService.FindPatterns(relaxed, 64, token)
+                : memory.FindPatterns(relaxed, 64);
             bytes[index] = original;
             if (!scan.IsSuccess) continue;
             foreach (nint match in scan.Value)
             {
                 token.ThrowIfCancellationRequested();
-                yield return match;
+                yield return (match, relaxed);
             }
         }
     }
 
     internal static string? FindHiddenFunctionEvidence(ILocalMemory memory, PatternAddressProfile profile,
-        string role, CancellationToken token)
+        string role, CancellationToken token, out string? pattern)
     {
+        pattern = null;
         if (Resolve(memory, profile).IsSuccess) return null;
-        HashSet<nint> candidates = [];
-        foreach (nint match in FindRelaxedMatches(memory, profile.Expression, token))
+        Dictionary<nint, string> candidates = [];
+        foreach (var (match, relaxed) in FindRelaxedMatches(memory, profile.Expression, token))
         {
             var candidate = ResolveAt(memory, match, profile);
-            if (candidate.IsSuccess) candidates.Add(candidate.Value);
+            if (candidate.IsSuccess) candidates.TryAdd(candidate.Value, relaxed);
         }
         if (candidates.Count != 1) return null;
-        nint address = candidates.Single();
+        var (address, found) = candidates.Single();
         if (!MemoryAccess.TryReadBuffer(address, 16, out var first) || token.WaitHandle.WaitOne(150) ||
             !memory.IsExecutableRange(address, 16) ||
             !MemoryAccess.TryReadBuffer(address, 16, out var second) || !first.AsSpan().SequenceEqual(second))
             return null;
+        pattern = found;
         return $"role={role}; code candidate=0x{address:X}; unique relaxed signature; executable stable prefix; execution=no; admission=no.";
     }
 
-    internal static LocalDataResult<nint> Resolve(ILocalMemory memory, PatternAddressProfile profile, Action? fallback = null)
+    internal static string? Narrow(ILocalMemory memory, nint match, string pattern)
+    {
+        const int step = 4, maximum = 64;
+        List<string> bytes = [.. pattern.Split(' ', StringSplitOptions.RemoveEmptyEntries)];
+        while (true)
+        {
+            string expression = string.Join(' ', bytes);
+            if (memory.FindPattern(expression) is { IsSuccess: true } found && found.Value == match) return expression;
+            if (bytes.Count + step > maximum || !MemoryAccess.TryReadBuffer(match + bytes.Count, step, out byte[] next)) return null;
+            bytes.AddRange(next.Select(value => value.ToString("X2", CultureInfo.InvariantCulture)));
+        }
+    }
+
+    internal static LocalDataResult<nint> Resolve(ILocalMemory memory, PatternAddressProfile profile,
+        ActiveMemoryProfile? active = null, string key = "",
+        Func<GameMemoryProfile, string, GameMemoryProfile>? write = null)
     {
         var primary = memory.FindPattern(profile.Expression);
         if (primary.IsSuccess)
@@ -66,19 +87,20 @@ internal static class FunctionLocator
             var direct = ResolveAt(memory, primary.Value, profile);
             if (direct.IsSuccess) return direct;
         }
-        fallback?.Invoke();
+        active?.ReportFallback(key);
         var matches = memory.FindPatterns(profile.Expression, 32);
         if (!matches.IsSuccess) return LocalDataResult<nint>.Failed(matches.Status);
-        HashSet<nint> addresses = [];
+        Dictionary<nint, nint> addresses = [];
         foreach (nint match in matches.Value)
         {
             var candidate = ResolveAt(memory, match, profile);
-            if (candidate.IsSuccess) addresses.Add(candidate.Value);
+            if (candidate.IsSuccess) addresses.TryAdd(candidate.Value, match);
         }
 
-        return addresses.Count == 1
-            ? LocalDataResult<nint>.Succeeded(addresses.Single())
-            : LocalDataResult<nint>.Failed(LocalDataStatus.VerificationFailed);
+        if (addresses.Count != 1) return LocalDataResult<nint>.Failed(LocalDataStatus.VerificationFailed);
+        var (address, source) = addresses.Single();
+        if (active is not null && write is not null) active.Promote(memory, key, source, profile.Expression, write);
+        return LocalDataResult<nint>.Succeeded(address);
     }
 
     private static LocalDataResult<nint> ResolveAt(ILocalMemory memory, nint match, PatternAddressProfile profile)
@@ -107,12 +129,13 @@ internal static class FunctionLocator
 
 internal sealed class EntityAddressResolver(
     ILocalMemory memory,
-    GameMemoryProfile profile) : ILocalEntityAddress
+    ActiveMemoryProfile profile) : ILocalEntityAddress
 {
     private readonly ILocalMemory _memory =
         memory ?? throw new ArgumentNullException(nameof(memory));
-    private readonly GameMemoryProfile _profile =
+    private readonly ActiveMemoryProfile _active =
         profile ?? throw new ArgumentNullException(nameof(profile));
+    private GameMemoryProfile Profile => _active.Current;
     private readonly Lock _gate = new();
     private nint _resolver;
 
@@ -135,10 +158,19 @@ internal sealed class EntityAddressResolver(
             handle);
     }
 
-    internal string? FindHiddenFunctionEvidence(CancellationToken token) =>
-        FunctionLocator.FindHiddenFunctionEvidence(_memory, _profile.EntityAddressResolver, "entity-address", token);
+    internal void Reset()
+    {
+        lock (_gate) _resolver = 0;
+    }
 
-    internal Action? AdmissionFallback { get; set; }
+    internal string? FindHiddenFunctionEvidence(CancellationToken token, ref GameMemoryProfile hidden)
+    {
+        string? evidence = FunctionLocator.FindHiddenFunctionEvidence(
+            _memory, Profile.EntityAddressResolver, "entity-address", token, out string? pattern);
+        if (pattern is not null)
+            hidden = hidden with { EntityAddressResolver = hidden.EntityAddressResolver with { Expression = pattern } };
+        return evidence;
+    }
 
     internal LocalDataResult<nint> ResolveFunction()
     {
@@ -150,7 +182,8 @@ internal sealed class EntityAddressResolver(
             }
 
             LocalDataResult<nint> resolved =
-                FunctionLocator.Resolve(_memory, _profile.EntityAddressResolver, AdmissionFallback);
+                FunctionLocator.Resolve(_memory, Profile.EntityAddressResolver, _active, "EntityAddressPattern",
+                    (p, v) => p with { EntityAddressResolver = p.EntityAddressResolver with { Expression = v } });
 
             if (!resolved.IsSuccess ||
                 !_memory.IsExecutableRange(resolved.Value, 1))
@@ -172,17 +205,28 @@ internal sealed class EntityAddressResolver(
 
 internal sealed class PoolBackendResolver(
     ILocalMemory memory,
-    GameMemoryProfile profile,
+    ActiveMemoryProfile profile,
     PoolVerification verification)
 {
     private readonly ILocalMemory _memory =
         memory ?? throw new ArgumentNullException(nameof(memory));
-    private readonly GameMemoryProfile _profile =
+    private readonly ActiveMemoryProfile _active =
         profile ?? throw new ArgumentNullException(nameof(profile));
+    private GameMemoryProfile Profile => _active.Current;
     private readonly Lock _gate = new();
     private readonly Dictionary<(LocalPoolKinds Kind, PoolBackendKind Backend), PoolBackendLocation[]> _poolCandidates = [];
     private nint _createGuid;
     private nint _scriptGuidPool;
+
+    internal void Reset()
+    {
+        lock (_gate)
+        {
+            _poolCandidates.Clear();
+            _createGuid = 0;
+            _scriptGuidPool = 0;
+        }
+    }
 
     internal LocalDataResult<PoolBackendLocation[]> ResolvePoolCandidates(
         LocalPoolKinds kind, PoolBackendKind backend)
@@ -198,15 +242,15 @@ internal sealed class PoolBackendResolver(
             HashSet<nint> seen = [];
             string primary = kind switch
             {
-                LocalPoolKinds.Peds => _profile.PedPoolPattern,
-                LocalPoolKinds.Objects => _profile.ObjectPoolPattern,
-                _ => _profile.VehicleAllocatorPattern
+                LocalPoolKinds.Peds => Profile.PedPoolPattern,
+                LocalPoolKinds.Objects => Profile.ObjectPoolPattern,
+                _ => Profile.VehicleAllocatorPattern
             };
             string[] patterns = backend is PoolBackendKind.PrimaryPattern
                 ? [primary]
-                : kind is LocalPoolKinds.Peds && _profile.IsEnhanced &&
-                  !string.IsNullOrWhiteSpace(_profile.PedPoolRecoveryPattern)
-                    ? [primary, _profile.PedPoolRecoveryPattern] : [primary];
+                : kind is LocalPoolKinds.Peds && Profile.IsEnhanced &&
+                  !string.IsNullOrWhiteSpace(Profile.PedPoolRecoveryPattern)
+                    ? [primary, Profile.PedPoolRecoveryPattern] : [primary];
             foreach (string pattern in patterns)
             {
                 nint[] matches;
@@ -226,10 +270,10 @@ internal sealed class PoolBackendResolver(
                 {
                     var decoded = kind is LocalPoolKinds.Vehicles
                         ? DecodeVehicleAllocator(match)
-                        : _profile.IsEnhanced
-                            ? DecodeEnhancedPool(match, kind is LocalPoolKinds.Peds ? _profile.PedPoolDecode : _profile.ObjectPoolDecode)
+                        : Profile.IsEnhanced
+                            ? DecodeEnhancedPool(match, kind is LocalPoolKinds.Peds ? Profile.PedPoolDecode : Profile.ObjectPoolDecode)
                             : DecodeLegacyPool(match);
-                    AddCandidate(candidates, seen, kind, backend, decoded);
+                    AddCandidate(candidates, seen, kind, backend, decoded, pattern, match);
                 }
             }
             if (candidates.Count == 0)
@@ -244,12 +288,12 @@ internal sealed class PoolBackendResolver(
     {
         string primary = kind switch
         {
-            LocalPoolKinds.Peds => _profile.PedPoolPattern,
-            LocalPoolKinds.Objects => _profile.ObjectPoolPattern,
-            _ => _profile.VehicleAllocatorPattern
+            LocalPoolKinds.Peds => Profile.PedPoolPattern,
+            LocalPoolKinds.Objects => Profile.ObjectPoolPattern,
+            _ => Profile.VehicleAllocatorPattern
         };
-        string[] patterns = kind == LocalPoolKinds.Peds && _profile.IsEnhanced
-            ? [primary, _profile.PedPoolRecoveryPattern] : [primary];
+        string[] patterns = kind == LocalPoolKinds.Peds && Profile.IsEnhanced
+            ? [primary, Profile.PedPoolRecoveryPattern] : [primary];
         HashSet<nint> known = [];
         foreach (var tier in new[] { PoolBackendKind.PrimaryPattern, PoolBackendKind.RecoveryPattern })
         {
@@ -261,43 +305,48 @@ internal sealed class PoolBackendResolver(
         foreach (string pattern in patterns)
         {
             if (string.IsNullOrWhiteSpace(pattern)) continue;
-            foreach (nint match in FunctionLocator.FindRelaxedMatches(_memory, pattern, token))
+            foreach (var (match, relaxed) in FunctionLocator.FindRelaxedMatches(_memory, pattern, token))
             {
                 var decoded = kind == LocalPoolKinds.Vehicles ? DecodeVehicleAllocator(match) :
-                    _profile.IsEnhanced ? DecodeEnhancedPool(match, kind == LocalPoolKinds.Peds ?
-                        _profile.PedPoolDecode : _profile.ObjectPoolDecode) : DecodeLegacyPool(match);
-                AddCandidate(result, known, kind, PoolBackendKind.RecoveryPattern, decoded);
+                    Profile.IsEnhanced ? DecodeEnhancedPool(match, kind == LocalPoolKinds.Peds ?
+                        Profile.PedPoolDecode : Profile.ObjectPoolDecode) : DecodeLegacyPool(match);
+                AddCandidate(result, known, kind, PoolBackendKind.RecoveryPattern, decoded, relaxed);
             }
         }
         return [.. result];
     }
 
-    internal string? FindHiddenGuidEvidence(CancellationToken token)
+    internal string? FindHiddenGuidEvidence(CancellationToken token, ref GameMemoryProfile hidden)
     {
         List<string> evidence = [];
         if (!ResolveCreateGuid().IsSuccess &&
-            FunctionLocator.FindHiddenFunctionEvidence(_memory, _profile.CreateGuid, "create-guid", token) is { } function)
+            FunctionLocator.FindHiddenFunctionEvidence(_memory, Profile.CreateGuid, "create-guid", token, out string? createGuid) is { } function)
+        {
             evidence.Add(function);
+            if (createGuid is not null)
+                hidden = hidden with { CreateGuid = hidden.CreateGuid with { Expression = createGuid } };
+        }
         if (!ResolveScriptGuidPool().IsSuccess)
         {
-            HashSet<nint> candidates = [];
-            foreach (string pattern in _profile.ScriptGuidPoolPatterns)
-                foreach (nint match in FunctionLocator.FindRelaxedMatches(_memory, pattern, token))
+            Dictionary<nint, string> candidates = [];
+            foreach (string pattern in Profile.ScriptGuidPoolPatterns)
+                foreach (var (match, relaxed) in FunctionLocator.FindRelaxedMatches(_memory, pattern, token))
                 {
                     var decoded = DecodeScriptGuidPool(match);
-                    if (decoded.IsSuccess && IsGuidPoolCandidate(decoded.Value)) candidates.Add(decoded.Value);
+                    if (decoded.IsSuccess && IsGuidPoolCandidate(decoded.Value)) candidates.TryAdd(decoded.Value, relaxed);
                 }
             if (candidates.Count == 1)
             {
-                nint address = candidates.Single();
+                var (address, found) = candidates.Single();
                 if (!token.WaitHandle.WaitOne(150) && IsGuidPoolCandidate(address))
+                {
                     evidence.Add($"role=script-guid-pool; candidate=0x{address:X}; structural observations=2; execution=no; admission=no.");
+                    hidden = hidden with { ScriptGuidPoolPatterns = [found, hidden.ScriptGuidPoolPatterns[1]] };
+                }
             }
         }
         return evidence.Count == 0 ? null : string.Join(Environment.NewLine, evidence);
     }
-
-    internal Action? AdmissionFallback { get; set; }
 
     internal LocalDataResult<nint> ResolveCreateGuid()
     {
@@ -310,7 +359,8 @@ internal sealed class PoolBackendResolver(
             }
 
             LocalDataResult<nint> result =
-                FunctionLocator.Resolve(_memory, _profile.CreateGuid, AdmissionFallback);
+                FunctionLocator.Resolve(_memory, Profile.CreateGuid, _active, "CreateGuidPattern",
+                    (p, v) => p with { CreateGuid = p.CreateGuid with { Expression = v } });
 
             if (result.IsSuccess &&
                 _memory.IsExecutableRange(result.Value, 1))
@@ -334,7 +384,7 @@ internal sealed class PoolBackendResolver(
             if (_scriptGuidPool > 0 &&
                 _memory.IsReadableRange(
                     _scriptGuidPool,
-                    _profile.ScriptGuidMinimumReadableSize))
+                    Profile.ScriptGuidMinimumReadableSize))
             {
                 return LocalDataResult<nint>.Succeeded(_scriptGuidPool);
             }
@@ -345,7 +395,7 @@ internal sealed class PoolBackendResolver(
             if (result.IsSuccess &&
                 _memory.IsReadableRange(
                     result.Value,
-                    _profile.ScriptGuidMinimumReadableSize))
+                    Profile.ScriptGuidMinimumReadableSize))
             {
                 _scriptGuidPool = result.Value;
                 return result;
@@ -364,12 +414,34 @@ internal sealed class PoolBackendResolver(
         HashSet<nint> seen,
         LocalPoolKinds kind,
         PoolBackendKind backend,
-        LocalDataResult<nint> result)
+        LocalDataResult<nint> result,
+        string pattern = "",
+        nint match = 0)
     {
         if (result.IsSuccess && result.Value > 0 && seen.Add(result.Value))
         {
-            candidates.Add(new(kind, backend, result.Value));
+            candidates.Add(new(kind, backend, result.Value, pattern, match));
         }
+    }
+
+    private static string KeyOf(LocalPoolKinds kind) => kind switch
+    {
+        LocalPoolKinds.Peds => "PedPoolPattern",
+        LocalPoolKinds.Objects => "ObjectPoolPattern",
+        _ => "VehiclePoolPattern"
+    };
+
+    internal void ReportFallback(LocalPoolKinds kind) => _active.ReportFallback(KeyOf(kind));
+
+    internal void Promote(PoolBackendLocation location)
+    {
+        if (location.Backend is not PoolBackendKind.RecoveryPattern) return;
+        _active.Promote(_memory, KeyOf(location.Kind), location.Match, location.Pattern, location.Kind switch
+        {
+            LocalPoolKinds.Peds => (p, v) => p with { PedPoolPattern = v },
+            LocalPoolKinds.Objects => (p, v) => p with { ObjectPoolPattern = v },
+            _ => (p, v) => p with { VehicleAllocatorPattern = v }
+        });
     }
 
 
@@ -382,7 +454,7 @@ internal sealed class PoolBackendResolver(
 
     private LocalDataResult<nint> ResolveScriptGuidPoolCandidate()
     {
-        foreach (string pattern in _profile.ScriptGuidPoolPatterns)
+        foreach (string pattern in Profile.ScriptGuidPoolPatterns)
         {
             var match = _memory.FindPattern(pattern);
             if (!match.IsSuccess) continue;
@@ -390,9 +462,9 @@ internal sealed class PoolBackendResolver(
             if (decoded.IsSuccess && IsGuidPoolCandidate(decoded.Value)) return decoded;
         }
 
-        AdmissionFallback?.Invoke();
-        HashSet<nint> candidates = [];
-        foreach (string pattern in _profile.ScriptGuidPoolPatterns)
+        _active.ReportFallback("ScriptGuidPoolPattern");
+        Dictionary<nint, (nint Match, string Pattern)> candidates = [];
+        foreach (string pattern in Profile.ScriptGuidPoolPatterns)
         {
             var matches = _memory.FindPatterns(pattern, 32);
             if (matches.Status == LocalDataStatus.VerificationFailed)
@@ -401,22 +473,28 @@ internal sealed class PoolBackendResolver(
             foreach (nint match in matches.Value)
             {
                 var decoded = DecodeScriptGuidPool(match);
-                if (decoded.IsSuccess && IsGuidPoolCandidate(decoded.Value)) candidates.Add(decoded.Value);
+                if (decoded.IsSuccess && IsGuidPoolCandidate(decoded.Value)) candidates.TryAdd(decoded.Value, (match, pattern));
             }
+        }
+        if (candidates.Count == 1)
+        {
+            var (match, pattern) = candidates.Values.Single();
+            _active.Promote(_memory, "ScriptGuidPoolPattern", match, pattern,
+                (p, v) => p with { ScriptGuidPoolPatterns = [v, p.ScriptGuidPoolPatterns[1]] });
         }
         return candidates.Count switch
         {
-            1 => LocalDataResult<nint>.Succeeded(candidates.Single()),
+            1 => LocalDataResult<nint>.Succeeded(candidates.Keys.Single()),
             0 => LocalDataResult<nint>.Failed(LocalDataStatus.DataUnavailable),
             _ => LocalDataResult<nint>.Failed(LocalDataStatus.VerificationFailed)
         };
     }
 
     private LocalDataResult<nint> DecodeScriptGuidPool(nint match) =>
-        _profile.IsEnhanced ? DecodeEnhancedPool(match, _profile.ScriptGuidPoolDecode) : DecodeLegacyPool(match);
+        Profile.IsEnhanced ? DecodeEnhancedPool(match, Profile.ScriptGuidPoolDecode) : DecodeLegacyPool(match);
 
     private bool IsGuidPoolCandidate(nint address) =>
-        _memory.IsReadableRange(address, _profile.ScriptGuidMinimumReadableSize) &&
+        _memory.IsReadableRange(address, Profile.ScriptGuidMinimumReadableSize) &&
         verification.CanCreateScriptGuid(address);
 
     private LocalDataResult<nint> DecodeEnhancedPool(
@@ -491,7 +569,7 @@ internal sealed class PoolBackendResolver(
                allocator.Value > 0 &&
                _memory.IsReadableRange(
                    allocator.Value,
-                   _profile.VehicleAllocatorMinimumReadableSize)
+                   Profile.VehicleAllocatorMinimumReadableSize)
             ? allocator
             : LocalDataResult<nint>.Failed(
                 LocalDataStatus.VerificationFailed);
@@ -630,15 +708,16 @@ internal readonly record struct PoolAdmissionProbe(
 
 internal sealed class PoolVerification(
     ILocalMemory memory,
-    GameMemoryProfile profile)
+    ActiveMemoryProfile profile)
 {
     private const int MaximumPlausibleCapacity = 1_000_000;
     private const uint GuidSafetyReserve = 256;
 
     private readonly ILocalMemory _memory =
         memory ?? throw new ArgumentNullException(nameof(memory));
-    private readonly GameMemoryProfile _profile =
+    private readonly ActiveMemoryProfile _active =
         profile ?? throw new ArgumentNullException(nameof(profile));
+    private GameMemoryProfile Profile => _active.Current;
 
     internal LocalDataResult<LocalPoolStatistics> ReadStatistics(
         LocalPoolKinds kind,
@@ -742,7 +821,7 @@ internal sealed class PoolVerification(
         int wordCount;
         try
         {
-            pointerBytes = checked((int)size * IntPtr.Size);
+            pointerBytes = checked((int)size * nint.Size);
             wordCount = checked(((int)size + 31) / 32);
         }
         catch (OverflowException)
@@ -869,7 +948,7 @@ internal sealed class PoolVerification(
 
         if (!MemoryAccess.TryAdd(
                 view.PoolAddress,
-                checked((long)index * IntPtr.Size),
+                checked((long)index * nint.Size),
                 out nint pointerAddress))
         {
             return LocalDataResult<PoolSlotProbe>.Failed(
@@ -900,7 +979,7 @@ internal sealed class PoolVerification(
                     pointerAddress,
                     ulong.MaxValue,
                     rawEntity,
-                    IntPtr.Size)));
+                    nint.Size)));
     }
 
     internal LocalDataResult<PoolAdmissionProbe> ReadAdmissionProbe(
@@ -1027,7 +1106,7 @@ internal sealed class PoolVerification(
     internal bool CanCreateScriptGuid(
         nint guidPool)
     {
-        ScriptGuidPoolLayout layout = _profile.ScriptGuidPool;
+        ScriptGuidPoolLayout layout = Profile.ScriptGuidPool;
 
         if (!TryReadUInt32(guidPool, layout.MaxCountOffset, out uint maxCount) ||
             !TryReadUInt32(guidPool, layout.ItemCountOffset, out uint rawItemCount))
@@ -1113,7 +1192,7 @@ internal sealed class PoolVerification(
         itemSize = 0;
         itemCount = 0;
 
-        FwPoolLayout layout = _profile.FwPool;
+        FwPoolLayout layout = Profile.FwPool;
 
         if (!TryReadPointer(pool, layout.PoolStartOffset, out poolStart) ||
             !TryReadPointer(pool, layout.ByteArrayOffset, out byteArray) ||
@@ -1141,7 +1220,7 @@ internal sealed class PoolVerification(
         size = 0;
         itemCount = 0;
 
-        VehiclePoolLayout layout = _profile.VehiclePool;
+        VehiclePoolLayout layout = Profile.VehiclePool;
 
         return TryReadPointer(
                    allocator,
@@ -1161,7 +1240,7 @@ internal sealed class PoolVerification(
                    out itemCount) &&
                IsPlausiblePoolShape(
                    size,
-                   (uint)IntPtr.Size,
+                   (uint)nint.Size,
                    itemCount);
     }
 
@@ -1170,7 +1249,7 @@ internal sealed class PoolVerification(
         if (entity <= 0 ||
             !_memory.IsReadableRange(
                 entity,
-                checked((nuint)IntPtr.Size)))
+                checked((nuint)nint.Size)))
         {
             return false;
         }
@@ -1178,7 +1257,7 @@ internal sealed class PoolVerification(
         LocalDataResult<nint> virtualTable =
             _memory.ReadPointer(entity);
         if (!virtualTable.IsSuccess || virtualTable.Value <= 0 ||
-            !_memory.IsReadableRange(virtualTable.Value, (nuint)IntPtr.Size)) return false;
+            !_memory.IsReadableRange(virtualTable.Value, (nuint)nint.Size)) return false;
         var entry = _memory.ReadPointer(virtualTable.Value);
         return entry.IsSuccess && _memory.IsExecutableRange(entry.Value, 1);
     }
@@ -1264,30 +1343,28 @@ internal sealed class PoolVerification(
 internal sealed class EntityReferences : ILocalEntityReferences
 {
     private readonly IGameThreadReferenceTransport? _transport;
-    private readonly GameThreadReferenceFunctions _functions;
-    public bool IsAvailable { get; }
+    private readonly Lazy<GameThreadReferenceFunctions?> _resolved;
+    private GameThreadReferenceFunctions Functions => _resolved.Value.GetValueOrDefault();
+    public bool IsAvailable => _resolved.Value is not null;
 
-    internal EntityReferences(ILocalMemory memory, GameMemoryProfile profile,
+    internal EntityReferences(ILocalMemory memory, ActiveMemoryProfile profile,
         EntityAddressResolver entities, IGameThreadReferenceTransport? transport)
     {
         _transport = transport;
-        if (transport is null) return;
+        _resolved = new(() => transport is null ? null : Locate(memory, profile.Current, entities));
+    }
+
+    private static GameThreadReferenceFunctions? Locate(ILocalMemory memory, GameMemoryProfile profile,
+        EntityAddressResolver entities)
+    {
         var resolver = entities.ResolveFunction();
-        if (!resolver.IsSuccess || !memory.IsExecutableRange(resolver.Value, 1)) return;
-        nint attach, detach = 0;
-        if (profile.IsEnhanced)
-        {
-            var anchor = memory.FindPattern("48 8B 14 08 48 89 F1 E8 ? ? ? ?");
-            if (!anchor.IsSuccess || !TryCall(memory, anchor.Value, 7, out attach)) return;
-        }
-        else
-        {
-            var anchor = memory.FindPattern("74 27 48 8D 7E 18 48 8B 0F 48 3B CB 74 1B");
-            if (!anchor.IsSuccess || !TryCall(memory, anchor.Value, 0x24, out attach) ||
-                !TryCall(memory, anchor.Value, 0x16, out detach) || attach == detach) return;
-        }
-        _functions = new(resolver.Value, attach, detach, profile.IsEnhanced);
-        IsAvailable = true;
+        if (!resolver.IsSuccess || !memory.IsExecutableRange(resolver.Value, 1)) return null;
+        nint detach = 0;
+        var anchor = memory.FindPattern(profile.EntityReferencePattern);
+        if (!anchor.IsSuccess || !TryCall(memory, anchor.Value, profile.EntityReferenceCalls[0], out nint attach) ||
+            !profile.IsEnhanced && (!TryCall(memory, anchor.Value, profile.EntityReferenceCalls[1], out detach) || attach == detach))
+            return null;
+        return new(resolver.Value, attach, detach, profile.IsEnhanced);
     }
 
     private static bool TryCall(ILocalMemory memory, nint anchor, int offset, out nint target)
@@ -1304,11 +1381,11 @@ internal sealed class EntityReferences : ILocalEntityReferences
     }
 
     public GameThreadReferenceResult Create(ulong hash, IReadOnlyList<ulong> arguments, nint slot) =>
-        IsAvailable ? _transport!.BindNativeResult(hash, arguments, _functions, slot) :
+        IsAvailable ? _transport!.BindNativeResult(hash, arguments, Functions, slot) :
             new(GameThreadReferenceStatus.Unavailable, 0);
 
     public GameThreadReferenceResult Resolve(ulong hash, int handle, nint slot,
         GameThreadReferenceOperation operation, ulong rejectPredicate) =>
-        IsAvailable ? _transport!.ResolveBoundNative(hash, handle, _functions, slot, operation, rejectPredicate) :
+        IsAvailable ? _transport!.ResolveBoundNative(hash, handle, Functions, slot, operation, rejectPredicate) :
             new(GameThreadReferenceStatus.Unavailable, handle);
 }

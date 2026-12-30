@@ -154,19 +154,15 @@ public sealed class ResourceScope
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumOperations);
         RequestClose(entityOperation);
-        var result = CloseCore(entityOperation, ref maximumOperations);
+        var result = CloseCore(ref maximumOperations);
         if (result is ResolutionResult.Resolved or ResolutionResult.Absent)
             DetachClosedScope();
         return result;
     }
 
-    private ResolutionResult CloseCore(ResourceResolutionKind? entityOperation, ref int budget)
+    private ResolutionResult CloseCore(ref int budget)
     {
-        if (entityOperation is null)
-        {
-            throw new ArgumentNullException(nameof(entityOperation));
-        }
-
+        ResourceResolutionKind? entityOperation;
         ResourceId[] ids;
         ResourceScope[] children;
         lock (_gate)
@@ -185,7 +181,7 @@ public sealed class ResourceScope
         ResolutionResult result = ResolutionResult.Resolved;
         foreach (var child in children)
         {
-            var childResult = child.CloseCore(entityOperation, ref budget);
+            var childResult = child.CloseCore(ref budget);
             if (childResult is ResolutionResult.Resolved or ResolutionResult.Absent)
                 child.DetachClosedScope();
             result = Combine(result, childResult);

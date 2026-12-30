@@ -9,18 +9,15 @@ internal readonly record struct ConsoleKey(int VirtualKey, string Text);
 internal sealed class ConsoleInput : IDisposable
 {
     private readonly IScriptHookInput _input;
-    private readonly IInputAction? _toggle;
+    private readonly KeyPress? _toggle;
     private readonly int _toggleVirtualKey;
     private readonly byte[] _keyboard = new byte[256];
     private readonly bool[] _previous = new bool[256];
     private readonly bool[] _heldAtOpen = new bool[256];
     private readonly long[] _repeatAt = new long[256];
     private readonly char[] _translation = new char[16];
-    private bool _toggleArmed;
-    private bool _toggleWasDown;
     private bool _typingBaseline;
     private bool _disposed;
-    internal bool HasBinding => _toggle is not null;
 
     internal ConsoleInput(IScriptHookInput input, string bindingText, IRuntimeDiagnosticSink diagnostics)
     {
@@ -32,7 +29,7 @@ internal sealed class ConsoleInput : IDisposable
                 binding = new GameControlBinding(game.Control, GameControlReadMode.DisabledAware);
             if (binding is DeviceControlBinding device && device.Control.DeviceKind == InputDeviceKind.Keyboard)
                 _toggleVirtualKey = device.Control.Code;
-            _toggle = input.Create(new InputActionBinding("DeveloperConsole.Toggle", [binding]));
+            _toggle = new(input.Create(new InputActionBinding("DeveloperConsole.Toggle", [binding])));
         }
         catch (Exception ex) when (ex is FormatException or ArgumentException)
         {
@@ -50,28 +47,10 @@ internal sealed class ConsoleInput : IDisposable
             ResetToggle();
             return false;
         }
-        InputState sample = _toggle.State;
-        if (!sample.IsAvailable || sample.FrameIndex != frameIndex)
-        {
-            ResetToggle();
-            return false;
-        }
-        if (!sample.IsDown)
-        {
-            _toggleArmed = true;
-            _toggleWasDown = false;
-            return false;
-        }
-        bool pressed = _toggleArmed && !_toggleWasDown;
-        _toggleWasDown = true;
-        return pressed;
+        return _toggle.Read(frameIndex);
     }
 
-    internal void ResetToggle()
-    {
-        _toggleArmed = false;
-        _toggleWasDown = false;
-    }
+    internal void ResetToggle() => _toggle?.Reset();
 
     internal void BeginTyping() => _typingBaseline = false;
     internal void EndTyping()
@@ -138,7 +117,7 @@ internal sealed class ConsoleInput : IDisposable
     }
 
     private bool IsDown(int key) => (_keyboard[key] & 0x80) != 0;
-    private static bool IsNavigation(int key) => key is 0x08 or 0x21 or 0x22 or 0x23 or 0x24 or 0x25 or 0x26 or 0x27 or 0x28 or 0x2E;
+    private static bool IsNavigation(int key) => key is 0x08 or 0x09 or 0x21 or 0x22 or 0x23 or 0x24 or 0x25 or 0x26 or 0x27 or 0x28 or 0x2E;
     private static bool IsEditorKey(int key) => IsNavigation(key) || key is 0x0D or 0x1B or 0x20 ||
         key is >= 0x30 and <= 0x5A || key is >= 0x60 and <= 0x6F || key is >= 0xBA and <= 0xC0 ||
         key is >= 0xDB and <= 0xDF || key == 0xE2;
@@ -151,5 +130,113 @@ internal sealed class ConsoleInput : IDisposable
         EndTyping();
         ResetToggle();
         _toggle?.Dispose();
+    }
+}
+
+internal sealed class KeyPress(IInputAction action) : IDisposable
+{
+    private bool _armed;
+    private bool _wasDown;
+
+    internal bool Read(ulong frameIndex)
+    {
+        InputState sample = action.State;
+        if (!sample.IsAvailable || sample.FrameIndex != frameIndex)
+        {
+            Reset();
+            return false;
+        }
+        if (!sample.IsDown)
+        {
+            (_armed, _wasDown) = (true, false);
+            return false;
+        }
+        bool pressed = _armed && !_wasDown;
+        _wasDown = true;
+        return pressed;
+    }
+
+    internal void Reset() => (_armed, _wasDown) = (false, false);
+    public void Dispose() => action.Dispose();
+}
+
+internal sealed class KeyBindings : IDisposable
+{
+    private readonly IScriptHookInput _input;
+    private readonly string _directory;
+    private readonly string _consoleKey;
+    private readonly Dictionary<string, (KeyPress Key, string Command)> _bindings = [with(StringComparer.OrdinalIgnoreCase)];
+
+    internal KeyBindings(ConsoleCommands commands, IScriptHookInput input, ConsoleConfiguration configuration,
+        string directory, IRuntimeDiagnosticSink diagnostics)
+    {
+        _input = input;
+        _directory = directory;
+        _consoleKey = configuration.ConsoleInput;
+        foreach (var (key, command) in configuration.KeyBindings)
+            try { _bindings.Add(key, (Create(key), command)); }
+            catch (Exception exception) when (exception is FormatException or ArgumentException)
+            {
+                diagnostics.Warning("DeveloperConsole", $"BindKey {key} was ignored: {exception.Message}");
+            }
+        commands.Add("BindKey", "BindKey Key \"command\" - save a key in DeveloperConsole.ini; BindKey alone lists the keys.", Bind);
+        commands.Add("UnbindKey", "UnbindKey Key - remove a saved key.", Unbind, words => words.Count == 1 ? _bindings.Keys : []);
+    }
+
+    private KeyPress Create(string key)
+    {
+        if (key.Equals(_consoleKey, StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("This key opens the console.");
+        InputBinding[] inputs = [.. key.Split('+').Select(_input.Parse)];
+        InputActionBinding binding = new("DeveloperConsole." + key, inputs);
+        return new(inputs.Length == 1 ? _input.Create(binding) : _input.CreateChord(binding));
+    }
+
+    private object? Bind(IReadOnlyList<object> arguments)
+    {
+        if (arguments.Count == 0)
+            return _bindings.Count == 0 ? "No keys are bound." : string.Join('\n', _bindings.Select(item => $"{item.Key} = {item.Value.Command}"));
+        if (arguments is not [_, string command]) throw new ArgumentException("Use: BindKey F6 \"RunCommands Name\"");
+        string key = KeyName(arguments[0]);
+        KeyPress created = Create(key);
+        try { ConsoleConfiguration.SetBinding(_directory, key, command); }
+        catch { created.Dispose(); throw; }
+        if (_bindings.Remove(key, out var previous)) previous.Key.Dispose();
+        _bindings.Add(key, (created, command));
+        return $"{key} = {command}";
+    }
+
+    private object? Unbind(IReadOnlyList<object> arguments)
+    {
+        if (arguments.Count != 1) throw new ArgumentException("Use: UnbindKey F6");
+        string key = KeyName(arguments[0]);
+        ConsoleConfiguration.SetBinding(_directory, key, null);
+        if (!_bindings.Remove(key, out var previous)) return $"{key} was not bound.";
+        previous.Key.Dispose();
+        return $"{key} is free.";
+    }
+
+    private static string KeyName(object value)
+    {
+        string key = ConsoleCommands.Format(value);
+        return ConsoleConfiguration.IsKey(key) ? key : throw new ArgumentException($"'{key}' is not a key name.");
+    }
+
+    internal IReadOnlyList<string> ReadPressed(ulong frameIndex)
+    {
+        List<string>? pressed = null;
+        foreach (var (key, command) in _bindings.Values)
+            if (key.Read(frameIndex)) (pressed ??= []).Add(command);
+        return pressed ?? (IReadOnlyList<string>)[];
+    }
+
+    internal void Reset()
+    {
+        foreach (var (key, _) in _bindings.Values) key.Reset();
+    }
+
+    public void Dispose()
+    {
+        foreach (var (key, _) in _bindings.Values) key.Dispose();
+        _bindings.Clear();
     }
 }

@@ -32,6 +32,7 @@ internal static class NativeAbi
     internal const int ArgumentCapacity = 48;
     internal const int ProbeCapacity = 576;
     internal const uint EntityDamageMetadataEventId = 0xFFFF0001u;
+    internal const uint GunTaskStartedEventId = 0xFFFF0002u;
 
     internal const int SizeOffset = 0;
     internal const int FlagsOffset = 4;

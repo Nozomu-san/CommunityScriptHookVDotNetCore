@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 
@@ -196,6 +197,24 @@ public interface IRuntimeServiceRegistry
         where TService : class;
 }
 
+public interface IRuntimeRestart
+{
+    bool Request(string source, string reason);
+}
+
+public static class RuntimeRestart
+{
+    public static void Request(IRuntimeServiceRegistry services, string source, string reason)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        bool automatic = services.TryGet<IRuntimeRestart>(out var restart) && restart.Request(source, reason);
+        if (services.TryGet<IRuntimeWarningSink>(out var log))
+            log.Warning($"Restart required: {reason} " + (automatic
+                ? "The game will restart in a few seconds."
+                : "Please close the game and start it again."), source);
+    }
+}
+
 public readonly record struct RuntimeExtensionFrameContext(
     ulong HostFrameIndex,
     long PerformanceCounter,
@@ -292,39 +311,16 @@ public enum ScriptPackageKind
 public enum ScriptLifecycleTransitionReason
 {
     ManualReload,
-    AutomaticReload,
-    ManualRestart
+    AutomaticReload
 }
 
 public sealed record ScriptLifecycleTransitionPlan(
     ScriptLifecycleTransitionReason Reason,
-    IReadOnlyList<string>? TargetPackages = null,
     string? RequestedBy = null)
 {
     public int SourceChangeCount { get; init; }
     public string? StartingNotification { get; init; }
     public string? CompletedNotification { get; init; }
-
-    public ScriptLifecycleTransitionPlan(
-        ScriptLifecycleTransitionReason reason,
-        IReadOnlyList<string>? targetPackages,
-        string? requestedBy,
-        int sourceChangeCount,
-        string? startingNotification,
-        string? completedNotification) : this(reason, targetPackages, requestedBy, sourceChangeCount)
-    {
-        StartingNotification = startingNotification;
-        CompletedNotification = completedNotification;
-    }
-
-    public ScriptLifecycleTransitionPlan(
-        ScriptLifecycleTransitionReason reason,
-        IReadOnlyList<string>? targetPackages,
-        string? requestedBy,
-        int sourceChangeCount) : this(reason, targetPackages, requestedBy)
-    {
-        SourceChangeCount = sourceChangeCount;
-    }
 }
 
 public sealed record ScriptLifecycleTransitionResult(
@@ -337,6 +333,9 @@ public sealed record ScriptLifecycleTransitionResult(
     IReadOnlyList<string> FailedPackages)
 {
     public bool Succeeded => FailedPackages.Count == 0;
+    public IReadOnlyList<string> RetainedPackages { get; init; } = [];
+    public IReadOnlyList<string> IsolatedPackages { get; init; } = [];
+    public IReadOnlyList<string> InertPackages { get; init; } = [];
 }
 
 public enum ScriptLifecycleTransitionOperationState
@@ -381,6 +380,140 @@ public interface IReloadRuntimeHost
     IReadOnlyList<ScriptLifecycleTransitionOperationSnapshot> SnapshotOperations();
 
     void Acknowledge(ScriptLifecycleTransitionOperationId operationId);
+
+    bool ProvidesCapability(string capability);
+
+    bool IsReady { get; }
+
+    IReadOnlyList<string> RetainedImages { get; }
+
+    void ReleaseRetainedImages();
+}
+
+public sealed record RuntimeCommand(string Name, string Usage, Func<IReadOnlyList<object>, object?> Execute)
+{
+    public Func<IReadOnlyList<string>, IEnumerable<string>>? Complete { get; init; }
+    public Func<IReadOnlyList<string>, string?>? Describe { get; init; }
+    public Delegate? Method { get; init; }
+    public Func<IDisposable>? Enter { get; init; }
+
+    public static RuntimeCommand Create(string name, string description, Delegate method)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        var words = method.Method.GetParameters().Select(parameter =>
+            parameter.HasDefaultValue || Nullable.GetUnderlyingType(parameter.ParameterType) is not null ? $"[{parameter.Name}]" : parameter.Name);
+        return new(name, $"{string.Join(' ', words.Prepend(name))} - {description}",
+            static _ => throw new NotSupportedException("This command is run through its method.")) { Method = method };
+    }
+}
+
+public interface IRuntimeCommands
+{
+    IReadOnlyList<RuntimeCommand> Commands { get; }
+    IDisposable Register(RuntimeCommand command);
+}
+
+public interface IGameTargets
+{
+    IReadOnlyList<string> Names { get; }
+    bool IsTarget(string word);
+    IReadOnlyList<int> Find(string word, string kind);
+}
+
+public sealed record GameModelName(uint Hash, string Name, string Group);
+
+public interface IGameModelCatalog
+{
+    bool IsReady { get; }
+    IReadOnlyList<GameModelName> Vehicles { get; }
+    IReadOnlyList<GameModelName> Weapons { get; }
+    IReadOnlyList<GameModelName> WeaponComponents { get; }
+    void Prepare();
+    bool AllowOnlineVehicles();
+}
+
+public sealed record RuntimeCallable(string Owner, Type Type, object? Instance, Func<IDisposable> Enter);
+
+public interface IRuntimeCallables
+{
+    IEnumerable<RuntimeCallable> Find();
+}
+
+internal sealed class RuntimeCallables(RuntimeServiceRegistry services, RuntimeExtensionManager extensions,
+    PackageManager packages) : IRuntimeCallables
+{
+    public IEnumerable<RuntimeCallable> Find() =>
+        [.. services.Callables, .. extensions.Callables, .. packages.Callables];
+
+    internal static IEnumerable<RuntimeCallable> StaticClasses(string owner, Assembly? assembly) =>
+        (assembly?.GetExportedTypes() ?? []).Where(type => type is { IsClass: true, IsAbstract: true, IsSealed: true, IsGenericType: false })
+            .Select(type => new RuntimeCallable(owner, type, null, NoScope));
+
+    internal static IDisposable NoScope() => EmptyScope.Instance;
+
+    private sealed class EmptyScope : IDisposable
+    {
+        internal static readonly EmptyScope Instance = new();
+        public void Dispose() { }
+    }
+}
+
+internal sealed class RuntimeCommandRegistry : IRuntimeCommands
+{
+    private readonly Lock _gate = new();
+    private readonly Dictionary<string, (RuntimeCommand Command, Func<bool> IsAvailable)> _commands = [with(StringComparer.OrdinalIgnoreCase)];
+
+    public IReadOnlyList<RuntimeCommand> Commands
+    {
+        get
+        {
+            (RuntimeCommand Command, Func<bool> IsAvailable)[] all;
+            lock (_gate) all = [.. _commands.Values];
+            return [.. all.Where(item => item.IsAvailable()).Select(item => item.Command)];
+        }
+    }
+
+    public IDisposable Register(RuntimeCommand command)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        var owner = ScriptResourceContext.Owner;
+        var scope = owner as IRuntimeResourceScope;
+        if (owner is not null && command.Method is not null) command = command with { Enter = () => ScriptResourceContext.Enter(owner) };
+        return Register(command, () => scope is not { IsCompleted: true });
+    }
+
+    internal IRuntimeCommands For(Func<bool> isAvailable) => new OwnedCommands(this, isAvailable);
+
+    private sealed class OwnedCommands(RuntimeCommandRegistry registry, Func<bool> isAvailable) : IRuntimeCommands
+    {
+        public IReadOnlyList<RuntimeCommand> Commands => registry.Commands;
+        public IDisposable Register(RuntimeCommand command) => registry.Register(command, isAvailable);
+    }
+
+    private Registration Register(RuntimeCommand command, Func<bool> isAvailable)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        ArgumentNullException.ThrowIfNull(command.Execute);
+        if (string.IsNullOrEmpty(command.Name) || !command.Name.All(char.IsAsciiLetterOrDigit))
+            throw new ArgumentException("A command name uses letters and digits only.", nameof(command));
+        lock (_gate)
+        {
+            if (_commands.TryGetValue(command.Name, out var current) && current.IsAvailable())
+                throw new InvalidOperationException($"Command '{command.Name}' is already registered.");
+            _commands[command.Name] = (command, isAvailable);
+        }
+        return new Registration(this, command);
+    }
+
+    private sealed class Registration(RuntimeCommandRegistry owner, RuntimeCommand command) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (owner._gate)
+                if (owner._commands.TryGetValue(command.Name, out var current) && ReferenceEquals(current.Command, command))
+                    owner._commands.Remove(command.Name);
+        }
+    }
 }
 
 internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
@@ -402,9 +535,20 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
     internal RuntimeServiceRegistry()
     {
         ScriptServices = new ScriptServiceView(this);
+        Register<IRuntimeCommands>(new RuntimeCommandRegistry());
     }
 
     internal IScriptServices ScriptServices { get; }
+
+    internal IReadOnlyList<RuntimeCallable> Callables
+    {
+        get
+        {
+            lock (_gate)
+                return [.. _services.Where(item => item.Value.ScriptVisible && item.Value.Owner != CoreOwner && item.Key.IsVisible)
+                    .Select(item => new RuntimeCallable(item.Value.Owner, item.Key, item.Value.Service, RuntimeCallables.NoScope))];
+        }
+    }
 
     internal IScriptEventFeed EventFeed => _eventBroker;
 
@@ -670,6 +814,11 @@ internal sealed class RuntimeServiceRegistry : IRuntimeServiceRegistry
             {
                 service = null;
                 return false;
+            }
+            if (contract == typeof(IRuntimeCommands) && owner.TryGet<IRuntimeCommands>(out var commands))
+            {
+                service = (TService)((RuntimeCommandRegistry)commands).For(() => owner.IsOwnerScopeActive(ownerId, ownerEpoch));
+                return true;
             }
             if (contract == typeof(IRuntimeEventPublisher))
             {

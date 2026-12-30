@@ -244,9 +244,6 @@ type internal DeviceInputReader() =
                 pointerState <- PointerState.Unavailable frame.FrameIndex
                 Array.Clear(controllerAvailable)
                 Array.Clear(controllerNextProbe)
-            elif not controllerDemand then
-                Array.Clear(controllerAvailable)
-                Array.Clear(controllerNextProbe)
 
             if foreground then
                 let mutable point = NativePoint()

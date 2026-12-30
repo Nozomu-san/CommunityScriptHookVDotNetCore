@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Collections.ObjectModel;
 using System.Reflection;
 using System.Reflection.Metadata;
@@ -846,10 +847,6 @@ internal static class RuntimeDependencyResolver
         {
             return false;
         }
-        if (requested.Version is not null && requested.Version != candidate.Version)
-        {
-            return false;
-        }
         if (!string.IsNullOrEmpty(requested.CultureName) &&
             !requested.CultureName.Equals(
                 candidate.CultureName,
@@ -870,7 +867,7 @@ internal static class RuntimeDependencyResolver
         out InstalledVersion version)
     {
         version = default;
-        int separator = text.IndexOf('-');
+        int separator = text.IndexOf('-', StringComparison.Ordinal);
         string numericText = separator < 0 ? text : text[..separator];
         string? prerelease = separator < 0 ? null : text[(separator + 1)..];
         if (!Version.TryParse(numericText, out Version? numeric) ||
@@ -1110,7 +1107,7 @@ internal sealed class RuntimeImageAdmission(string rootDirectory, RuntimeLog run
                 token.ThrowIfCancellationRequested();
                 bool direct = string.Equals(Path.GetDirectoryName(path), directory, StringComparison.OrdinalIgnoreCase);
                 byte[] image;
-                try { image = ReadImage(path); }
+                try { image = ReadImage(path, token); }
                 catch (Exception error) when (CapturedImage.IsBlockedByOperatingSystem(error) ||
                     error is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException)
                 {
@@ -1121,7 +1118,7 @@ internal sealed class RuntimeImageAdmission(string rootDirectory, RuntimeLog run
                 byte[]? symbols = null;
                 if (direct)
                 {
-                    try { symbols = ReadImage(Path.ChangeExtension(path, ".pdb")); }
+                    try { symbols = ReadImage(Path.ChangeExtension(path, ".pdb"), token); }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
                 }
                 images.Add(new(path, image, symbols));
@@ -1161,12 +1158,31 @@ internal sealed class RuntimeImageAdmission(string rootDirectory, RuntimeLog run
         return new(admitted, denied);
     }
 
-    private static byte[] ReadImage(string path)
+    private static readonly TimeSpan BusyFileLimit = TimeSpan.FromSeconds(5);
+
+    private static FileStream OpenImage(string path, CancellationToken token)
+    {
+        long startedAt = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                return new(path, FileMode.Open, FileAccess.Read,
+                    FileShare.Read | FileShare.Delete, 65536, FileOptions.SequentialScan);
+            }
+            catch (IOException error) when (error.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021) &&
+                Stopwatch.GetElapsedTime(startedAt) < BusyFileLimit)
+            {
+                if (token.WaitHandle.WaitOne(50)) token.ThrowIfCancellationRequested();
+            }
+        }
+    }
+
+    private static byte[] ReadImage(string path, CancellationToken token)
     {
         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
             throw new IOException($"Refusing linked image '{path}'.");
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
-            FileShare.Read | FileShare.Delete, 65536, FileOptions.SequentialScan);
+        using var stream = OpenImage(path, token);
         byte[] bytes = GC.AllocateUninitializedArray<byte>(checked((int)stream.Length));
         try
         {

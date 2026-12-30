@@ -1,4 +1,5 @@
 using CommunityScriptHookVDotNetCore.Source;
+using System.Diagnostics;
 using System.Reflection;
 
 [assembly: AssemblyMetadata("CSHVDNC.Role", "RuntimeExtension")]
@@ -18,6 +19,7 @@ namespace Alloc8orStandardNatives.Source;
 internal sealed class NativeExtension : IScript4RuntimeExtension
 {
     private IDisposable? _admissionLease;
+    private GameRestart? _restart;
     private bool _initialized;
 
     public async Task InitializeAsync(
@@ -59,6 +61,9 @@ internal sealed class NativeExtension : IScript4RuntimeExtension
             context.Services.Register<INativeDatabaseInfo>(catalog);
             context.Services.RegisterRuntimeOnly<IKnownNativeInvoker>(known);
             context.Services.Register<IStandardNatives>(services);
+            GameRestart restart = new(context.Services.GetRequired<IRuntimeWarningSink>());
+            context.Services.RegisterRuntimeOnly<IRuntimeRestart>(restart);
+            _restart = restart;
             _admissionLease = admissionLease;
             admissionLease = null;
             _initialized = true;
@@ -71,9 +76,7 @@ internal sealed class NativeExtension : IScript4RuntimeExtension
         }
     }
 
-    public void AdvanceHostFrame(RuntimeExtensionFrameContext context)
-    {
-    }
+    public void AdvanceHostFrame(RuntimeExtensionFrameContext context) => _restart?.Advance();
 
     public Task ShutdownAsync()
     {
@@ -81,10 +84,37 @@ internal sealed class NativeExtension : IScript4RuntimeExtension
         {
             _admissionLease?.Dispose();
             _admissionLease = null;
+            _restart = null;
             StandardNatives.Unbind();
             _initialized = false;
         }
 
         return Task.CompletedTask;
+    }
+}
+
+internal sealed class GameRestart(IRuntimeWarningSink log) : IRuntimeRestart
+{
+    private const int NoticeSeconds = 3;
+    private long _dueAt;
+    private bool _called;
+
+    public bool Request(string source, string reason)
+    {
+        Interlocked.CompareExchange(ref _dueAt, Stopwatch.GetTimestamp() + NoticeSeconds * Stopwatch.Frequency, 0);
+        return true;
+    }
+
+    internal void Advance()
+    {
+        long dueAt = Volatile.Read(ref _dueAt);
+        if (_called || dueAt == 0 || Stopwatch.GetTimestamp() < dueAt) return;
+        _called = true;
+        try { StandardNatives.RESTART_GAME(); }
+        catch (Exception exception)
+        {
+            log.Warning($"Restart required, but the game could not restart itself: {exception.Message} " +
+                "Please close the game and start it again.", "Alloc8orStandardNatives");
+        }
     }
 }

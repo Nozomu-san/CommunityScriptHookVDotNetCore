@@ -168,12 +168,11 @@ namespace
             return GuardedInvokeResult::GuardRejected;
         }
 
-        std::uintptr_t virtualTable = 0;
+        std::uintptr_t firstMethod = 0;
         __try
         {
-            virtualTable =
-                *reinterpret_cast<const std::uintptr_t*>(
-                    static_cast<std::uintptr_t>(rawArgument));
+            firstMethod = **reinterpret_cast<const std::uintptr_t* const*>(
+                static_cast<std::uintptr_t>(rawArgument));
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
@@ -181,7 +180,7 @@ namespace
         }
 
         if (!IsExecutableAddress(
-                static_cast<std::uint64_t>(virtualTable)))
+                static_cast<std::uint64_t>(firstMethod)))
         {
             return GuardedInvokeResult::GuardRejected;
         }
@@ -252,8 +251,8 @@ namespace
         if (request.ArgumentCount < 6 || request.RequestedResultCount != 2 || request.Target == 0)
             return NativeCallStatus::InvalidRequest;
         const auto count = request.ArgumentCount - 5;
-        const ReferenceFunctions f{request.Arguments[count + 1], request.Arguments[count + 2],
-            request.Arguments[count + 3], request.Arguments[count + 4]};
+        const ReferenceFunctions f{.Resolver = request.Arguments[count + 1], .Attach = request.Arguments[count + 2],
+            .Detach = request.Arguments[count + 3], .Combined = request.Arguments[count + 4]};
         auto** slot = reinterpret_cast<void**>(static_cast<std::uintptr_t>(request.Arguments[count]));
         if (slot == nullptr || !ValidReferenceFunctions(f)) return NativeCallStatus::InvalidRequest;
         request.Results[1] = 2;
@@ -292,8 +291,8 @@ namespace
             return NativeCallStatus::InvalidRequest;
         const auto handle = static_cast<std::int32_t>(request.Arguments[0]);
         auto** slot = reinterpret_cast<void**>(static_cast<std::uintptr_t>(request.Arguments[1]));
-        const ReferenceFunctions f{request.Arguments[2], request.Arguments[3],
-            request.Arguments[4], request.Arguments[5]};
+        const ReferenceFunctions f{.Resolver = request.Arguments[2], .Attach = request.Arguments[3],
+            .Detach = request.Arguments[4], .Combined = request.Arguments[5]};
         const auto mode = static_cast<ReferenceMode>(request.Arguments[6]);
         const auto rejectPredicate = request.Arguments[7];
         if (handle <= 0 || slot == nullptr || !ValidReferenceFunctions(f) ||
@@ -473,7 +472,7 @@ namespace CoreCLRHostLoader
             status = NativeCallStatus::InvalidRequest;
         }
 
-        request.Status = std::to_underlying(status);
+        std::atomic_ref(request.Status).store(std::to_underlying(status), std::memory_order_release);
     }
 }
 

@@ -6,7 +6,12 @@ namespace DeveloperConsole.Source;
 internal static class ConsoleRenderer
 {
     internal const int VisibleRows = 8;
-    private const int RowBytes = 80;
+    private const int RowBytes = 92;
+    private const float DraftTop = .347f;
+    private const float DraftScale = .32f;
+    private const float SuggestionTop = .424f;
+    private const float SuggestionHeight = .027f;
+    private const string Prompt = ">  ";
     private const float Left = .045f;
     private const float Right = .955f;
     private const float TextLeft = .060f;
@@ -20,7 +25,8 @@ internal static class ConsoleRenderer
     private static readonly RuntimeHudColor Error = new(255, 125, 135);
 
     internal static IReadOnlyList<RuntimeHudCommand> Build(IReadOnlyList<ConsoleLine> rows, int scroll, string draft, int cursor,
-        string binding, bool enabled, bool writing, bool mirrorEnabled, bool mirroring)
+        string binding, bool enabled, bool writing, bool mirrorEnabled, bool mirroring,
+        ConsoleSuggestions suggestions, bool caretVisible, Func<string, float, float> measure)
     {
         List<RuntimeHudCommand> commands = [];
         void Rect(float left, float top, float right, float bottom, RuntimeHudColor color) =>
@@ -51,32 +57,71 @@ internal static class ConsoleRenderer
             };
             Text(row.Text, TextLeft, .103f + (index - first) * RowHeight, .285f, color);
         }
-        string displayDraft = draft.Insert(Math.Clamp(cursor, 0, draft.Length), "|");
-        Text(">  " + displayDraft, TextLeft, .347f, .32f, Primary);
-        string footer = $"{Limit(binding, 20)} / Esc: Close   Enter: Run   PgUp/PgDn: Scroll   {end}/{rows.Count}";
+        cursor = Math.Clamp(cursor, 0, draft.Length);
+        const int visible = 80;
+        int start = Math.Max(0, cursor - visible);
+        if (start > 0 && char.IsLowSurrogate(draft[start])) start++;
+        string prefix = Prompt + (start > 0 ? "..." : "") + draft[start..cursor];
+        Text(prefix + draft[cursor..], TextLeft, DraftTop, DraftScale, Primary);
+        if (caretVisible)
+        {
+            float caret = TextLeft + measure(prefix, DraftScale);
+            Rect(caret, .349f, caret + .0012f, .374f, Primary);
+        }
+        string footer = $"{Limit(binding, 20)} / Esc: Close   Enter: Run   Tab: Complete   PgUp/PgDn: Scroll   {end}/{rows.Count}";
         Text(footer, TextLeft, .388f, .25f, Muted);
+        AddSuggestions();
         return commands;
+
+        void AddSuggestions()
+        {
+            var items = suggestions.Items;
+            string[] hint = [.. Wrap(suggestions.Hint).Take(2)];
+            int shown = Math.Min(items.Count, ConsoleSuggestions.VisibleItems);
+            if (shown + hint.Length == 0) return;
+            float top = SuggestionTop;
+            Rect(Left, top, Right, top + (shown + hint.Length) * SuggestionHeight + .010f, new RuntimeHudColor(18, 26, 35, 240));
+            top += .004f;
+            foreach (string line in hint)
+            {
+                Text(line, TextLeft, top, .27f, Muted);
+                top += SuggestionHeight;
+            }
+            int offset = Math.Clamp(suggestions.Selected - shown + 1, 0, items.Count - shown);
+            for (int index = offset; index < offset + shown; index++, top += SuggestionHeight)
+            {
+                bool selected = index == suggestions.Selected;
+                if (selected) Rect(Left + .007f, top, Right - .007f, top + SuggestionHeight, new RuntimeHudColor(45, 74, 84, 250));
+                Text(items[index] + (selected && items.Count > shown ? $"   {index + 1}/{items.Count}" : ""), TextLeft, top, .285f, selected ? Accent : Primary);
+            }
+        }
     }
 
     internal static IEnumerable<string> Wrap(string source)
     {
         var current = new StringBuilder();
-        int bytes = 0;
+        int bytes = 0, space = -1;
         foreach (Rune rune in source.EnumerateRunes())
         {
             if (rune.Value is '\r' or '\n')
             {
-                if (current.Length > 0) { yield return current.ToString(); current.Clear(); bytes = 0; }
+                if (current.Length > 0) { yield return current.ToString(); current.Clear(); bytes = 0; space = -1; }
                 continue;
             }
             Rune value = Rune.IsControl(rune) || rune.Value == '~' ? new Rune(rune.Value == '~' ? '-' : ' ') : rune;
             int size = value.Utf8SequenceLength;
             if (bytes + size > RowBytes)
             {
-                yield return current.ToString();
-                current.Clear();
-                bytes = 0;
+                string row = current.ToString();
+                int cut = value.Value != ' ' && space > row.Length / 2 ? space : row.Length;
+                yield return row[..cut];
+                string rest = row[cut..].TrimStart();
+                current.Clear().Append(rest);
+                bytes = Encoding.UTF8.GetByteCount(rest);
+                space = -1;
+                if (value.Value == ' ' && bytes == 0) continue;
             }
+            if (value.Value == ' ') space = current.Length;
             current.Append(value);
             bytes += size;
         }

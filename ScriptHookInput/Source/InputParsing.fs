@@ -5,6 +5,21 @@ open System.Collections.Generic
 open System.Globalization
 
 module private BindingSyntax =
+    let private device control : InputBinding voption = ValueSome(DeviceControlBinding control)
+
+    let private stripPrefix (prefix: string) (text: string) =
+        if text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) then text[prefix.Length ..] else text
+
+    let private tryParseInt32 (style: NumberStyles) (text: string) =
+        match Int32.TryParse(text, style, CultureInfo.InvariantCulture) with
+        | true, number -> ValueSome number
+        | _ -> ValueNone
+
+    let private tryParseEnum<'T when 'T: struct and 'T: (new: unit -> 'T) and 'T :> Enum> (text: string) =
+        match Enum.TryParse<'T>(text, true) with
+        | true, value when Enum.IsDefined<'T> value -> ValueSome value
+        | _ -> ValueNone
+
     let private defaultGameControl (control: GameControlId) =
         let name = control.ToString()
         if name.StartsWith("INPUT_FRONTEND_", StringComparison.Ordinal) ||
@@ -22,67 +37,39 @@ module private BindingSyntax =
         if parts.Length > 2 then invalid()
 
         let name = parts[0].Trim()
-        let mutable named = Unchecked.defaultof<GameControlId>
-        let hasName =
-            Enum.TryParse<GameControlId>(name, true, &named) &&
-            Enum.IsDefined(typeof<GameControlId>, named)
+        let named = tryParseEnum<GameControlId> name
         let index =
-            if hasName then
-                int named
-            elif name.StartsWith("INPUT_", StringComparison.OrdinalIgnoreCase) then
-                let mutable number = 0
-                if Int32.TryParse(
-                    name.Substring("INPUT_".Length),
-                    NumberStyles.None,
-                    CultureInfo.InvariantCulture,
-                    &number) then
-                    number
-                else
-                    invalid()
-            else
-                invalid()
+            match named with
+            | ValueSome control -> int control
+            | ValueNone when name.StartsWith("INPUT_", StringComparison.OrdinalIgnoreCase) ->
+                tryParseInt32 NumberStyles.None name["INPUT_".Length ..] |> ValueOption.defaultWith invalid
+            | ValueNone -> invalid()
 
-        let defaultGroup =
-            if hasName then (defaultGameControl named).Group
-            else int GameControlGroup.PLAYER_CONTROL
         let group, mode =
             if parts.Length = 1 then
+                let defaultGroup =
+                    match named with
+                    | ValueSome control -> (defaultGameControl control).Group
+                    | ValueNone -> int GameControlGroup.PLAYER_CONTROL
                 defaultGroup, GameControlReadMode.Enabled
             else
-                let options = parts[1].Split(':')
-                if options.Length <> 2 then invalid()
-                let mutable groupValue = 0
-                let mutable modeValue = Unchecked.defaultof<GameControlReadMode>
-                if not (Int32.TryParse(
-                    options[0].Trim(), NumberStyles.None,
-                    CultureInfo.InvariantCulture, &groupValue) &&
-                    Enum.TryParse<GameControlReadMode>(
-                        options[1].Trim(), true, &modeValue) &&
-                    Enum.IsDefined(typeof<GameControlReadMode>, modeValue)) then
-                    invalid()
-                groupValue, modeValue
+                match parts[1].Split(':', StringSplitOptions.TrimEntries) with
+                | [| group; mode |] ->
+                    tryParseInt32 NumberStyles.None group |> ValueOption.defaultWith invalid,
+                    tryParseEnum<GameControlReadMode> mode |> ValueOption.defaultWith invalid
+                | _ -> invalid()
 
         GameControlBinding(GameControl(group, index), mode) :> InputBinding
 
-    let private tryParseVirtualKeyNumber (value: string) =
-        let mutable code = 0
-        let parsed =
-            if value.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
-               value.Length > 2 then
-                Int32.TryParse(
-                    value.Substring(2),
-                    NumberStyles.AllowHexSpecifier,
-                    CultureInfo.InvariantCulture,
-                    &code)
-            else
-                Int32.TryParse(
-                    value,
-                    NumberStyles.None,
-                    CultureInfo.InvariantCulture,
-                    &code)
+    let private isVirtualKey code = code >= 1 && code <= 255
 
-        if parsed && code >= 1 && code <= 255 then ValueSome code
-        else ValueNone
+    let private tryParseVirtualKeyNumber (value: string) =
+        let code =
+            if value.StartsWith("0x", StringComparison.OrdinalIgnoreCase) then
+                tryParseInt32 NumberStyles.AllowHexSpecifier value[2..]
+            else
+                tryParseInt32 NumberStyles.None value
+        code |> ValueOption.filter isVirtualKey
 
     let private tryParseWin32Symbol (name: string) =
         match name with
@@ -170,21 +157,11 @@ module private BindingSyntax =
         | _ -> ValueNone
 
     let private tryParseKeyboard (token: string) =
-        let text = token.Trim()
-        let withoutFormsPrefix =
-            if text.StartsWith(
-                "System.Windows.Forms.Keys.",
-                StringComparison.OrdinalIgnoreCase) then
-                text.Substring("System.Windows.Forms.Keys.".Length)
-            elif text.StartsWith("Keys.", StringComparison.OrdinalIgnoreCase) then
-                text.Substring("Keys.".Length)
-            else
-                text
         let name =
-            if withoutFormsPrefix.StartsWith("VK_", StringComparison.OrdinalIgnoreCase) then
-                withoutFormsPrefix.Substring(3)
-            else
-                withoutFormsPrefix
+            token.Trim()
+            |> stripPrefix "System.Windows.Forms.Keys."
+            |> stripPrefix "Keys."
+            |> stripPrefix "VK_"
         let alias =
             match name.ToUpperInvariant() with
             | "ESC" -> "Escape"
@@ -205,66 +182,58 @@ module private BindingSyntax =
                 "D" + value
             | _ -> name
 
-        let mutable key = Unchecked.defaultof<KeyboardKey>
-        let parsed =
-            if alias.Contains(',') then
-                ValueNone
-            else
-                match tryParseVirtualKeyNumber alias with
-                | ValueSome code -> ValueSome code
-                | ValueNone when Enum.TryParse<KeyboardKey>(alias, true, &key) &&
-                                 Enum.IsDefined(typeof<KeyboardKey>, key) ->
-                    ValueSome(int key)
-                | ValueNone -> tryParseWin32Symbol (alias.ToUpperInvariant())
-
-        match parsed with
-        | ValueSome code when code >= 1 && code <= 255 ->
-            ValueSome(DeviceControlBinding(DeviceControl.Keyboard(code)) :> InputBinding)
-        | _ -> ValueNone
+        if alias.Contains(',') then
+            ValueNone
+        else
+            tryParseVirtualKeyNumber alias
+            |> ValueOption.orElseWith (fun () -> tryParseEnum<KeyboardKey> alias |> ValueOption.map int)
+            |> ValueOption.orElseWith (fun () -> tryParseWin32Symbol (alias.ToUpperInvariant()))
+            |> ValueOption.filter isVirtualKey
+            |> ValueOption.bind (fun code -> device (DeviceControl.Keyboard code))
 
     let private tryParseMouse (token: string) =
         match token.ToUpperInvariant() with
         | "MOUSE_LEFT" | "MOUSE1" | "MOUSE_BUTTON1" | "MOUSEBUTTONS.LEFT" | "KEYS.LBUTTON" | "SYSTEM.WINDOWS.FORMS.KEYS.LBUTTON"
         | "LBUTTON" | "VK_LBUTTON" ->
-            ValueSome(DeviceControlBinding(DeviceControl.Mouse(MouseButton.Left)) :> InputBinding)
+            device (DeviceControl.Mouse MouseButton.Left)
         | "MOUSE_RIGHT" | "MOUSE2" | "MOUSE_BUTTON2" | "MOUSEBUTTONS.RIGHT" | "KEYS.RBUTTON" | "SYSTEM.WINDOWS.FORMS.KEYS.RBUTTON"
         | "RBUTTON" | "VK_RBUTTON" ->
-            ValueSome(DeviceControlBinding(DeviceControl.Mouse(MouseButton.Right)) :> InputBinding)
+            device (DeviceControl.Mouse MouseButton.Right)
         | "MOUSE_MIDDLE" | "MOUSE3" | "MOUSE_BUTTON3" | "MOUSEBUTTONS.MIDDLE" | "KEYS.MBUTTON" | "SYSTEM.WINDOWS.FORMS.KEYS.MBUTTON"
         | "MBUTTON" | "VK_MBUTTON" ->
-            ValueSome(DeviceControlBinding(DeviceControl.Mouse(MouseButton.Middle)) :> InputBinding)
+            device (DeviceControl.Mouse MouseButton.Middle)
         | "MOUSE_X1" | "MOUSE4" | "MOUSE_BUTTON4" | "MOUSEBUTTONS.XBUTTON1" | "KEYS.XBUTTON1" | "SYSTEM.WINDOWS.FORMS.KEYS.XBUTTON1"
         | "XBUTTON1" | "VK_XBUTTON1" ->
-            ValueSome(DeviceControlBinding(DeviceControl.Mouse(MouseButton.X1)) :> InputBinding)
+            device (DeviceControl.Mouse MouseButton.X1)
         | "MOUSE_X2" | "MOUSE5" | "MOUSE_BUTTON5" | "MOUSEBUTTONS.XBUTTON2" | "KEYS.XBUTTON2" | "SYSTEM.WINDOWS.FORMS.KEYS.XBUTTON2"
         | "XBUTTON2" | "VK_XBUTTON2" ->
-            ValueSome(DeviceControlBinding(DeviceControl.Mouse(MouseButton.X2)) :> InputBinding)
-        | "MOUSE_AXIS_X" -> ValueSome(DeviceControlBinding(DeviceControl.Mouse(MouseAxis.X)) :> InputBinding)
-        | "MOUSE_AXIS_Y" -> ValueSome(DeviceControlBinding(DeviceControl.Mouse(MouseAxis.Y)) :> InputBinding)
+            device (DeviceControl.Mouse MouseButton.X2)
+        | "MOUSE_AXIS_X" -> device (DeviceControl.Mouse MouseAxis.X)
+        | "MOUSE_AXIS_Y" -> device (DeviceControl.Mouse MouseAxis.Y)
         | _ -> ValueNone
 
     let private tryParseController (token: string) =
         match token.ToUpperInvariant() with
-        | "PAD_DPAD_UP" | "XINPUT_GAMEPAD_DPAD_UP" | "VK_GAMEPAD_DPAD_UP" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.DPadUp)) :> InputBinding)
-        | "PAD_DPAD_DOWN" | "XINPUT_GAMEPAD_DPAD_DOWN" | "VK_GAMEPAD_DPAD_DOWN" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.DPadDown)) :> InputBinding)
-        | "PAD_DPAD_LEFT" | "XINPUT_GAMEPAD_DPAD_LEFT" | "VK_GAMEPAD_DPAD_LEFT" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.DPadLeft)) :> InputBinding)
-        | "PAD_DPAD_RIGHT" | "XINPUT_GAMEPAD_DPAD_RIGHT" | "VK_GAMEPAD_DPAD_RIGHT" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.DPadRight)) :> InputBinding)
-        | "PAD_MENU_PRIMARY" | "PAD_START" | "GAMEPAD_START" | "XINPUT_GAMEPAD_START" | "VK_GAMEPAD_MENU" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.MenuPrimary)) :> InputBinding)
-        | "PAD_MENU_SECONDARY" | "PAD_BACK" | "PAD_VIEW" | "GAMEPAD_BACK" | "XINPUT_GAMEPAD_BACK" | "VK_GAMEPAD_VIEW" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.MenuSecondary)) :> InputBinding)
-        | "PAD_LEFT_STICK" | "PAD_L3" | "XINPUT_GAMEPAD_LEFT_THUMB" | "VK_GAMEPAD_LEFT_THUMBSTICK_BUTTON" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.LeftStick)) :> InputBinding)
-        | "PAD_RIGHT_STICK" | "PAD_R3" | "XINPUT_GAMEPAD_RIGHT_THUMB" | "VK_GAMEPAD_RIGHT_THUMBSTICK_BUTTON" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.RightStick)) :> InputBinding)
-        | "PAD_LEFT_SHOULDER" | "PAD_LB" | "XINPUT_GAMEPAD_LEFT_SHOULDER" | "VK_GAMEPAD_LEFT_SHOULDER" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.LeftShoulder)) :> InputBinding)
-        | "PAD_RIGHT_SHOULDER" | "PAD_RB" | "XINPUT_GAMEPAD_RIGHT_SHOULDER" | "VK_GAMEPAD_RIGHT_SHOULDER" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.RightShoulder)) :> InputBinding)
-        | "PAD_SOUTH" | "PAD_A" | "GAMEPADA" | "GAMEPAD_A" | "XINPUT_GAMEPAD_A" | "VK_GAMEPAD_A" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.South)) :> InputBinding)
-        | "PAD_EAST" | "PAD_B" | "GAMEPADB" | "GAMEPAD_B" | "XINPUT_GAMEPAD_B" | "VK_GAMEPAD_B" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.East)) :> InputBinding)
-        | "PAD_WEST" | "PAD_X" | "GAMEPADX" | "GAMEPAD_X" | "XINPUT_GAMEPAD_X" | "VK_GAMEPAD_X" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.West)) :> InputBinding)
-        | "PAD_NORTH" | "PAD_Y" | "GAMEPADY" | "GAMEPAD_Y" | "XINPUT_GAMEPAD_Y" | "VK_GAMEPAD_Y" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerButton.North)) :> InputBinding)
-        | "PAD_LEFT_STICK_X" | "PAD_LX" | "GAMEPAD_LEFT_THUMBSTICK_X" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerAxis.LeftStickX)) :> InputBinding)
-        | "PAD_LEFT_STICK_Y" | "PAD_LY" | "GAMEPAD_LEFT_THUMBSTICK_Y" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerAxis.LeftStickY)) :> InputBinding)
-        | "PAD_RIGHT_STICK_X" | "PAD_RX" | "GAMEPAD_RIGHT_THUMBSTICK_X" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerAxis.RightStickX)) :> InputBinding)
-        | "PAD_RIGHT_STICK_Y" | "PAD_RY" | "GAMEPAD_RIGHT_THUMBSTICK_Y" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerAxis.RightStickY)) :> InputBinding)
-        | "PAD_LEFT_TRIGGER" | "PAD_LT" | "GAMEPAD_LEFT_TRIGGER" | "XINPUT_GAMEPAD_LEFT_TRIGGER" | "VK_GAMEPAD_LEFT_TRIGGER" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerAxis.LeftTrigger)) :> InputBinding)
-        | "PAD_RIGHT_TRIGGER" | "PAD_RT" | "GAMEPAD_RIGHT_TRIGGER" | "XINPUT_GAMEPAD_RIGHT_TRIGGER" | "VK_GAMEPAD_RIGHT_TRIGGER" -> ValueSome(DeviceControlBinding(DeviceControl.Controller(ControllerAxis.RightTrigger)) :> InputBinding)
+        | "PAD_DPAD_UP" | "XINPUT_GAMEPAD_DPAD_UP" | "VK_GAMEPAD_DPAD_UP" -> device (DeviceControl.Controller ControllerButton.DPadUp)
+        | "PAD_DPAD_DOWN" | "XINPUT_GAMEPAD_DPAD_DOWN" | "VK_GAMEPAD_DPAD_DOWN" -> device (DeviceControl.Controller ControllerButton.DPadDown)
+        | "PAD_DPAD_LEFT" | "XINPUT_GAMEPAD_DPAD_LEFT" | "VK_GAMEPAD_DPAD_LEFT" -> device (DeviceControl.Controller ControllerButton.DPadLeft)
+        | "PAD_DPAD_RIGHT" | "XINPUT_GAMEPAD_DPAD_RIGHT" | "VK_GAMEPAD_DPAD_RIGHT" -> device (DeviceControl.Controller ControllerButton.DPadRight)
+        | "PAD_MENU_PRIMARY" | "PAD_START" | "GAMEPAD_START" | "XINPUT_GAMEPAD_START" | "VK_GAMEPAD_MENU" -> device (DeviceControl.Controller ControllerButton.MenuPrimary)
+        | "PAD_MENU_SECONDARY" | "PAD_BACK" | "PAD_VIEW" | "GAMEPAD_BACK" | "XINPUT_GAMEPAD_BACK" | "VK_GAMEPAD_VIEW" -> device (DeviceControl.Controller ControllerButton.MenuSecondary)
+        | "PAD_LEFT_STICK" | "PAD_L3" | "XINPUT_GAMEPAD_LEFT_THUMB" | "VK_GAMEPAD_LEFT_THUMBSTICK_BUTTON" -> device (DeviceControl.Controller ControllerButton.LeftStick)
+        | "PAD_RIGHT_STICK" | "PAD_R3" | "XINPUT_GAMEPAD_RIGHT_THUMB" | "VK_GAMEPAD_RIGHT_THUMBSTICK_BUTTON" -> device (DeviceControl.Controller ControllerButton.RightStick)
+        | "PAD_LEFT_SHOULDER" | "PAD_LB" | "XINPUT_GAMEPAD_LEFT_SHOULDER" | "VK_GAMEPAD_LEFT_SHOULDER" -> device (DeviceControl.Controller ControllerButton.LeftShoulder)
+        | "PAD_RIGHT_SHOULDER" | "PAD_RB" | "XINPUT_GAMEPAD_RIGHT_SHOULDER" | "VK_GAMEPAD_RIGHT_SHOULDER" -> device (DeviceControl.Controller ControllerButton.RightShoulder)
+        | "PAD_SOUTH" | "PAD_A" | "GAMEPADA" | "GAMEPAD_A" | "XINPUT_GAMEPAD_A" | "VK_GAMEPAD_A" -> device (DeviceControl.Controller ControllerButton.South)
+        | "PAD_EAST" | "PAD_B" | "GAMEPADB" | "GAMEPAD_B" | "XINPUT_GAMEPAD_B" | "VK_GAMEPAD_B" -> device (DeviceControl.Controller ControllerButton.East)
+        | "PAD_WEST" | "PAD_X" | "GAMEPADX" | "GAMEPAD_X" | "XINPUT_GAMEPAD_X" | "VK_GAMEPAD_X" -> device (DeviceControl.Controller ControllerButton.West)
+        | "PAD_NORTH" | "PAD_Y" | "GAMEPADY" | "GAMEPAD_Y" | "XINPUT_GAMEPAD_Y" | "VK_GAMEPAD_Y" -> device (DeviceControl.Controller ControllerButton.North)
+        | "PAD_LEFT_STICK_X" | "PAD_LX" | "GAMEPAD_LEFT_THUMBSTICK_X" -> device (DeviceControl.Controller ControllerAxis.LeftStickX)
+        | "PAD_LEFT_STICK_Y" | "PAD_LY" | "GAMEPAD_LEFT_THUMBSTICK_Y" -> device (DeviceControl.Controller ControllerAxis.LeftStickY)
+        | "PAD_RIGHT_STICK_X" | "PAD_RX" | "GAMEPAD_RIGHT_THUMBSTICK_X" -> device (DeviceControl.Controller ControllerAxis.RightStickX)
+        | "PAD_RIGHT_STICK_Y" | "PAD_RY" | "GAMEPAD_RIGHT_THUMBSTICK_Y" -> device (DeviceControl.Controller ControllerAxis.RightStickY)
+        | "PAD_LEFT_TRIGGER" | "PAD_LT" | "GAMEPAD_LEFT_TRIGGER" | "XINPUT_GAMEPAD_LEFT_TRIGGER" | "VK_GAMEPAD_LEFT_TRIGGER" -> device (DeviceControl.Controller ControllerAxis.LeftTrigger)
+        | "PAD_RIGHT_TRIGGER" | "PAD_RT" | "GAMEPAD_RIGHT_TRIGGER" | "XINPUT_GAMEPAD_RIGHT_TRIGGER" | "VK_GAMEPAD_RIGHT_TRIGGER" -> device (DeviceControl.Controller ControllerAxis.RightTrigger)
         | _ -> ValueNone
 
     let parse (text: string) =
@@ -275,18 +244,13 @@ module private BindingSyntax =
         if token.StartsWith("INPUT_", StringComparison.OrdinalIgnoreCase) then
             parseGameControl token
         else
-            match tryParseMouse token with
-            | ValueSome binding -> binding
-            | ValueNone ->
-                match tryParseController token with
-                | ValueSome binding -> binding
-                | ValueNone ->
-                    match tryParseKeyboard token with
-                    | ValueSome binding -> binding
-                    | ValueNone ->
-                        raise (
-                            FormatException(
-                                $"Unknown device input '{token}'. Use a symbolic keyboard name, MOUSE_*, PAD_*, or an INPUT_* game control."))
+            tryParseMouse token
+            |> ValueOption.orElseWith (fun () -> tryParseController token)
+            |> ValueOption.orElseWith (fun () -> tryParseKeyboard token)
+            |> ValueOption.defaultWith (fun () ->
+                raise (
+                    FormatException(
+                        $"Unknown device input '{token}'. Use a symbolic keyboard name, MOUSE_*, PAD_*, or an INPUT_* game control.")))
 
     let format (binding: InputBinding) =
         ArgumentNullException.ThrowIfNull(binding)
@@ -297,7 +261,7 @@ module private BindingSyntax =
                 if Enum.IsDefined(typeof<GameControlId>, id) then
                     id.ToString()
                 else
-                    sprintf "INPUT_%d" game.Control.Index
+                    $"INPUT_{game.Control.Index}"
             let defaultGroup =
                 if Enum.IsDefined(typeof<GameControlId>, id) then
                     (defaultGameControl id).Group
@@ -307,16 +271,16 @@ module private BindingSyntax =
                game.Mode = GameControlReadMode.Enabled then
                 name
             else
-                sprintf "%s@%d:%s" name game.Control.Group (game.Mode.ToString())
+                $"{name}@{game.Control.Group}:{game.Mode}"
         | :? DeviceControlBinding as device ->
             let control = device.Control
             match control.DeviceKind, control.ControlKind with
             | InputDeviceKind.Keyboard, InputControlKind.Button ->
-                if control.Code < 1 || control.Code > 255 then
+                if not (isVirtualKey control.Code) then
                     raise (ArgumentOutOfRangeException(nameof binding, control.Code, "Unsupported virtual-key code."))
                 let key = enum<KeyboardKey>(control.Code)
                 if not (Enum.IsDefined(typeof<KeyboardKey>, key)) then
-                    sprintf "VK_0x%02X" control.Code
+                    $"VK_0x{control.Code:X2}"
                 else
                     match key with
                     | KeyboardKey.D0 -> "0"

@@ -54,8 +54,35 @@ public sealed class RuntimeIniResult
             ? value
             : throw new KeyNotFoundException(key);
 
-    public bool GetBoolean(string key) =>
-        (!key.Equals("LogEnabled", StringComparison.OrdinalIgnoreCase) || Values.ContainsKey(key)) && bool.Parse(Get(key));
+    public bool GetBoolean(string key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        return (!key.Equals("LogEnabled", StringComparison.OrdinalIgnoreCase) || Values.ContainsKey(key)) && bool.Parse(Get(key));
+    }
+}
+
+public static class RuntimeHost
+{
+    private const string Contract = "CCHL_GetServices";
+    private static nint _module;
+
+    internal static nint Module
+    {
+        get
+        {
+            if (_module != 0) return _module;
+            using Process process = Process.GetCurrentProcess();
+            foreach (ProcessModule module in process.Modules)
+                using (module)
+                    if (module.BaseAddress != 0 && NativeLibrary.TryGetExport(module.BaseAddress, Contract, out _))
+                        return _module = module.BaseAddress;
+            return 0;
+        }
+    }
+
+    public static T? FindExport<T>(string name) where T : Delegate =>
+        Module != 0 && NativeLibrary.TryGetExport(Module, name, out nint address)
+            ? Marshal.GetDelegateForFunctionPointer<T>(address) : null;
 }
 
 public static class RuntimeIni
@@ -79,9 +106,6 @@ public static class RuntimeIni
         public nint Path, Entries;
         public uint Count, Changed;
     }
-    [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleW", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    internal static extern nint GetModuleHandle(string name);
     public static string? NormalizeBoolean(string value) =>
         bool.TryParse(value, out bool result) ? result ? "true" : "false" : null;
     public static RuntimeIniResult LoadOrCreate(string path, IReadOnlyList<RuntimeIniEntry> entries) =>
@@ -95,10 +119,8 @@ public static class RuntimeIni
             !e.Key.Equals("LogEnabled", StringComparison.OrdinalIgnoreCase))];
         if (schema.Length > 256 || schema.Select(e => e.Key).Distinct(StringComparer.OrdinalIgnoreCase).Count() != schema.Length)
             throw new ArgumentException("Invalid INI schema.", nameof(entries));
-        nint module = GetModuleHandle("CoreCLRHostLoader.asi");
-        if (module == 0 || !NativeLibrary.TryGetExport(module, "CCHL_IniSyncV1", out nint address))
-            throw new InvalidOperationException("CoreCLRHostLoader INI engine is unavailable.");
-        SyncFn sync = Marshal.GetDelegateForFunctionPointer<SyncFn>(address);
+        SyncFn sync = RuntimeHost.FindExport<SyncFn>("CCHL_IniSyncV1")
+            ?? throw new InvalidOperationException("The host INI engine is unavailable.");
         string fullPath = Path.GetFullPath(path);
         Dictionary<string, string> raw = Execute(sync, fullPath, schema, null, null, out bool changed);
         Dictionary<string, string> values = [with(StringComparer.OrdinalIgnoreCase)];
@@ -223,13 +245,6 @@ internal sealed record RuntimeConfiguration(
         string scripts = ResolveRelativeDirectory(
             root,
             loaded.Get("Scripts4Directory"));
-        if (extensions.Equals(scripts, StringComparison.OrdinalIgnoreCase) ||
-            extensions.StartsWith(scripts + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-            scripts.StartsWith(extensions + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException(
-                $"{FileName} requires separate, non-overlapping directories.");
-        }
 
         return new(
             extensions,
@@ -246,15 +261,18 @@ internal sealed record RuntimeConfiguration(
             root, values["ExtensionsDirectory"]);
         string scripts = ResolveRelativeDirectory(
             root, values["Scripts4Directory"]);
-        if (!extensions.Equals(scripts, StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-        return !extensions.Equals(
-            Path.Combine(root, "scripts4"), StringComparison.OrdinalIgnoreCase)
-            ? new Dictionary<string, string> { ["Scripts4Directory"] = "scripts4" }
-            : new Dictionary<string, string> { ["ExtensionsDirectory"] = "extensions" };
+        if (!Overlaps(extensions, scripts)) return null;
+        if (!Overlaps(extensions, Path.Combine(root, "scripts4")))
+            return new() { ["Scripts4Directory"] = "scripts4" };
+        if (!Overlaps(Path.Combine(root, "extensions"), scripts))
+            return new() { ["ExtensionsDirectory"] = "extensions" };
+        return new() { ["ExtensionsDirectory"] = "extensions", ["Scripts4Directory"] = "scripts4" };
     }
+
+    private static bool Overlaps(string left, string right) =>
+        left.Equals(right, StringComparison.OrdinalIgnoreCase) ||
+        left.StartsWith(right + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+        right.StartsWith(left + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
     private static string? NormalizeRelativeDirectory(
         string root,
@@ -762,7 +780,7 @@ public sealed class RuntimeFileLog : IDisposable
     {
         try
         {
-            nint module = RuntimeIni.GetModuleHandle("CoreCLRHostLoader.asi");
+            nint module = RuntimeHost.Module;
             if (module == 0) return null;
             T Get<T>(string name) where T : Delegate =>
                 Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(module, name));

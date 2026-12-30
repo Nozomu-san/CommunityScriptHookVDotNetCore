@@ -26,6 +26,7 @@ internal sealed class LowLevelEventsExtension :
     private CancellationTokenSource? _diagnosticStop;
     private string? _diagnosticDirectory;
     private IRuntimeDiagnosticSink? _diagnostics;
+    private IRuntimeServiceRegistry? _services;
     public bool IsDiagnosticOnly => _diagnosticOnly;
     private IRuntimeEventPublisher? _publisher;
     private ulong _lastInterestRevision = ulong.MaxValue;
@@ -94,11 +95,12 @@ internal sealed class LowLevelEventsExtension :
         if (bridge is null)
         {
             uint scan = NativeBridge.DiagnosticScanState();
-            _diagnosticOnly = scan is 1 or 2 or 3;
+            _diagnosticOnly = scan is 1 or NativeBridge.HiddenFound or 3 or NativeBridge.RestartRequired;
             if (_diagnosticOnly)
             {
                 _diagnosticDirectory = context.ExtensionsDirectory;
                 _diagnostics = diagnostics;
+                _services = context.Services;
                 StartDiagnosticWorker();
             }
             return;
@@ -113,6 +115,7 @@ internal sealed class LowLevelEventsExtension :
             context.Services.Register<ILowLevelDamageStream>(stream);
             context.Services.Register<ILowLevelWeaponEventStream>(stream);
             context.Services.Register<ILowLevelCombatEventStream>(stream);
+            context.Services.Register<IShotTimeline>(stream);
             publisher?.SetAvailable(true);
             _publisher = publisher;
             _identityNotifications = identity as ILocalEntityIdentityNotifications;
@@ -146,6 +149,7 @@ internal sealed class LowLevelEventsExtension :
         string directory = _diagnosticDirectory;
         _diagnosticWorker = Task.Factory.StartNew(() =>
         {
+            bool restart = false;
             try
             {
                 if (NativeBridge.DiagnosticScanState() == 1)
@@ -153,7 +157,9 @@ internal sealed class LowLevelEventsExtension :
                     using var signal = NativeBridge.OpenDiagnosticSignal();
                     if (signal is null || WaitHandle.WaitAny([token.WaitHandle, signal]) == 0) return;
                 }
-                if (token.IsCancellationRequested || NativeBridge.DiagnosticScanState() != 2) return;
+                uint scan = NativeBridge.DiagnosticScanState();
+                if (token.IsCancellationRequested || scan is not (NativeBridge.HiddenFound or NativeBridge.RestartRequired)) return;
+                restart = scan == NativeBridge.RestartRequired;
                 string? evidence = NativeBridge.ReadHiddenEvidence();
                 if (string.IsNullOrWhiteSpace(evidence))
                 {
@@ -165,8 +171,9 @@ internal sealed class LowLevelEventsExtension :
                 bool written = log.IsOpen;
                 foreach (string line in evidence.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
                     written &= log.Publish(RuntimeFileLogLevel.Information, line) != 0;
-                written &= log.Publish(RuntimeFileLogLevel.Information,
-                    "Event edition scan has found hidden results. Suggested rebuild CEventGenerator or LowLevelEvents to apply changes.") != 0;
+                written &= log.Publish(RuntimeFileLogLevel.Information, restart
+                    ? "Restart required: a working event layout was saved to CEventGenerator.ini."
+                    : "Event clues were found but could not be applied. Game events stay off.") != 0;
                 if (!log.Complete() || !written)
                     _diagnostics?.Warning("LowLevelEvents", "Writing LowLevelEvents.log could not be confirmed.");
                 Volatile.Write(ref _diagnosticSaved, true);
@@ -175,6 +182,11 @@ internal sealed class LowLevelEventsExtension :
             {
                 _diagnostics?.Warning("LowLevelEvents", "Hidden evidence export failed: " + exception.Message);
                 Volatile.Write(ref _diagnosticSaved, true);
+            }
+            finally
+            {
+                if (restart && _services is { } services)
+                    RuntimeRestart.Request(services, "LowLevelEvents", "a new game event layout was saved.");
             }
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
     }

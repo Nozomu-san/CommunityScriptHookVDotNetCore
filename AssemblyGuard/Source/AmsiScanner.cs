@@ -7,7 +7,10 @@ namespace AssemblyGuard.Source;
 
 internal sealed class AmsiScanner : IDisposable
 {
+    private const int AntivirusNotReady = unchecked((int)0x80070015);
     private nint _context;
+
+    internal bool AntivirusActive { get; private set; } = true;
 
     internal AmsiScanner()
     {
@@ -24,6 +27,8 @@ internal sealed class AmsiScanner : IDisposable
 
         int status = AmsiScanBuffer(_context, in MemoryMarshal.GetReference(image), (uint)image.Length,
             path, 0, out uint result);
+        AntivirusActive = status != AntivirusNotReady;
+        if (!AntivirusActive) return RuntimeImageDecision.Allow;
         if (status != 0)
             throw new InvalidOperationException($"AMSI scan failed (0x{status:X8}).");
         return result is >= 0x4000 and <= 0x4fff or >= 0x8000

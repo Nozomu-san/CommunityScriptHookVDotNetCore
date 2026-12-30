@@ -2,7 +2,6 @@ using System.Reflection;
 using Alloc8orStandardNatives.Source;
 using CommunityScriptHookVDotNetCore.Source;
 using LocalNativeMemories.Source;
-using ResourceLifetimeResolver.Source;
 
 [assembly: AssemblyMetadata("CSHVDNC.Role", "RuntimeExtension")]
 [assembly: AssemblyMetadata("CSHVDNC.Id", "StandardGameOperations")]
@@ -14,7 +13,7 @@ using ResourceLifetimeResolver.Source;
     "game.standard;game.entities;game.peds;game.vehicles;game.weapons;game.combat;game.ballistics;game.damage;game.presentation;game.players;game.audio.flags")]
 [assembly: AssemblyMetadata(
     "CSHVDNC.Requires",
-    "native.standard;memory.entity.pools;memory.local;memory.entity.address;resource.lifetime")]
+    "native.standard;memory.entity.pools;memory.local;memory.entity.address")]
 
 namespace StandardGameOperations.Source;
 
@@ -56,7 +55,8 @@ internal sealed class StandardGameOperationsExtension :
     private StandardGameOperationsService? _service;
     private PedOperations? _peds;
     private SpecialAbilityMemory? _ability;
-    private ScriptResourceRuntime? _resources;
+    private GameModelCatalog? _models;
+    private RuntimeFileLog? _log;
 
     public Task InitializeAsync(
         RuntimeExtensionContext context,
@@ -79,15 +79,14 @@ internal sealed class StandardGameOperationsExtension :
             context.Services.GetRequired<ILocalEntityPools>();
         ILocalMemory local = context.Services.GetRequired<ILocalMemory>();
         ILocalEntityAddress addresses = context.Services.GetRequired<ILocalEntityAddress>();
-        var profile = GameOperationMemoryProfile.Resolve(LocalProcess.ResolveEdition());
+        _log = OpenLog(context);
+        var profile = GameOperationMemoryProfile.Resolve(LocalProcess.ResolveEdition(), context.ExtensionsDirectory, _log);
         IPedLocalMemory pedMemory = new PedMemory(profile, local, addresses);
         IVehicleLocalMemory vehicleMemory = new VehicleMemory(profile, local, addresses);
         _ability = new SpecialAbilityMemory(profile, local, addresses);
         context.Services.RegisterRuntimeOnly<ISpecialAbilityAssignmentReader>(_ability);
 
-        NativeBindings nativeBindings = new(natives, known,
-            context.Services.GetRequired<IManualNativeInvoker>(),
-            context.Services.GetRequired<INativeSequence>());
+        NativeBindings nativeBindings = new(natives, known);
         EntityOperations entities = new(pools, nativeBindings);
         PedOperations peds = new(
             entities,
@@ -95,15 +94,11 @@ internal sealed class StandardGameOperationsExtension :
             pedMemory,
             nativeBindings,
             natives.GameBuild);
-        VehicleOperations vehicles = new(entities, vehicleMemory);
+        VehicleOperations vehicles = new(entities, vehicleMemory, natives.GameBuild);
         WeaponOperations weapons = new(entities, nativeBindings);
-        CombatOperations combat = new(entities, peds, nativeBindings);
-        BallisticOperations ballistics = new(entities, peds);
-        DamageOperations damage = new(
-            entities,
-            peds,
-            vehicles,
-            nativeBindings);
+        CombatOperations combat = new(entities, peds);
+        BallisticOperations ballistics = new(entities, peds, nativeBindings);
+        DamageOperations damage = new(entities, peds, vehicles);
 
         PlayerOperations players = new(natives.GameBuild,
             _ability,
@@ -127,24 +122,43 @@ internal sealed class StandardGameOperationsExtension :
         context.Services.Register<IDamageOperations>(damage);
         context.Services.Register<IPlayerOperations>(players);
         context.Services.Register<IStandardGameOperations>(service);
-        ScriptResourceRuntime resources = context.Services.GetRequired<ScriptResourceRuntime>();
-        resources.BindAbilityReader(_ability);
-        _resources = resources;
+        _models = new(profile, local, natives);
+        context.Services.Register<IGameModelCatalog>(_models);
+        context.Services.Register<IGameTargets>(new GameTargets(peds, entities, combat, pools));
+        IRuntimeServiceRegistry services = context.Services;
+        IRuntimeResourceServices? resources() => services.TryGet<IRuntimeResourceServices>(out var current) ? current : null;
         context.Services.Register<IGamePresentationOperations>(new GamePresentationOperations(
             natives, known, context.Services.GetRequired<INativeSequence>(),
             context.Services.GetRequired<ILocalMemory>(), peds,
             resources,
             context.Services.GetRequired<IRuntimeInformationSink>(), context.Services.GetRequired<IRuntimeDiagnosticSink>()));
-        context.Services.Register<IScriptAudioFlags>(new ScriptAudioFlags(resources));
-        context.Services.Register<IGameResourceScopes>(new GameResourceScopes(resources));
+        context.Services.Register<IScriptAudioFlags>(new ScriptAudioFlags());
+        context.Services.Register<IGameResourceScopes>(new GameResourceScopes(resources, known));
         _peds = peds;
         _service = service;
         return Task.CompletedTask;
     }
 
+    private static RuntimeFileLog? OpenLog(RuntimeExtensionContext context)
+    {
+        const string source = "StandardGameOperations";
+        try
+        {
+            var settings = RuntimeIni.LoadOrCreate(Path.Combine(context.ExtensionsDirectory, source + ".ini"),
+                [new("LogEnabled", "true", RuntimeIni.NormalizeBoolean)]);
+            return RuntimeFileLog.Open(source, Path.Combine(context.ExtensionsDirectory, source + ".log"), settings.GetBoolean("LogEnabled"));
+        }
+        catch (Exception exception)
+        {
+            context.Services.GetRequired<IRuntimeWarningSink>().Warning($"The log could not be opened: {exception.Message}", source);
+            return null;
+        }
+    }
+
     public void AdvanceHostFrame(RuntimeExtensionFrameContext context)
     {
         _peds?.AdvanceObservationFrame(context);
+        _models?.Advance();
     }
 
     public async Task ShutdownAsync()
@@ -152,24 +166,27 @@ internal sealed class StandardGameOperationsExtension :
         _peds?.ClearObservations();
         _peds = null;
         _service = null;
+        if (_models is { } models) await models.StopAsync().ConfigureAwait(false);
+        _models = null;
         if (_ability is { } ability)
         {
-            _resources?.UnbindAbilityReader(ability);
             await ability.StopAsync().ConfigureAwait(false);
         }
         _ability = null;
-        _resources = null;
+        Interlocked.Exchange(ref _log, null)?.Dispose();
     }
 }
 
 public interface IScriptAudioFlags
 {
     void Retain(string name);
+    void Release(string name);
 }
 
-internal sealed class ScriptAudioFlags(ScriptResourceRuntime runtime) : IScriptAudioFlags
+internal sealed class ScriptAudioFlags : IScriptAudioFlags
 {
-    public void Retain(string name) => runtime.RetainAudioFlag(name);
+    public void Retain(string name) => StandardNatives.SET_AUDIO_FLAG(name, true);
+    public void Release(string name) => StandardNatives.SET_AUDIO_FLAG(name, false);
 }
 
 public enum GameResourceResolution { Resolved, Absent, Unverified, Pending, Rejected }
@@ -192,23 +209,38 @@ public interface IGameResourceScopes
     bool ReleaseToGame(GameObject gameObject);
 }
 
-internal sealed class GameResourceScopes(ScriptResourceRuntime runtime) : IGameResourceScopes
+internal sealed class GameResourceScopes(Func<IRuntimeResourceServices?> resources, IKnownNativeInvoker natives) : IGameResourceScopes
 {
-    public IGameResourceScope CreateScope() => new Scope(runtime.CreateGroup());
+    public IGameResourceScope CreateScope() => new Scope(resources()?.CreateGroup());
     public bool Delete(Ped ped) => Resolve(ScriptOwnedEntityKind.Ped, ped.Value, false);
     public bool Delete(Vehicle vehicle) => Resolve(ScriptOwnedEntityKind.Vehicle, vehicle.Value, false);
     public bool Delete(GameObject gameObject) => Resolve(ScriptOwnedEntityKind.Object, gameObject.Value, false);
     public bool ReleaseToGame(Ped ped) => Resolve(ScriptOwnedEntityKind.Ped, ped.Value, true);
     public bool ReleaseToGame(Vehicle vehicle) => Resolve(ScriptOwnedEntityKind.Vehicle, vehicle.Value, true);
     public bool ReleaseToGame(GameObject gameObject) => Resolve(ScriptOwnedEntityKind.Object, gameObject.Value, true);
-    private static bool Resolve(ScriptOwnedEntityKind kind, int handle, bool relinquish) =>
-        ScriptResourceContext.Owner is IScriptResourceOperations operations && operations.ResolveEntity(kind, handle, relinquish);
-
-    private sealed class Scope(ScriptResourceRuntime.ResourceGroup group) : IGameResourceScope
+    private bool Resolve(ScriptOwnedEntityKind kind, int handle, bool relinquish)
     {
-        public IDisposable Enter() => group.Enter();
-        public async Task<GameResourceResolution> CloseAsync() => (GameResourceResolution)await group.CloseAsync().ConfigureAwait(false);
-        public async Task<GameResourceResolution> ReleaseToGameAsync() => (GameResourceResolution)await group.ReleaseToGameAsync().ConfigureAwait(false);
+        if (handle <= 0 || ScriptResourceContext.Owner is null) return false;
+        if (ScriptResourceContext.Owner is IScriptResourceOperations operations) return operations.ResolveEntity(kind, handle, relinquish);
+        natives.Invoke(relinquish ? "SET_ENTITY_AS_NO_LONGER_NEEDED" : "DELETE_ENTITY",
+            [KnownNativeArgument.Output(new(NativeAbiType.EntityPointer, unchecked((uint)handle)))]);
+        return relinquish || !StandardNatives.DOES_ENTITY_EXIST(new(handle));
+    }
+
+    private sealed class Scope(IRuntimeResourceGroup? group) : IGameResourceScope
+    {
+        private sealed class Unowned : IDisposable
+        {
+            internal static readonly Unowned Instance = new();
+            public void Dispose() { }
+        }
+
+        private async Task<GameResourceResolution> CloseAsync(bool releaseToGame) => group is null
+            ? GameResourceResolution.Absent
+            : (GameResourceResolution)await group.CloseAsync(releaseToGame).ConfigureAwait(false);
+        public IDisposable Enter() => group?.Enter() ?? Unowned.Instance;
+        public Task<GameResourceResolution> CloseAsync() => CloseAsync(releaseToGame: false);
+        public Task<GameResourceResolution> ReleaseToGameAsync() => CloseAsync(releaseToGame: true);
         public async ValueTask DisposeAsync()
         {
             var result = await CloseAsync().ConfigureAwait(false);

@@ -56,11 +56,15 @@ type internal ReloadWatcher(extensionsDirectory: string, scriptsDirectory: strin
 
     member _.Drain() =
         lock gate (fun () ->
-            let count = changed.Count
+            let seen = changed.Count
+            let count =
+                changed
+                |> Seq.filter (fun path -> Path.GetExtension(path).Equals(".dll", StringComparison.OrdinalIgnoreCase))
+                |> Seq.length
             changed.Clear()
             let failure = error
             error <- None
-            count, failure)
+            struct (seen > 0, count, failure))
 
     member _.Recover() =
         closeWatchers()

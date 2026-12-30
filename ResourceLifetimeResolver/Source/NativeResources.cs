@@ -1,6 +1,102 @@
+using System.Globalization;
+using System.Collections.Frozen;
+using Alloc8orStandardNatives.Source;
 using CommunityScriptHookVDotNetCore.Source;
 
 namespace ResourceLifetimeResolver.Source;
+
+internal enum TrackedHandleKind { Movie, Blip, Camera, Particle, Fire, AiWeaponDamage }
+
+internal sealed class TrackedNatives(INativeCatalog catalog)
+{
+    internal ulong SetAudioFlag { get; } = Hash(catalog, "SET_AUDIO_FLAG");
+
+    internal FrozenDictionary<ulong, (ScriptOwnedEntityKind Kind, int NetworkIndex)> Entities { get; } =
+        Map(catalog, new Dictionary<string, (ScriptOwnedEntityKind, int)>
+        {
+            ["CREATE_PED"] = (ScriptOwnedEntityKind.Ped, 6),
+            ["CREATE_PED_INSIDE_VEHICLE"] = (ScriptOwnedEntityKind.Ped, 4),
+            ["CLONE_PED"] = (ScriptOwnedEntityKind.Ped, 1),
+            ["CREATE_RANDOM_PED"] = (ScriptOwnedEntityKind.Ped, -1),
+            ["CREATE_VEHICLE"] = (ScriptOwnedEntityKind.Vehicle, 5),
+            ["CREATE_OBJECT"] = (ScriptOwnedEntityKind.Object, 4),
+            ["CREATE_OBJECT_NO_OFFSET"] = (ScriptOwnedEntityKind.Object, 4)
+        });
+
+    internal FrozenDictionary<ulong, TrackedHandleKind> Creates { get; } =
+        Map(catalog, new Dictionary<string, TrackedHandleKind>
+        {
+            ["REQUEST_SCALEFORM_MOVIE"] = TrackedHandleKind.Movie,
+            ["REQUEST_SCALEFORM_MOVIE_INSTANCE"] = TrackedHandleKind.Movie,
+            ["REQUEST_SCALEFORM_MOVIE_WITH_IGNORE_SUPER_WIDESCREEN"] = TrackedHandleKind.Movie,
+            ["REQUEST_SCALEFORM_MOVIE_SKIP_RENDER_WHILE_PAUSED"] = TrackedHandleKind.Movie,
+            ["ADD_BLIP_FOR_RADIUS"] = TrackedHandleKind.Blip,
+            ["ADD_BLIP_FOR_COORD"] = TrackedHandleKind.Blip,
+            ["ADD_BLIP_FOR_ENTITY"] = TrackedHandleKind.Blip,
+            ["ADD_BLIP_FOR_PICKUP"] = TrackedHandleKind.Blip,
+            ["ADD_BLIP_FOR_AREA"] = TrackedHandleKind.Blip,
+            ["CREATE_CAM"] = TrackedHandleKind.Camera,
+            ["CREATE_CAM_WITH_PARAMS"] = TrackedHandleKind.Camera,
+            ["CREATE_CAMERA"] = TrackedHandleKind.Camera,
+            ["CREATE_CAMERA_WITH_PARAMS"] = TrackedHandleKind.Camera,
+            ["START_PARTICLE_FX_LOOPED_ON_ENTITY"] = TrackedHandleKind.Particle,
+            ["START_PARTICLE_FX_LOOPED_ON_ENTITY_BONE"] = TrackedHandleKind.Particle,
+            ["START_PARTICLE_FX_LOOPED_AT_COORD"] = TrackedHandleKind.Particle,
+            ["START_PARTICLE_FX_LOOPED_ON_PED_BONE"] = TrackedHandleKind.Particle,
+            ["START_NETWORKED_PARTICLE_FX_LOOPED_ON_ENTITY"] = TrackedHandleKind.Particle,
+            ["START_NETWORKED_PARTICLE_FX_LOOPED_ON_ENTITY_BONE"] = TrackedHandleKind.Particle
+        });
+
+    internal FrozenDictionary<ulong, (TrackedHandleKind Kind, bool ByReference)> Releases { get; } =
+        Map(catalog, new Dictionary<string, (TrackedHandleKind, bool)>
+        {
+            ["SET_SCALEFORM_MOVIE_AS_NO_LONGER_NEEDED"] = (TrackedHandleKind.Movie, true),
+            ["REMOVE_BLIP"] = (TrackedHandleKind.Blip, true),
+            ["DESTROY_CAM"] = (TrackedHandleKind.Camera, false),
+            ["REMOVE_PARTICLE_FX"] = (TrackedHandleKind.Particle, false),
+            ["STOP_PARTICLE_FX_LOOPED"] = (TrackedHandleKind.Particle, false)
+        });
+
+    internal FrozenDictionary<ulong, (TrackedHandleKind Kind, bool IsPerEntity, bool Begins)> Effects { get; } =
+        Map(catalog, new Dictionary<string, (TrackedHandleKind, bool, bool)>
+        {
+            ["START_ENTITY_FIRE"] = (TrackedHandleKind.Fire, true, true),
+            ["STOP_ENTITY_FIRE"] = (TrackedHandleKind.Fire, true, false),
+            ["SET_AI_WEAPON_DAMAGE_MODIFIER"] = (TrackedHandleKind.AiWeaponDamage, false, true),
+            ["RESET_AI_WEAPON_DAMAGE_MODIFIER"] = (TrackedHandleKind.AiWeaponDamage, false, false)
+        });
+
+    internal FrozenDictionary<ScriptOwnedEntityKind, ulong> Deletes { get; } =
+        new Dictionary<ScriptOwnedEntityKind, ulong>
+        {
+            [ScriptOwnedEntityKind.Entity] = Hash(catalog, "DELETE_ENTITY"),
+            [ScriptOwnedEntityKind.Ped] = Hash(catalog, "DELETE_PED"),
+            [ScriptOwnedEntityKind.Vehicle] = Hash(catalog, "DELETE_VEHICLE"),
+            [ScriptOwnedEntityKind.Object] = Hash(catalog, "DELETE_OBJECT")
+        }.ToFrozenDictionary();
+
+    internal FrozenDictionary<ulong, Action<int, bool>> Toggles { get; } =
+        Map(catalog, new Dictionary<string, Action<int, bool>>
+        {
+            ["SET_PLAYER_INVINCIBLE"] = (player, enabled) => StandardNatives.SET_PLAYER_INVINCIBLE(new(player), enabled),
+            ["SET_ENTITY_INVINCIBLE"] = (entity, enabled) =>
+            {
+                if (StandardNatives.DOES_ENTITY_EXIST(new(entity))) StandardNatives.SET_ENTITY_INVINCIBLE(new(entity), enabled, false);
+            }
+        });
+
+    internal ulong Relinquish { get; } = Hash(catalog, "SET_ENTITY_AS_NO_LONGER_NEEDED");
+    internal ulong IsPlayer { get; } = Hash(catalog, "IS_PED_A_PLAYER");
+
+    internal bool Contains(ulong hash) =>
+        hash == SetAudioFlag || Entities.ContainsKey(hash) || Creates.ContainsKey(hash) || Toggles.ContainsKey(hash) || Effects.ContainsKey(hash);
+
+    private static ulong Hash(INativeCatalog catalog, string name) => catalog.TryGet(name, out var native)
+        ? native.Hash : throw new InvalidDataException($"ASN does not contain native '{name}'.");
+
+    private static FrozenDictionary<ulong, T> Map<T>(INativeCatalog catalog, Dictionary<string, T> names) =>
+        names.ToFrozenDictionary(item => Hash(catalog, item.Key), item => item.Value);
+}
 
 internal sealed class NativeResourceLedger(
     NativeResourceOperations cleanup,
@@ -17,7 +113,31 @@ internal sealed class NativeResourceLedger(
     private readonly Dictionary<string, TextureLease> _textureOwners =
         [with(StringComparer.OrdinalIgnoreCase)];
     private readonly Queue<TextureLease> _texturePending = new();
+    private readonly Dictionary<(TrackedHandleKind Kind, int Handle), HashSet<ResourceScope>> _trackedOwners = [];
+    private readonly Queue<(ResourceScope Scope, TrackedHandleKind Kind, int Handle)> _trackedPending = new();
     private bool _cleanupFailed;
+
+    private void AdvanceTrackedCleanup()
+    {
+        for (int index = 0; index < MaximumCleanupActionsPerFrame; ++index)
+        {
+            (ResourceScope Scope, TrackedHandleKind Kind, int Handle) item;
+            lock (_gate)
+            {
+                if (!_trackedPending.TryDequeue(out item)) return;
+                if (_trackedOwners.ContainsKey((item.Kind, item.Handle)))
+                {
+                    item.Scope.Pending--;
+                    continue;
+                }
+            }
+            bool success = false;
+            try { success = _cleanup.ReleaseTracked(item.Kind, item.Handle); }
+            catch (Exception exception) { log.Error($"{item.Kind} cleanup faulted: {exception}"); }
+            if (!success) log.Warning($"{item.Kind} {item.Handle} of {item.Scope.Owner} could not be removed.");
+            lock (_gate) item.Scope.Pending--;
+        }
+    }
 
     internal bool HasCleanupFailure
     {
@@ -41,6 +161,7 @@ internal sealed class NativeResourceLedger(
         AdvanceAbilityCleanup();
         AdvanceNativeCleanup();
         AdvanceTextureCleanup();
+        AdvanceTrackedCleanup();
     }
 
     private void AdvanceAbilityCleanup()
@@ -61,7 +182,7 @@ internal sealed class NativeResourceLedger(
                     ? _cleanup.ReleaseSelectedSpecialAbility(lease.Player, lease.Ped, lease.Model,
                         assignment, ref lease.DeactivationIssued, ref lease.AssignmentRestoreIssued,
                         ref lease.UnlockRestoreIssued, ref lease.ModelUnlockRestoreIssued)
-                    : _cleanup.ReleaseSpecialAbility(lease.Player, lease.Ped, lease.Model, ref lease.DeactivationIssued);
+                    : NativeResourceOperations.ReleaseSpecialAbility(lease.Player, lease.Ped, lease.Model, ref lease.DeactivationIssued);
             }
             catch (Exception exception)
             {
@@ -84,7 +205,7 @@ internal sealed class NativeResourceLedger(
                 {
                     lease.Scope.Failed = true;
                     _cleanupFailed = true;
-                    log.Error($"Special ability cleanup failed: owner={lease.Scope.Owner}, epoch={lease.Scope.LifecycleEpoch}, player={lease.Player}, ped={lease.Ped}, assignment={lease.Assignment?.OriginalType.ToString() ?? "n/a"}->{lease.Assignment?.SelectedType.ToString() ?? "n/a"}, restoreIssued={lease.AssignmentRestoreIssued}, unlockRestoreIssued={lease.UnlockRestoreIssued}.");
+                    log.Error($"Special ability cleanup failed: owner={lease.Scope.Owner}, epoch={lease.Scope.LifecycleEpoch}, player={lease.Player}, ped={lease.Ped}, assignment={lease.Assignment?.OriginalType.ToString(CultureInfo.InvariantCulture) ?? "n/a"}->{lease.Assignment?.SelectedType.ToString(CultureInfo.InvariantCulture) ?? "n/a"}, restoreIssued={lease.AssignmentRestoreIssued}, unlockRestoreIssued={lease.UnlockRestoreIssued}.");
                 }
                 else
                 {
@@ -92,7 +213,7 @@ internal sealed class NativeResourceLedger(
                     if (state is ScriptSpecialAbilityLeaseState.TargetChanged)
                         log.Warning($"Special ability cleanup skipped: local target changed; old ped state cannot be verified; player={lease.Player}, oldPed={lease.Ped}.");
                     else
-                        log.Information($"Special ability cleanup completed: player={lease.Player}, ped={lease.Ped}, epoch={lease.Scope.LifecycleEpoch}, assignmentRestored={lease.Assignment?.OriginalType.ToString() ?? "n/a"}, zeroUnlockRestored={lease.Assignment?.OriginalZeroUnlocked?.ToString() ?? "n/a"}, modelUnlockRequested={lease.Assignment?.ModelUnlockRequested.ToString() ?? "n/a"}, modelUnlockBaseline={lease.Assignment?.OriginalModelUnlocked?.ToString() ?? "n/a"}.");
+                        log.Information($"Special ability cleanup completed: player={lease.Player}, ped={lease.Ped}, epoch={lease.Scope.LifecycleEpoch}, assignmentRestored={lease.Assignment?.OriginalType.ToString(CultureInfo.InvariantCulture) ?? "n/a"}, zeroUnlockRestored={lease.Assignment?.OriginalZeroUnlocked?.ToString() ?? "n/a"}, modelUnlockRequested={lease.Assignment?.ModelUnlockRequested.ToString() ?? "n/a"}, modelUnlockBaseline={lease.Assignment?.OriginalModelUnlocked?.ToString() ?? "n/a"}.");
                 }
                 lease.Scope.Pending--;
             }
@@ -213,7 +334,7 @@ internal sealed class NativeResourceLedger(
             if (lease.CurrentState is not ScriptSpecialAbilityLeaseState.Held ||
                 !RuntimeExecutionContext.IsActive ||
                 lease.Assignment is not { NormalDeactivationRequested: true } ||
-                !_cleanup.CanTrackSpecialAbility(lease.Player, lease.Ped, lease.Model)) return false;
+                !NativeResourceOperations.CanTrackSpecialAbility(lease.Player, lease.Ped, lease.Model)) return false;
             lease.DeactivationIssued = true;
             return true;
         }
@@ -263,7 +384,7 @@ internal sealed class NativeResourceLedger(
             if (lease.Assignment is not null ||
                 lease.CurrentState is not ScriptSpecialAbilityLeaseState.Held ||
                 !RuntimeExecutionContext.IsActive ||
-                !_cleanup.CanTrackSpecialAbility(lease.Player, lease.Ped, lease.Model))
+                !NativeResourceOperations.CanTrackSpecialAbility(lease.Player, lease.Ped, lease.Model))
                 return false;
             lease.CurrentState = ScriptSpecialAbilityLeaseState.Released;
             lease.Scope.RemoveAbility(lease);
@@ -330,7 +451,7 @@ internal sealed class NativeResourceLedger(
             bool success;
             try
             {
-                success = _cleanup.TryReleaseTexture(lease.Dictionary);
+                success = NativeResourceOperations.TryReleaseTexture(lease.Dictionary);
             }
             catch (Exception exception)
             {
@@ -439,7 +560,7 @@ internal sealed class NativeResourceLedger(
                 if (_nativeRetired || !RuntimeExecutionContext.IsActive)
                     throw new InvalidOperationException("Special ability resource scope is inactive.");
                 if (owner._abilityOwners.ContainsKey(playerIndex) ||
-                    !owner._cleanup.CanTrackSpecialAbility(playerIndex, pedHandle, modelHash))
+                    !NativeResourceOperations.CanTrackSpecialAbility(playerIndex, pedHandle, modelHash))
                     return null;
                 var lease = new SpecialAbilityLease(owner, this, playerIndex, pedHandle, modelHash);
                 owner._abilityOwners.Add(playerIndex, lease);
@@ -471,6 +592,42 @@ internal sealed class NativeResourceLedger(
             }
         }
 
+        private readonly HashSet<(TrackedHandleKind Kind, int Handle)> _tracked = [];
+
+        internal void Track(TrackedHandleKind kind, int handle)
+        {
+            if (handle == 0) return;
+            lock (owner._gate)
+            {
+                if (_retired || !_tracked.Add((kind, handle))) return;
+                if (!owner._trackedOwners.TryGetValue((kind, handle), out var owners))
+                    owner._trackedOwners.Add((kind, handle), owners = []);
+                owners.Add(this);
+            }
+        }
+
+        internal bool Untrack(TrackedHandleKind kind, int handle)
+        {
+            lock (owner._gate)
+            {
+                if (!_tracked.Remove((kind, handle)) || !owner._trackedOwners.TryGetValue((kind, handle), out var owners)) return true;
+                owners.Remove(this);
+                if (owners.Count != 0) return kind is not TrackedHandleKind.Movie;
+                owner._trackedOwners.Remove((kind, handle));
+                return true;
+            }
+        }
+
+        private void RetireTracked()
+        {
+            foreach (var (kind, handle) in _tracked.ToArray())
+            {
+                if (!Untrack(kind, handle) || owner._trackedOwners.ContainsKey((kind, handle))) continue;
+                Pending++;
+                owner._trackedPending.Enqueue((this, kind, handle));
+            }
+        }
+
         internal void RemoveAbility(SpecialAbilityLease lease) => _abilities.Remove(lease);
         private bool _nativeRetired;
 
@@ -491,7 +648,7 @@ internal sealed class NativeResourceLedger(
                 EnsureActive();
                 if (_nativeRetired || !RuntimeExecutionContext.IsActive)
                     throw new InvalidOperationException("Native resource scope is inactive.");
-                int handle = movie ? owner._cleanup.AcquireMovie(name!) : owner._cleanup.AcquireSound();
+                int handle = movie ? NativeResourceOperations.AcquireMovie(name!) : NativeResourceOperations.AcquireSound();
                 var lease = new NativeLease(owner, this, movie, handle);
                 if (!owner._nativeOwners.TryAdd((movie, handle), lease))
                 {
@@ -527,7 +684,7 @@ internal sealed class NativeResourceLedger(
                     throw new InvalidOperationException($"Texture dictionary already leased or retiring: {dictionary}.");
                 }
 
-                if (!owner._cleanup.TryRequestTexture(dictionary))
+                if (!NativeResourceOperations.TryRequestTexture(dictionary))
                 {
                     throw new InvalidOperationException($"Texture request failed: {dictionary}.");
                 }
@@ -553,6 +710,7 @@ internal sealed class NativeResourceLedger(
             lock (owner._gate)
             {
                 _nativeRetired = true;
+                RetireTracked();
                 foreach (SpecialAbilityLease lease in _abilities.ToArray())
                 {
                     owner.QueueAbilityRelease(lease);

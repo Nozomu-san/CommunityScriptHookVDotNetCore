@@ -1,5 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Runtime.Loader;
 
 namespace CommunityScriptHookVDotNetCore.Source;
 
@@ -25,12 +27,6 @@ internal sealed partial class PackageManager
         ArgumentNullException.ThrowIfNull(plan);
         EnsureRuntimeThread();
         ThrowIfStopping();
-        if (_resources.HasCleanupFailure)
-        {
-            throw new InvalidOperationException(
-                "A resource cleanup failed; further reloads are prohibited " +
-                "until the game session is restarted.");
-        }
         IRuntimeExtensionReloadController extensionReload =
             _extensionReloadController
             ?? throw new InvalidOperationException(
@@ -58,6 +54,22 @@ internal sealed partial class PackageManager
         return Array.AsReadOnly(
             [.. _operations.Select(value => value.Snapshot)]);
     }
+
+    public bool IsReady => InitialActivationCompleted;
+
+    public IReadOnlyList<string> RetainedImages => RetiredImages.Retained;
+
+    public void ReleaseRetainedImages() => RetiredImages.Release(_log);
+
+    private readonly Dictionary<string, string> _inertFingerprints = [with(StringComparer.OrdinalIgnoreCase)];
+    private readonly HashSet<string> _interrupted = [with(StringComparer.OrdinalIgnoreCase)];
+
+    private bool IsInert(string name, Dictionary<string, string> candidate) =>
+        _inertFingerprints.TryGetValue(name, out string? inert) &&
+        candidate.TryGetValue(name, out string? next) && inert.Equals(next, StringComparison.Ordinal);
+
+    public bool ProvidesCapability(string capability) =>
+        _extensionReloadController?.ProvidesCapability(capability) == true;
 
     public void Acknowledge(
         ScriptLifecycleTransitionOperationId operationId)
@@ -122,7 +134,8 @@ internal sealed partial class PackageManager
         HashSet<string> missingExecutableGeneration = [with(staged.Catalog
                 .Where(package =>
                     package.Kind == ScriptPackageKind.Executable &&
-                    !activeExecutables.Contains(package.Name))
+                    !activeExecutables.Contains(package.Name) &&
+                    !IsInert(package.Name, candidate))
                 .Select(package => package.Name),
             StringComparer.OrdinalIgnoreCase)];
 
@@ -235,10 +248,7 @@ internal sealed partial class PackageManager
 
     private void RemoveStoppedPackage(ScriptPackage package)
     {
-        AddUnloadProbe(
-            package,
-            package.UnloadStopped(),
-            _lastHostFrameIndex);
+        package.UnloadStopped();
         _packages.Remove(package);
         _admittedPatternExecutables.TryRemove(package.Name, out _);
     }
@@ -276,56 +286,6 @@ internal sealed partial class PackageManager
     private ulong NextPackageGeneration() =>
         ++_nextPackageGeneration;
 
-    private void AddUnloadProbe(
-        ScriptPackage package,
-        WeakReference? context,
-        ulong hostFrameIndex)
-    {
-        if (context is null)
-        {
-            return;
-        }
-
-        _unloadProbes.Add(new(
-            package.Name,
-            package.GenerationId,
-            hostFrameIndex,
-            false,
-            context));
-    }
-
-    private void ObserveUnloadProbes(ulong hostFrameIndex)
-    {
-        for (int index = _unloadProbes.Count - 1; index >= 0; --index)
-        {
-            UnloadProbe probe = _unloadProbes[index];
-            if (!probe.Context.IsAlive)
-            {
-                _unloadProbes.RemoveAt(index);
-                _log.Information(
-                    $"Package '{probe.PackageName}' binary generation " +
-                    $"{probe.GenerationId} collectible load context was released.");
-                continue;
-            }
-
-            ulong elapsed = hostFrameIndex >= probe.RequestedFrame
-                ? hostFrameIndex - probe.RequestedFrame
-                : 0;
-            if (probe.WarningEmitted ||
-                elapsed < UnloadWarningFrameThreshold)
-            {
-                continue;
-            }
-
-            _unloadProbes[index] = probe with { WarningEmitted = true };
-            _log.Warning(
-                $"Package '{probe.PackageName}' binary generation " +
-                $"{probe.GenerationId} remains alive {elapsed} host frames " +
-                "after retirement. The runtime will not block the current " +
-                "lifecycle epoch while cooperative unloading completes.");
-        }
-    }
-
     private void ThrowIfStopping()
     {
         if (_shutdown)
@@ -345,13 +305,6 @@ internal sealed partial class PackageManager
         }
     }
 
-    private sealed record UnloadProbe(
-        string PackageName,
-        ulong GenerationId,
-        ulong RequestedFrame,
-        bool WarningEmitted,
-        WeakReference Context);
-
     private sealed class LifecycleTransitionOperation(
         ScriptLifecycleTransitionOperationId id,
         ScriptLifecycleTransitionPlan plan,
@@ -370,6 +323,9 @@ internal sealed partial class PackageManager
         private readonly List<string> _added = [];
         private readonly List<string> _removed = [];
         private readonly List<string> _failed = [];
+        private readonly List<string> _isolated = [];
+        private readonly List<string> _inert = [];
+        private bool _releaseStarted;
         private HashSet<string> _targetSet = [with(StringComparer.OrdinalIgnoreCase)];
         private HashSet<string> _activeBeforeTransition =
             [with(StringComparer.OrdinalIgnoreCase)];
@@ -425,6 +381,9 @@ internal sealed partial class PackageManager
                 ? BuildResult()
                 : null,
             _diagnostic);
+
+        private bool RestartsUnchanged =>
+            plan.Reason is not ScriptLifecycleTransitionReason.AutomaticReload || plan.SourceChangeCount > 0;
 
         public void BeginDiagnosticEpoch()
         {
@@ -692,19 +651,6 @@ internal sealed partial class PackageManager
                 closure.UnionWith(ExpandDependentClosure(extensionDependent, staged.Catalog));
             }
             _targetSet = closure;
-            if (plan.Reason is ScriptLifecycleTransitionReason.ManualRestart &&
-                plan.TargetPackages is not null)
-            {
-                foreach (string target in plan.TargetPackages)
-                {
-                    if (!owner._catalog.Any(package => package.Name.Equals(
-                            target, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        throw new InvalidDataException(
-                            $"Cannot restart unknown scripts4 package '{target}'.");
-                    }
-                }
-            }
             owner.ResetClassQuarantine(
                 plan.Reason is ScriptLifecycleTransitionReason.AutomaticReload
                     ? _targetSet
@@ -732,7 +678,7 @@ internal sealed partial class PackageManager
 
         private void PrepareLifecycleStop(PackageManager owner)
         {
-            if (plan.Reason is ScriptLifecycleTransitionReason.AutomaticReload &&
+            if (!RestartsUnchanged &&
                 _targetSet.Count == 0 &&
                 _extensionPlan is { TargetIds.Count: 0 } unchanged)
             {
@@ -749,6 +695,7 @@ internal sealed partial class PackageManager
                 owner._catalog,
                 _activeBeforeTransition,
                 reverse: true));
+            _activeBeforeTransition.UnionWith(owner._interrupted);
             State = ScriptLifecycleTransitionOperationState.StoppingLifecycle;
             _log.Information(
                 $"scripts4 reconcile '{Id.Value:D}' entered lifecycle " +
@@ -775,12 +722,7 @@ internal sealed partial class PackageManager
                 {
                     return;
                 }
-                if (progress is PackageLifecycleProgress.Failed)
-                {
-                    Fail(owner, $"Script lifecycle cleanup failed for " +
-                        $"'{_stoppingPackage.Name}'; replacement is prohibited.");
-                    return;
-                }
+                if (progress is PackageLifecycleProgress.Failed) IsolateUnstopped(owner, _stoppingPackage);
                 _stoppingPackage = null;
             }
 
@@ -800,6 +742,8 @@ internal sealed partial class PackageManager
 
             if (_extensionPlan is { TargetIds.Count: > 0 } changedExtensions)
             {
+                foreach (string name in _targetSet)
+                    if (owner.FindActivePackage(name) is { } replaced) owner.RemoveStoppedPackage(replaced);
                 _diagnostics.EnterPhase(RuntimeDiagnosticPhase.Extensions);
                 _extensionReload.BeginReload(changedExtensions);
                 State = ScriptLifecycleTransitionOperationState.ReloadingExtensions;
@@ -810,6 +754,19 @@ internal sealed partial class PackageManager
                 _extensionReload.BeginReload(unchanged);
             _diagnostics.EnterPhase(RuntimeDiagnosticPhase.Scripts4);
             ContinueScriptsAfterExtensions();
+        }
+
+        private void IsolateUnstopped(PackageManager owner, ScriptPackage package)
+        {
+            if (!_targetSet.Contains(package.Name))
+            {
+                AddUnique(_failed, package.Name);
+                AddUnique(_inert, package.Name);
+                if (owner._activeFingerprints.TryGetValue(package.Name, out string? fingerprint))
+                    owner._inertFingerprints[package.Name] = fingerprint;
+            }
+            owner.RemoveStoppedPackage(package);
+            _log.Error($"Script package '{package.Name}' did not stop cleanly and was isolated; other packages continue.");
         }
 
         private void ContinueScriptsAfterExtensions()
@@ -841,10 +798,27 @@ internal sealed partial class PackageManager
                         _extensionReload.UnavailableAssemblyNames.Contains(descriptor.AssemblyName, StringComparer.OrdinalIgnoreCase))
                         AddUnique(_failed, descriptor.AssemblyName);
             }
+            RecordExtensions();
             _diagnostics.EnterPhase(RuntimeDiagnosticPhase.Scripts4);
             owner.SetUnavailableRuntimeAssemblies(
                 _extensionReload.UnavailableAssemblyNames);
             ContinueScriptsAfterExtensions();
+        }
+
+        private void RecordExtensions()
+        {
+            if (_extensionPlan is not { } reload) return;
+            var comparer = StringComparer.OrdinalIgnoreCase;
+            HashSet<string> before = [with(reload.PreviousDescriptors.Select(item => item.AssemblyName), comparer)];
+            HashSet<string> after = [with(reload.NextDescriptors.Select(item => item.AssemblyName), comparer)];
+            foreach (var item in reload.PreviousDescriptors)
+                if (!after.Contains(item.AssemblyName)) AddUnique(_removed, item.AssemblyName);
+            foreach (var item in reload.NextDescriptors)
+            {
+                if (!reload.TargetIds.Contains(item.Id, comparer) || _failed.Contains(item.AssemblyName, comparer)) continue;
+                AddUnique(!before.Contains(item.AssemblyName) ? _added :
+                    reload.BinaryTargetIds.Contains(item.Id, comparer) ? _binaryReplaced : _restartedInPlace, item.AssemblyName);
+            }
         }
 
         private void BeginBinaryReplacement()
@@ -872,6 +846,14 @@ internal sealed partial class PackageManager
                 }
                 return;
             }
+
+            if (!_releaseStarted)
+            {
+                _releaseStarted = true;
+                RetiredImages.Release(_log);
+                return;
+            }
+            if (RetiredImages.IsReleasing) return;
 
             if (_staged is null)
             {
@@ -939,6 +921,11 @@ internal sealed partial class PackageManager
             if (_prepareQueue.Count != 0)
             {
                 StagedPackageImage image = _prepareQueue.Dequeue();
+                if (RetiredImages.IsRetained(image.Descriptor.Name))
+                {
+                    AddUnique(_failed, image.Descriptor.Name);
+                    return;
+                }
                 List<StagedPackageImage> dependencies = [];
                 bool dependenciesAvailable = true;
                 foreach (string dependencyName in image.Descriptor.DependencyPackageNames)
@@ -979,9 +966,11 @@ internal sealed partial class PackageManager
                 if (replacement is null)
                 {
                     AddUnique(_failed, image.Descriptor.Name);
+                    AddUnique(_isolated, image.Descriptor.Name);
                 }
                 else
                 {
+                    owner._inertFingerprints.Remove(image.Descriptor.Name);
                     owner.AddPreparedPackage(replacement);
                 }
                 return;
@@ -1020,6 +1009,7 @@ internal sealed partial class PackageManager
                 if (progress is PackageLifecycleProgress.Failed)
                 {
                     AddUnique(_failed, name);
+                    AddUnique(_startingPackageReplaced ? _isolated : _inert, name);
                     _log.Error(
                         $"Script package '{name}' has no active classes after " +
                         "restart; its RAM generation remains available.");
@@ -1086,6 +1076,7 @@ internal sealed partial class PackageManager
                 _log.Error("Retained resource reconciliation was incomplete; uncertain state was not reported as resolved.");
             }
             owner.EndLifecycleTransition();
+            owner._interrupted.Clear();
             _barrierEntered = false;
             ScriptLifecycleTransitionResult result = BuildResult();
             State = result.Succeeded
@@ -1110,6 +1101,8 @@ internal sealed partial class PackageManager
                 $"Removed=[{string.Join(", ", result.RemovedPackages)}] " +
                 $"Failed=[{string.Join(", ", result.FailedPackages)}].");
             SealDiagnosticEpoch();
+            _targetSet = [];
+            RetiredImages.Release(_log);
         }
 
         private void Fail(PackageManager owner, string message)
@@ -1133,6 +1126,7 @@ internal sealed partial class PackageManager
                     "lifecycle transition failure");
                 _stoppingPackage = null;
             }
+            owner._interrupted.UnionWith(_activeBeforeTransition);
             if (_barrierEntered)
             {
                 owner.EndLifecycleTransition();
@@ -1140,9 +1134,11 @@ internal sealed partial class PackageManager
             }
             _diagnostic = message;
             State = ScriptLifecycleTransitionOperationState.Failed;
+            _staged = null;
             _log.Error(
                 $"scripts4 reconcile '{Id.Value:D}' failed: {message}");
             SealDiagnosticEpoch();
+            RetiredImages.Release(_log);
         }
 
         private ScriptLifecycleTransitionResult BuildResult() => new(
@@ -1152,7 +1148,12 @@ internal sealed partial class PackageManager
             Array.AsReadOnly(_libraries.ToArray()),
             Array.AsReadOnly(_added.ToArray()),
             Array.AsReadOnly(_removed.ToArray()),
-            Array.AsReadOnly(_failed.ToArray()));
+            Array.AsReadOnly(_failed.ToArray()))
+        {
+            RetainedPackages = [.. _failed.Where(RetiredImages.IsRetained)],
+            IsolatedPackages = [.. _isolated],
+            InertPackages = [.. _inert]
+        };
 
         private static void AddUnique(List<string> values, string value)
         {
@@ -1162,4 +1163,86 @@ internal sealed partial class PackageManager
             }
         }
     }
+}
+
+internal static class RetiredImages
+{
+    private const int MaximumAttempts = 20;
+    private static readonly TimeSpan AttemptDelay = TimeSpan.FromMilliseconds(100);
+    private static readonly Lock Gate = new();
+    private static readonly List<(string Name, WeakReference[] Images)> Pending = [];
+    private static string[] _retained = [];
+    private static bool _releasing;
+
+    internal static IReadOnlyList<string> Retained => Volatile.Read(ref _retained);
+
+    internal static bool IsReleasing { get { lock (Gate) return _releasing; } }
+
+    internal static bool IsRetained(string name) => Retained.Contains(name, StringComparer.OrdinalIgnoreCase);
+
+    internal static void Track(string name, AssemblyLoadContext context)
+    {
+        WeakReference[] images = [.. context.Assemblies.Select(image => new WeakReference(image, trackResurrection: true))];
+        lock (Gate) Pending.Add((name, images));
+    }
+
+    internal static void Release(RuntimeLog log)
+    {
+        lock (Gate)
+        {
+            if (_releasing || Pending.Count == 0) return;
+            _releasing = true;
+        }
+        _ = Task.Run(() => ReleaseAsync(log));
+    }
+
+    private static async Task ReleaseAsync(RuntimeLog log)
+    {
+        try
+        {
+            for (int attempt = 0; attempt < MaximumAttempts; ++attempt)
+            {
+                ClearSharedTypeCaches();
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                string[] gone;
+                bool finished;
+                lock (Gate)
+                {
+                    gone = [.. Pending.Where(IsGone).Select(item => item.Name)];
+                    Pending.RemoveAll(IsGone);
+                    finished = Pending.Count == 0;
+                }
+                foreach (string name in gone) log.Information($"The old image of '{name}' left memory.");
+                if (finished) return;
+                await Task.Delay(AttemptDelay).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            lock (Gate)
+            {
+                string[] retained = [.. Pending.Select(item => item.Name).Distinct(StringComparer.OrdinalIgnoreCase)];
+                Volatile.Write(ref _retained, retained);
+                _releasing = false;
+                if (retained.Length != 0)
+                    log.Information($"Stopped, but still in memory: {string.Join(", ", retained)}.");
+            }
+        }
+    }
+
+    private static void ClearSharedTypeCaches()
+    {
+        foreach (Assembly assembly in AssemblyLoadContext.Default.Assemblies)
+            foreach (MetadataUpdateHandlerAttribute handler in assembly.GetCustomAttributes<MetadataUpdateHandlerAttribute>())
+                try
+                {
+                    handler.HandlerType.GetMethod("ClearCache",
+                        BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic, [typeof(Type[])])?.Invoke(null, [null]);
+                }
+                catch (TargetInvocationException) { }
+    }
+
+    private static bool IsGone((string Name, WeakReference[] Images) item) =>
+        !item.Images.Any(image => image.IsAlive);
 }

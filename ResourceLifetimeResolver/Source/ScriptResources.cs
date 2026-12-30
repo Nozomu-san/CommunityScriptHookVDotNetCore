@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
+using Alloc8orStandardNatives.Source;
 using CommunityScriptHookVDotNetCore.Source;
 using LocalNativeMemories.Source;
 
@@ -7,7 +8,7 @@ using LocalNativeMemories.Source;
 [assembly: AssemblyMetadata("CSHVDNC.Id", "ResourceLifetimeResolver")]
 [assembly: AssemblyMetadata("CSHVDNC.EntryType", "ResourceLifetimeResolver.Source.ResourceLifetimeResolverExtension")]
 [assembly: AssemblyMetadata("CSHVDNC.Provides", "resource.lifetime")]
-[assembly: AssemblyMetadata("CSHVDNC.Requires", "memory.entity.address")]
+[assembly: AssemblyMetadata("CSHVDNC.Requires", "memory.entity.address;native.standard")]
 
 namespace ResourceLifetimeResolver.Source;
 
@@ -17,10 +18,12 @@ internal sealed class ResourceLifetimeResolverExtension : IScript4RuntimeExtensi
     {
         cancellationToken.ThrowIfCancellationRequested();
         context.Services.TryGet<ILocalEntityReferences>(out var references);
-        var provider = new ScriptResourceRuntime(context.Services.GetRequired<IManualNativeInvoker>(), null,
-            references, context.Services.GetRequired<IRuntimeInformationSink>(), context.Services.GetRequired<IRuntimeDiagnosticSink>());
+        var services = context.Services;
+        var provider = new ScriptResourceRuntime(services.GetRequired<IStandardNatives>().Catalog,
+            services.GetRequired<IKnownNativeInvoker>(),
+            () => services.TryGet<ISpecialAbilityAssignmentReader>(out var reader) ? reader : null, references, context.Services.GetRequired<IRuntimeInformationSink>(), context.Services.GetRequired<IRuntimeDiagnosticSink>());
         context.Services.RegisterRuntimeOnly<IRuntimeResourceProvider>(provider);
-        context.Services.RegisterRuntimeOnly<ScriptResourceRuntime>(provider);
+        context.Services.RegisterRuntimeOnly<IRuntimeResourceServices>(provider);
         return Task.CompletedTask;
     }
     public void AdvanceHostFrame(RuntimeExtensionFrameContext context) { }
@@ -34,66 +37,59 @@ internal sealed class ResourceLog(IRuntimeInformationSink information, IRuntimeD
     internal void Error(string message) => diagnostics.Error("ResourceLifetimeResolver", message);
 }
 
-public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePersistentResourceProvider
+public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePersistentResourceProvider,
+    IRuntimeNativeTracker, IRuntimeResourceServices
 {
     private readonly ILocalEntityReferences? _references;
-    private readonly AssignmentReader _abilityReader = new();
+    private readonly TrackedNatives _tracked;
+    private int _untrackedEntityReported;
 
-    private sealed class AssignmentReader : ISpecialAbilityAssignmentReader
+    private sealed class AssignmentReader(Func<ISpecialAbilityAssignmentReader?> current) : ISpecialAbilityAssignmentReader
     {
-        internal ISpecialAbilityAssignmentReader? Reader;
         public bool TryReadPrimaryType(int pedHandle, out int abilityType)
         {
             abilityType = -2;
-            return Volatile.Read(ref Reader)?.TryReadPrimaryType(pedHandle, out abilityType) == true;
+            return current()?.TryReadPrimaryType(pedHandle, out abilityType) == true;
         }
     }
 
-    public void BindAbilityReader(ISpecialAbilityAssignmentReader reader) =>
-        Volatile.Write(ref _abilityReader.Reader, reader);
+    private sealed class RetainedFlag(IResourceReference reference)
+    {
+        internal IResourceReference Reference { get; } = reference;
+        internal HashSet<ScriptScope> Holders { get; } = [];
+        internal bool IsHeld { get { Holders.RemoveWhere(scope => scope.IsRetired); return Holders.Count != 0; } }
+    }
 
-    public void UnbindAbilityReader(ISpecialAbilityAssignmentReader reader) =>
-        Interlocked.CompareExchange(ref _abilityReader.Reader, null, reader);
     private readonly NativeResourceLedger _native;
     private readonly SharedBooleanStates _flags;
-    private readonly Dictionary<string, Dictionary<string, IResourceReference>> _retainedAudio =
+    private readonly Dictionary<string, Dictionary<string, RetainedFlag>> _retainedAudio =
         [with(StringComparer.OrdinalIgnoreCase)];
     private readonly Lock _retainedGate = new();
     private readonly SharedResourceStates<uint> _models;
+    private readonly SharedResourceStates<(ulong Native, int Target)> _toggles;
     private readonly ResourceLog _log;
     private readonly Lock _gate = new();
     private readonly Queue<CloseWork> _pending = new();
     private bool _failed;
 
-    public ScriptResourceRuntime(IManualNativeInvoker native, ISpecialAbilityAssignmentReader? ability,
+    public ScriptResourceRuntime(INativeCatalog catalog, IKnownNativeInvoker natives, Func<ISpecialAbilityAssignmentReader?> ability,
         ILocalEntityReferences? references, IRuntimeInformationSink information, IRuntimeDiagnosticSink diagnostics)
     {
+        ArgumentNullException.ThrowIfNull(ability);
+        ArgumentNullException.ThrowIfNull(information);
         _references = references;
         _log = new(information, diagnostics);
-        _abilityReader.Reader = ability;
-        _native = new(new(native, _abilityReader), _log);
+        _tracked = new(catalog);
+        _native = new(new(natives, new AssignmentReader(ability)), _log);
         _flags = new((name, enabled) =>
+            NativeResourceOperations.Apply(() => StandardNatives.SET_AUDIO_FLAG(name, enabled)));
+        _toggles = new((toggle, enabled) => NativeResourceOperations.Apply(() => _tracked.Toggles[toggle.Native](toggle.Target, enabled)));
+        _models = new((model, requested) => NativeResourceOperations.Apply(() =>
         {
-            nint address = Marshal.StringToCoTaskMemUTF8(name);
-            try
-            {
-                return ClassifySharedState(native.InvokeRaw(0xB9EFD5C25018725AUL,
-                    [(ulong)(nuint)address, enabled ? 1UL : 0UL], 0).Status);
-            }
-            finally { Marshal.FreeCoTaskMem(address); }
-        });
-        _models = new((model, requested) => ClassifySharedState(native.InvokeRaw(
-            requested ? 0x963D27A58DF860ACUL : 0xE532F5D78798DAABUL, [model], 0).Status));
+            if (requested) StandardNatives.REQUEST_MODEL(model);
+            else StandardNatives.SET_MODEL_AS_NO_LONGER_NEEDED(model);
+        }));
     }
-
-    private static SharedApplyResult ClassifySharedState(RawNativeCallStatus status) => status switch
-    {
-        RawNativeCallStatus.Success => SharedApplyResult.Applied,
-        RawNativeCallStatus.AdmissionRejected or RawNativeCallStatus.AdmissionUnavailable or
-            RawNativeCallStatus.InvalidRequest or RawNativeCallStatus.TooManyArguments or
-            RawNativeCallStatus.TooManyResults => SharedApplyResult.Rejected,
-        _ => SharedApplyResult.Unverified
-    };
 
     public bool HasCleanupFailure => Volatile.Read(ref _failed) || _native.HasCleanupFailure;
 
@@ -138,31 +134,36 @@ public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePe
     private sealed record CloseWork(ResourceScope Group, ResourceResolutionKind? Operation,
         TaskCompletionSource<ResolutionResult> Completion);
 
-    public void RetainAudioFlag(string name)
-    {
-        if (ScriptResourceContext.Owner is not ScriptScope scope || !ReferenceEquals(scope.Runtime, this))
-            throw new InvalidOperationException("No active script resource scope.");
-        scope.RetainAudioFlag(name);
-    }
+    public bool Tracks(ulong hash) => _tracked.Contains(hash);
 
-    private void AcquirePackageAudio(string source, string name)
+    private bool TrySetAudioFlag(ScriptScope scope, string source, string name, bool enabled)
     {
         lock (_retainedGate)
         {
-            if (!_retainedAudio.TryGetValue(source, out var flags))
-                _retainedAudio.Add(source, flags = [with(StringComparer.OrdinalIgnoreCase)]);
-            if (flags.ContainsKey(name)) return;
-            var reference = _flags.Acquire(name, out bool absent);
-            if (reference is null)
+            _retainedAudio.TryGetValue(source, out var flags);
+            RetainedFlag? flag = null;
+            flags?.TryGetValue(name, out flag);
+            if (!enabled)
             {
-                if (!absent)
+                if (flag is not null)
                 {
-                    Volatile.Write(ref _failed, true);
-                    _log.Warning($"Audio flag '{name}' could not be verified.");
+                    flag.Holders.Remove(scope);
+                    if (flag.IsHeld) return true;
+                    flags!.Remove(name);
+                    if (flag.Reference.Resolve(ResourceResolutionKind.Restore) is ResolutionResult.Resolved) return true;
                 }
-                throw new InvalidOperationException($"Audio flag '{name}' could not be retained.");
+                return _retainedAudio.Values.Any(items => items.TryGetValue(name, out var other) && other.IsHeld);
             }
-            flags.Add(name, reference);
+            if (flag is null)
+            {
+                if (_flags.Acquire(name) is not { } reference) return false;
+                if (flags is null) _retainedAudio.Add(source, flags = [with(StringComparer.OrdinalIgnoreCase)]);
+                flags.Add(name, flag = new(reference));
+                flag.Holders.Add(scope);
+                return true;
+            }
+            flag.Holders.Add(scope);
+            return false;
         }
     }
 
@@ -175,16 +176,17 @@ public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePe
 
     public bool TryAdoptRetainedResources(IReadOnlyList<RuntimeRetainedResource> resources)
     {
+        ArgumentNullException.ThrowIfNull(resources);
         lock (_retainedGate)
         {
             if (_retainedAudio.Count != 0 || resources.Any(item =>
-                item.Kind != "AudioFlag" || !item.Source.StartsWith("scripts4:", StringComparison.Ordinal) ||
-                string.IsNullOrWhiteSpace(item.Key) || item.Key.Length > 128 || item.Key.Contains('\0'))) return false;
+                item.Kind != "AudioFlag" || string.IsNullOrWhiteSpace(item.Source) ||
+                string.IsNullOrWhiteSpace(item.Key) || item.Key.Length > 128 || item.Key.Contains('\0', StringComparison.Ordinal))) return false;
             foreach (var item in resources)
             {
                 if (!_retainedAudio.TryGetValue(item.Source, out var flags))
                     _retainedAudio.Add(item.Source, flags = [with(StringComparer.OrdinalIgnoreCase)]);
-                if (!flags.ContainsKey(item.Key)) flags.Add(item.Key, _flags.Adopt(item.Key));
+                if (!flags.ContainsKey(item.Key)) flags.Add(item.Key, new(_flags.Adopt(item.Key)));
             }
             return true;
         }
@@ -197,16 +199,18 @@ public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePe
 
     public bool ReconcileRetainedSources(IReadOnlySet<string> activeSources)
     {
+        ArgumentNullException.ThrowIfNull(activeSources);
         lock (_retainedGate)
         {
             bool complete = true;
-            foreach (var source in _retainedAudio.Keys.Where(source => !activeSources.Contains(source)).ToArray())
+            foreach (var source in _retainedAudio.Keys.ToArray())
             {
                 var flags = _retainedAudio[source];
-                foreach (var (name, reference) in flags.ToArray())
+                foreach (var (name, flag) in flags.ToArray())
                 {
+                    if (activeSources.Contains(source) && flag.IsHeld) continue;
                     ResolutionResult result;
-                    try { result = reference.Resolve(ResourceResolutionKind.Restore); }
+                    try { result = flag.Reference.Resolve(ResourceResolutionKind.Restore); }
                     catch (Exception) { result = ResolutionResult.Unverified; }
                     if (result is ResolutionResult.Resolved or ResolutionResult.Absent) flags.Remove(name);
                     else
@@ -221,15 +225,27 @@ public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePe
         }
     }
 
-    public ProviderResourceRegistration RegisterProviderResource(ResourceDescriptor descriptor, IResourceReference reference)
+    IRuntimeResourceRegistration IRuntimeResourceServices.Register(string kind, Func<bool, RuntimeResourceResult> restore)
     {
-        ArgumentNullException.ThrowIfNull(reference);
+        ArgumentNullException.ThrowIfNull(restore);
         if (ScriptResourceContext.Owner is not ScriptScope scope || !ReferenceEquals(scope.Runtime, this))
             throw new InvalidOperationException("No active script resource scope.");
-        return scope.RegisterProviderResource(descriptor, reference);
+        return scope.RegisterProviderResource(new(kind, ResourceResolutionKind.Restore), new RestoreReference(restore));
     }
 
-    public sealed class ProviderResourceRegistration
+    private sealed class RestoreReference(Func<bool, RuntimeResourceResult> restore) : IResourceReference
+    {
+        public ResolutionResult Resolve(ResourceResolutionKind operation) => operation switch
+        {
+            ResourceResolutionKind.Restore or ResourceResolutionKind.Release =>
+                (ResolutionResult)restore(operation == ResourceResolutionKind.Restore),
+            _ => ResolutionResult.Rejected
+        };
+    }
+
+    IRuntimeResourceGroup IRuntimeResourceServices.CreateGroup() => CreateGroup();
+
+    public sealed class ProviderResourceRegistration : IRuntimeResourceRegistration
     {
         private readonly ResourceScope _scope;
         private readonly ResourceId _id;
@@ -247,7 +263,7 @@ public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePe
         return scope.CreateGroup();
     }
 
-    public sealed class ResourceGroup
+    public sealed class ResourceGroup : IRuntimeResourceGroup
     {
         private readonly Func<IDisposable> _enter;
         private readonly Func<ResourceResolutionKind?, Task<ResolutionResult>> _close;
@@ -256,10 +272,12 @@ public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePe
         public IDisposable Enter() => _enter();
         public Task<ResolutionResult> CloseAsync() => _close(null);
         public Task<ResolutionResult> ReleaseToGameAsync() => _close(ResourceResolutionKind.Relinquish);
+        async Task<RuntimeResourceResult> IRuntimeResourceGroup.CloseAsync(bool releaseToGame) =>
+            (RuntimeResourceResult)await _close(releaseToGame ? ResourceResolutionKind.Relinquish : null).ConfigureAwait(false);
     }
 
     private sealed class ScriptScope(ScriptResourceRuntime runtime, NativeResourceLedger.ResourceScope nativeScope) :
-        IRuntimeResourceScope, IScriptResourceCreation, IScriptResourceOperations, IScriptNativeResourceScope,
+        IRuntimeResourceScope, IScriptNativeTracking, IScriptResourceOperations, IScriptNativeResourceScope,
         IScriptTextureResourceScope, IScriptModelResourceScope, IScriptSpecialAbilityResourceScope, IScriptSpecialAbilityAssignmentScope
     {
         private readonly ResourceScope _root = new();
@@ -269,6 +287,7 @@ public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePe
         private readonly HashSet<int> _issuedHandles = [];
         private readonly Dictionary<int, ScriptOwnedEntityKind> _resolvedHandles = [];
         private readonly Dictionary<(ResourceScope Scope, uint Model), ModelEntry> _modelEntries = [];
+        private readonly Dictionary<(ResourceScope Scope, ulong Native, int Target), ResourceId> _toggles = [];
         private sealed class ModelEntry(ResourceId id)
         {
             internal ResourceId Id { get; } = id;
@@ -278,26 +297,96 @@ public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePe
         private Task<ResolutionResult>? _retirement;
         private bool _failed;
         internal ScriptResourceRuntime Runtime => runtime;
+        internal bool IsRetired { get; private set; }
         private ResourceScope Current => _selected.Value ?? _root;
         private bool IsOwner => ReferenceEquals(ScriptResourceContext.Owner, this) && RuntimeExecutionContext.IsActive;
 
         private sealed record Entry(ResourceScope Group, ResourceId Id, ScriptOwnedEntityKind Kind, OwnedEntityReference Reference);
 
-        public RawNativeCallResult CreateEntity(string name, ulong hash, IReadOnlyList<ulong> args)
+        public NativeTracking Begin(ulong hash, IReadOnlyList<ulong> arguments, out RawNativeCallResult result)
         {
-            if (!IsOwner || runtime._references is not { IsAvailable: true } references)
-                return new(RawNativeCallStatus.AdmissionUnavailable, []);
-            var kind = name switch
+            result = default;
+            if (!IsOwner) return NativeTracking.None;
+            if (runtime._tracked.Entities.TryGetValue(hash, out var entity))
             {
-                "CREATE_PED" => ScriptOwnedEntityKind.Ped,
-                "CREATE_VEHICLE" => ScriptOwnedEntityKind.Vehicle,
-                "CREATE_OBJECT" or "CREATE_OBJECT_NO_OFFSET" => ScriptOwnedEntityKind.Object,
-                _ => ScriptOwnedEntityKind.Entity
-            };
-            int networkIndex = kind switch
-            { ScriptOwnedEntityKind.Ped => 6, ScriptOwnedEntityKind.Vehicle => 5, ScriptOwnedEntityKind.Object => 4, _ => -1 };
-            if (networkIndex < 0 || args.Count <= networkIndex || args[networkIndex] != 0)
-                return new(RawNativeCallStatus.AdmissionRejected, []);
+                if (entity.NetworkIndex >= 0 && (arguments.Count <= entity.NetworkIndex || arguments[entity.NetworkIndex] != 0))
+                    return NativeTracking.None;
+                if (runtime._references is not { IsAvailable: true } references)
+                {
+                    if (Interlocked.Exchange(ref runtime._untrackedEntityReported, 1) == 0)
+                        runtime._log.Warning("Entities created by mods cannot be removed on reload: the entity reference layout is unavailable on this game version.");
+                    return NativeTracking.None;
+                }
+                result = CreateEntity(entity.Kind, references, hash, arguments);
+                return NativeTracking.Handled;
+            }
+            if (hash == runtime._tracked.SetAudioFlag)
+            {
+                if (arguments.Count != 2 || arguments[0] == 0 ||
+                    Marshal.PtrToStringUTF8(unchecked((nint)arguments[0])) is not { Length: > 0 and <= 128 } name) return NativeTracking.None;
+                if (!runtime.TrySetAudioFlag(this, nativeScope.Source, name, (uint)arguments[1] != 0)) return NativeTracking.None;
+                result = new(RawNativeCallStatus.Success, []);
+                return NativeTracking.Handled;
+            }
+            if (runtime._tracked.Creates.ContainsKey(hash)) return NativeTracking.Observed;
+            if (runtime._tracked.Effects.TryGetValue(hash, out var effect))
+            {
+                int handle = !effect.IsPerEntity ? 1 : arguments is [var entityHandle, ..] ? unchecked((int)entityHandle) : 0;
+                if (effect.Begins) nativeScope.Track(effect.Kind, handle);
+                else nativeScope.Untrack(effect.Kind, handle);
+                return NativeTracking.None;
+            }
+            if (runtime._tracked.Toggles.ContainsKey(hash) && arguments is [var toggled, var enabled, ..])
+            {
+                if (!Toggle(hash, unchecked((int)toggled), (uint)enabled != 0)) return NativeTracking.None;
+                result = new(RawNativeCallStatus.Success, []);
+                return NativeTracking.Handled;
+            }
+            if (runtime._tracked.Releases.TryGetValue(hash, out var release) && arguments is [var target, ..] && target != 0)
+            {
+                int handle = release.ByReference ? Marshal.ReadInt32(unchecked((nint)target)) : unchecked((int)target);
+                if (nativeScope.Untrack(release.Kind, handle)) return NativeTracking.None;
+                Marshal.WriteInt32(unchecked((nint)target), 0);
+                result = new(RawNativeCallStatus.Success, []);
+                return NativeTracking.Handled;
+            }
+            return NativeTracking.None;
+        }
+
+        private bool Toggle(ulong native, int target, bool enabled)
+        {
+            ResourceScope group = Current;
+            var key = (group, native, target);
+            lock (_gate)
+            {
+                bool held = _toggles.TryGetValue(key, out var id) && group.Contains(id);
+                if (!enabled)
+                    return _toggles.Remove(key) && held &&
+                        group.Resolve(id, ResourceResolutionKind.Restore) is ResolutionResult.Resolved;
+                if (held || group.IsClosed) return false;
+                try { id = group.Reserve(new("Toggle", ResourceResolutionKind.Restore)); }
+                catch (InvalidOperationException) { return false; }
+                if (!group.Begin(id)) { group.Fail(id, true); return false; }
+                bool absent = true;
+                IResourceReference? reference = null;
+                try { reference = runtime._toggles.Acquire((native, target), out absent); }
+                finally { if (reference is null) group.Fail(id, absent); }
+                if (reference is null) return false;
+                group.Bind(id, reference);
+                _toggles[key] = id;
+                return true;
+            }
+        }
+
+        public void Complete(ulong hash, RawNativeCallResult result)
+        {
+            if (IsOwner && runtime._tracked.Creates.TryGetValue(hash, out var kind) && result.Results is [var handle, ..])
+                nativeScope.Track(kind, unchecked((int)handle));
+        }
+
+        private RawNativeCallResult CreateEntity(ScriptOwnedEntityKind kind, ILocalEntityReferences references,
+            ulong hash, IReadOnlyList<ulong> args)
+        {
             var group = Current;
             if (group.IsClosed) return new(RawNativeCallStatus.AdmissionRejected, []);
             ResourceId id;
@@ -307,14 +396,14 @@ public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePe
             OwnedEntityReference? reference = null;
             try
             {
-                reference = new(references, kind);
+                reference = new(references, runtime._tracked, kind);
                 var status = reference.Create(hash, args);
                 if (status == GameThreadReferenceStatus.Absent)
                 { group.Fail(id, true); return new(RawNativeCallStatus.Success, [0]); }
                 if (status != GameThreadReferenceStatus.Bound)
                 {
                     group.Fail(id, reference.IsResolved, reference);
-                    runtime._log.Warning($"Entity creation was not admitted: {name}; result={status}.");
+                    runtime._log.Warning($"Entity creation was not admitted: {kind}; result={status}.");
                     return new(reference.IsResolved ? RawNativeCallStatus.AdmissionRejected : RawNativeCallStatus.OutcomeUnverified, []);
                 }
                 group.Bind(id, reference);
@@ -366,14 +455,6 @@ public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePe
             if (result is not (ResolutionResult.Resolved or ResolutionResult.Absent)) return false;
             lock (_gate) { _entities.Remove(handle); _resolvedHandles[handle] = kind; }
             return true;
-        }
-
-        internal void RetainAudioFlag(string name)
-        {
-            ArgumentException.ThrowIfNullOrWhiteSpace(name);
-            if (!IsOwner || name.Contains('\0') || name.Length > 128 || Current.IsClosed)
-                throw new InvalidOperationException("Invalid audio flag owner or identifier.");
-            runtime.AcquirePackageAudio(nativeScope.Source, name);
         }
 
         public bool TryRequestModel(uint modelHash)
@@ -479,7 +560,7 @@ public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePe
         {
             var group = Current.CreateScope();
             Task<ResolutionResult>? completion = null;
-            object closeGate = new();
+            Lock closeGate = new();
             return new(() =>
             {
                 if (!IsOwner || group.IsClosed) throw new InvalidOperationException("Inactive resource group.");
@@ -512,9 +593,6 @@ public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePe
                         _entities.Remove(pair.Key);
                         _resolvedHandles[pair.Key] = pair.Value.Kind;
                     }
-                if (result is ResolutionResult.Resolved or ResolutionResult.Absent)
-                {
-                }
                 foreach (var pair in _modelEntries.ToArray())
                     if (!pair.Key.Scope.Contains(pair.Value.Id)) _modelEntries.Remove(pair.Key);
             }
@@ -538,6 +616,7 @@ public sealed class ScriptResourceRuntime : IRuntimeResourceProvider, IRuntimePe
         public void CloseAdmission() { _root.CloseAdmission(); nativeScope.CloseAdmission(); }
         public void Retire()
         {
+            IsRetired = true;
             CloseAdmission();
             nativeScope.Retire();
             lock (_gate)

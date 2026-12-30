@@ -6,10 +6,11 @@
     <Platforms>x64</Platforms>
     <AssemblyTitle>Community Script Hook V .NET Core</AssemblyTitle>
     <Authors>Nozomu-san</Authors>
-    <AssemblyVersion>19.12.2026.0</AssemblyVersion>
-    <FileVersion>19.12.2026.0</FileVersion>
+    <AssemblyVersion>31.12.2026.0</AssemblyVersion>
+    <FileVersion>31.12.2026.0</FileVersion>
+    <AnalysisLevel>latest-minimum</AnalysisLevel>
   </PropertyGroup>
-  <Target Name="PostBuild" AfterTargets="PostBuildEvent">
-    <Exec Command="copy /Y &quot;$(TargetPath)&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V\$(TargetFileName)&quot; || exit /b 1&#xA;copy /Y &quot;$(TargetPath)&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V Enhanced\$(TargetFileName)&quot; || exit /b 1&#xA;copy /Y &quot;$(TargetDir)$(TargetName).runtimeconfig.json&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V\$(TargetName).runtimeconfig.json&quot; || exit /b 1&#xA;copy /Y &quot;$(TargetDir)$(TargetName).runtimeconfig.json&quot; &quot;C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V Enhanced\$(TargetName).runtimeconfig.json&quot; || exit /b 1" />
-  </Target>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <WarningLevel>9999</WarningLevel>
+  </PropertyGroup>
 </Project>

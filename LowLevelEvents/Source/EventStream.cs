@@ -11,6 +11,7 @@ internal sealed class EventStream :
     ILowLevelDamageStream,
     ILowLevelWeaponEventStream,
     ILowLevelCombatEventStream,
+    IShotTimeline,
     IDisposable
 {
     private const int MaximumNativeDrainPerHostFrame = 1024;
@@ -41,6 +42,9 @@ internal sealed class EventStream :
     private readonly List<Subscription<GunShotEvent>> _gunShotSubscriptions = [];
     private readonly List<Subscription<GunShotWhizzedByEvent>> _gunShotWhizzedBySubscriptions = [];
     private readonly List<Subscription<BulletImpactEvent>> _bulletImpactSubscriptions = [];
+    private readonly List<Subscription<ShotUpdate>> _shotSubscriptions = [];
+    private readonly ShotTimeline _shots = new();
+    private readonly Dictionary<(ulong, ulong, string?), (PendingAimEvent Event, string? Name)> _pendingDrawnEvents = [];
     private KeyValuePair<Subscription<RawLowLevelEvent>, HashSet<uint>>[]
         _rawSubscriptionSnapshot = [];
     private KeyValuePair<Subscription<RawLowLevelEvent>, HashSet<uint>>[]
@@ -51,6 +55,8 @@ internal sealed class EventStream :
     private Subscription<GunShotEvent>[] _gunShotSubscriptionSnapshot = [];
     private Subscription<GunShotWhizzedByEvent>[] _gunShotWhizzedBySubscriptionSnapshot = [];
     private Subscription<BulletImpactEvent>[] _bulletImpactSubscriptionSnapshot = [];
+    private Subscription<ShotUpdate>[] _shotSubscriptionSnapshot = [];
+    private ulong _shotDroppedCount;
     private readonly Queue<PendingDamageEvent> _pendingDamageEvents = [];
     private readonly Dictionary<ulong, PendingAimEvent> _pendingAimEvents = [];
     private readonly Queue<PendingWhizzedByEvent> _pendingWhizzedByEvents = [];
@@ -122,6 +128,7 @@ internal sealed class EventStream :
         _gunShotDroppedCount +
         _gunShotWhizzedByDroppedCount +
         _bulletImpactDroppedCount +
+        _shotDroppedCount +
         _weaponMalformedCount +
         _weaponMissingShooterCount +
         _weaponIdentityExpiredCount;
@@ -197,7 +204,8 @@ internal sealed class EventStream :
                     _gunAimedAtSubscriptions.Count +
                     _gunShotSubscriptions.Count +
                     _gunShotWhizzedBySubscriptions.Count +
-                    _bulletImpactSubscriptions.Count;
+                    _bulletImpactSubscriptions.Count +
+                    _shotSubscriptions.Count;
             }
         }
     }
@@ -227,6 +235,7 @@ internal sealed class EventStream :
         Volatile.Write(ref _gunShotSubscriptionSnapshot, gunShots);
         Volatile.Write(ref _gunShotWhizzedBySubscriptionSnapshot, whizzedBy);
         Volatile.Write(ref _bulletImpactSubscriptionSnapshot, impacts);
+        Volatile.Write(ref _shotSubscriptionSnapshot, [.. _shotSubscriptions]);
     }
 
     internal void ConfigureDetailedEventIds(IEnumerable<uint> eventIds)
@@ -311,24 +320,29 @@ internal sealed class EventStream :
         {
             AddRule(rules, EventCatalog.MeleeAction, AllDispatchStreamMask);
         }
-        if (_gunAimedAtSubscriptions.Count != 0)
+        bool followsShots = _shotSubscriptions.Count != 0;
+        if (followsShots || _gunAimedAtSubscriptions.Count != 0)
         {
             AddRule(rules, EventCatalog.GunAimedAt, AllDispatchStreamMask);
         }
-        if (_gunShotSubscriptions.Count != 0)
+        if (followsShots || _gunShotSubscriptions.Count != 0)
         {
             AddRule(rules, EventCatalog.GunShot, GroupStreamMask);
         }
-        if (_gunShotWhizzedBySubscriptions.Count != 0)
+        if (followsShots || _gunShotWhizzedBySubscriptions.Count != 0)
         {
             AddRule(
                 rules,
                 EventCatalog.GunShotWhizzedBy,
                 ReactionStreamMask);
         }
-        if (_bulletImpactSubscriptions.Count != 0)
+        if (followsShots || _bulletImpactSubscriptions.Count != 0)
         {
             AddRule(rules, EventCatalog.GunShotBulletImpact, GroupStreamMask);
+        }
+        if (followsShots)
+        {
+            foreach (uint id in EventCatalog.DrawnIds) AddRule(rules, id, AllDispatchStreamMask);
         }
 
         foreach (HashSet<uint> ids in _rawSubscriptions.Values)
@@ -365,10 +379,11 @@ internal sealed class EventStream :
         ObjectDisposedException.ThrowIf(_disposed, this);
         _frameEntityHandles.Clear();
         ObserveNativeDrops();
-        DrainPendingDamageEvents();
+        DrainPendingDrawnEvents();
         DrainPendingAimEvents();
         DrainPendingWhizzedByEvents();
         DrainPendingWeaponEvents();
+        DrainPendingDamageEvents();
 
         int nativeDrainBudget = ResolveNativeDrainBudget();
         for (int drained = 0;
@@ -414,11 +429,12 @@ internal sealed class EventStream :
 
             ProcessMeleeAction(lowLevelEvent);
             ProcessAimEvent(lowLevelEvent);
+            ProcessDrawnEvent(lowLevelEvent);
             ProcessWhizzedByEvent(lowLevelEvent);
             ProcessWeaponEvent(lowLevelEvent);
             _subscriberDroppedCount += PublishRaw(lowLevelEvent);
         }
-        Volatile.Write(ref _hasPendingIdentities, _pendingDamageEvents.Count + _pendingAimEvents.Count + _pendingWhizzedByEvents.Count + _pendingWeaponEvents.Count == 0 ? 0 : 1);
+        Volatile.Write(ref _hasPendingIdentities, _pendingDamageEvents.Count + _pendingAimEvents.Count + _pendingDrawnEvents.Count + _pendingWhizzedByEvents.Count + _pendingWeaponEvents.Count == 0 ? 0 : 1);
         Volatile.Write(ref _diagnosticView, new DiagnosticView(BuildDiagnostics()));
     }
 
@@ -652,6 +668,7 @@ internal sealed class EventStream :
         Subscription<GunShotEvent>[] gunShots;
         Subscription<GunShotWhizzedByEvent>[] whizzedBy;
         Subscription<BulletImpactEvent>[] impacts;
+        Subscription<ShotUpdate>[] shots;
         lock (_subscriptionGate)
         {
             raw = [.. _rawSubscriptions.Keys];
@@ -662,6 +679,7 @@ internal sealed class EventStream :
             gunShots = [.. _gunShotSubscriptions];
             whizzedBy = [.. _gunShotWhizzedBySubscriptions];
             impacts = [.. _bulletImpactSubscriptions];
+            shots = [.. _shotSubscriptions];
             _rawSubscriptions.Clear();
             _catalogSubscriptions.Clear();
             _damageSubscriptions.Clear();
@@ -670,6 +688,7 @@ internal sealed class EventStream :
             _gunShotSubscriptions.Clear();
             _gunShotWhizzedBySubscriptions.Clear();
             _bulletImpactSubscriptions.Clear();
+            _shotSubscriptions.Clear();
             RefreshSubscriptionSnapshotsLocked();
             RefreshNativeCapturePolicyLocked();
         }
@@ -704,6 +723,7 @@ internal sealed class EventStream :
         {
             subscription.Detach();
         }
+        foreach (Subscription<ShotUpdate> subscription in shots) subscription.Detach();
         foreach (Subscription<BulletImpactEvent> subscription in impacts)
         {
             subscription.Detach();
@@ -713,6 +733,8 @@ internal sealed class EventStream :
         _pendingAimEvents.Clear();
         _pendingWhizzedByEvents.Clear();
         _pendingWeaponEvents.Clear();
+        _pendingDrawnEvents.Clear();
+        _shots.Clear();
         _bridge.Dispose();
     }
 
@@ -959,6 +981,7 @@ internal sealed class EventStream :
             ++_damageMagnitudeUnavailableCount;
         }
         _damageDroppedCount += PublishDamage(damage);
+        if (FollowsShots) PublishShot(_shots.Observe(damage));
     }
 
     private void ProcessMeleeAction(RawLowLevelEvent lowLevelEvent)
@@ -1005,14 +1028,6 @@ internal sealed class EventStream :
         int shooterHandle = lowLevelEvent.RelatedEntityHandle;
         ulong victimAddress = lowLevelEvent.DispatchEntityAddress;
         int victimHandle = lowLevelEvent.DispatchEntityHandle;
-
-        if (lowLevelEvent.Stream == LowLevelEventStream.Reaction)
-        {
-            shooterAddress = lowLevelEvent.DispatchEntityAddress;
-            shooterHandle = lowLevelEvent.DispatchEntityHandle;
-            victimAddress = lowLevelEvent.RelatedEntityAddress;
-            victimHandle = lowLevelEvent.RelatedEntityHandle;
-        }
 
         if (shooterAddress == 0)
         {
@@ -1103,6 +1118,42 @@ internal sealed class EventStream :
             victimHandle);
         ++_gunAimedAtPublishedCount;
         _gunAimedAtDroppedCount += PublishGunAimedAt(aimedAt);
+        if (FollowsShots) PublishShot(_shots.Observe(aimedAt));
+    }
+
+    private void ProcessDrawnEvent(RawLowLevelEvent lowLevelEvent)
+    {
+        if (!FollowsShots || EventCatalog.ResolveDrawnName(lowLevelEvent.EventId) is not { } name ||
+            lowLevelEvent.RelatedEntityAddress == 0 && lowLevelEvent.DispatchEntityAddress == 0) return;
+        PublishOrKeepDrawn(new(lowLevelEvent.Sequence, lowLevelEvent.PerformanceCounter,
+            lowLevelEvent.RelatedEntityAddress, lowLevelEvent.RelatedEntityHandle,
+            lowLevelEvent.DispatchEntityAddress, lowLevelEvent.DispatchEntityHandle), name);
+    }
+
+    private void DrainPendingDrawnEvents()
+    {
+        if (_pendingDrawnEvents.Count == 0) return;
+        long now = Stopwatch.GetTimestamp();
+        var waiting = _pendingDrawnEvents.Values.ToArray();
+        _pendingDrawnEvents.Clear();
+        foreach (var (drawn, name) in waiting)
+            if (now - drawn.PerformanceCounter < PendingIdentityLifetimeTicks)
+                PublishOrKeepDrawn(drawn with
+                {
+                    ShooterHandle = ResolveCachedOrRequest(drawn.ShooterAddress),
+                    VictimHandle = ResolveCachedOrRequest(drawn.VictimAddress)
+                }, name);
+    }
+
+    private void PublishOrKeepDrawn(PendingAimEvent drawn, string? name)
+    {
+        if (drawn.ShooterAddress != 0 && drawn.ShooterHandle == 0 || drawn.VictimAddress != 0 && drawn.VictimHandle == 0)
+        {
+            _pendingDrawnEvents[(drawn.ShooterAddress, drawn.VictimAddress, name)] = (drawn, name);
+            return;
+        }
+        if (_shots.ObserveDrawn(new(drawn.Sequence, drawn.PerformanceCounter, drawn.ShooterAddress, drawn.ShooterHandle,
+            drawn.VictimAddress, drawn.VictimHandle), name) is { } update) PublishShot(update);
     }
 
     private void ProcessWhizzedByEvent(RawLowLevelEvent lowLevelEvent)
@@ -1113,10 +1164,10 @@ internal sealed class EventStream :
             return;
         }
 
-        ulong shooterAddress = lowLevelEvent.DispatchEntityAddress;
-        int shooterHandle = lowLevelEvent.DispatchEntityHandle;
-        ulong victimAddress = lowLevelEvent.RelatedEntityAddress;
-        int victimHandle = lowLevelEvent.RelatedEntityHandle;
+        ulong shooterAddress = lowLevelEvent.RelatedEntityAddress;
+        int shooterHandle = lowLevelEvent.RelatedEntityHandle;
+        ulong victimAddress = lowLevelEvent.DispatchEntityAddress;
+        int victimHandle = lowLevelEvent.DispatchEntityHandle;
 
         if (shooterAddress == 0 || victimAddress == 0 ||
             shooterAddress == victimAddress)
@@ -1215,6 +1266,7 @@ internal sealed class EventStream :
 
         _gunShotWhizzedByDroppedCount +=
             PublishGunShotWhizzedBy(whizzedBy);
+        if (FollowsShots) PublishShot(_shots.Observe(whizzedBy));
     }
 
     private void ProcessWeaponEvent(RawLowLevelEvent lowLevelEvent)
@@ -1311,6 +1363,7 @@ internal sealed class EventStream :
                 pending.SourcePosition);
             ++_gunShotPublishedCount;
             _gunShotDroppedCount += PublishGunShot(gunShot);
+            if (FollowsShots) PublishShot(_shots.Observe(gunShot));
             return;
         }
 
@@ -1324,6 +1377,7 @@ internal sealed class EventStream :
             pending.ImpactPosition);
         ++_bulletImpactPublishedCount;
         _bulletImpactDroppedCount += PublishBulletImpact(impact);
+        if (FollowsShots) PublishShot(_shots.Observe(impact));
     }
 
     private static bool TryDecodeWeaponFacts(
@@ -1570,6 +1624,39 @@ internal sealed class EventStream :
             }
         }
         return dropped;
+    }
+
+    public float DamageScale => _shots.DamageScale;
+    public IDisposable DeclareDamageScale(float scale) => _shots.DeclareDamageScale(scale);
+    public float HeadDamageScale => _shots.HeadDamageScale;
+    public IDisposable DeclareHeadDamageScale(float scale) => _shots.DeclareHeadDamageScale(scale);
+
+    public ILowLevelSubscription<ShotUpdate> SubscribeShots(int capacity = 256)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ValidateCapacity(capacity);
+        Subscription<ShotUpdate>? subscription = null;
+        subscription = new(capacity, () => ChangeShotSubscriptions(() => _shotSubscriptions.Remove(subscription!)));
+        ChangeShotSubscriptions(() => _shotSubscriptions.Add(subscription));
+        return subscription;
+    }
+
+    private void ChangeShotSubscriptions(Action change)
+    {
+        lock (_subscriptionGate)
+        {
+            change();
+            RefreshSubscriptionSnapshotsLocked();
+            RefreshNativeCapturePolicyLocked();
+        }
+    }
+
+    private bool FollowsShots => Volatile.Read(ref _shotSubscriptionSnapshot).Length != 0;
+
+    private void PublishShot(ShotUpdate update)
+    {
+        foreach (Subscription<ShotUpdate> subscription in Volatile.Read(ref _shotSubscriptionSnapshot))
+            if (!subscription.Publish(update)) ++_shotDroppedCount;
     }
 
     private void RemoveRawSubscription(Subscription<RawLowLevelEvent> subscription)

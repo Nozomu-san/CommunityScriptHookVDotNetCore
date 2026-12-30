@@ -12,6 +12,22 @@ internal static class EventCatalog
     internal const uint GunShotWhizzedBy = 126;
     internal const uint EntityDamaged = 141;
 
+    internal const uint RespondedToThreat = 73;
+    internal const uint ShockingWeaponThreat = 118;
+
+    internal const string GunTaskStartedName = "GunTaskStarted";
+
+    internal static readonly uint[] DrawnIds = [RespondedToThreat, ShockingWeaponThreat, ShockingVisibleWeapon];
+
+    internal static string? ResolveDrawnName(uint eventId) => eventId switch
+    {
+        RespondedToThreat => "CEventRespondedToThreat",
+        ShockingWeaponThreat => "CEventShockingWeaponThreat",
+        ShockingVisibleWeapon => "CEventShockingVisibleWeapon",
+        NativeAbi.GunTaskStartedEventId => GunTaskStartedName,
+        _ => null
+    };
+
     private static readonly uint[] DetailedIds =
     [
         Damage,
@@ -29,6 +45,7 @@ internal static class EventCatalog
         eventId switch
         {
             NativeAbi.EntityDamageMetadataEventId => "EntityDamageMetadata",
+            NativeAbi.GunTaskStartedEventId => GunTaskStartedName,
             _ => null
         };
 
@@ -38,12 +55,15 @@ internal static class EventCatalog
         eventId is Damage or
             GunAimedAt or
             MeleeAction or
+            RespondedToThreat or
             ShockingGunshotFired or
+            ShockingWeaponThreat or
             ShockingVisibleWeapon or
             GunShot or
             GunShotBulletImpact or
             GunShotWhizzedBy or
             EntityDamaged or
-            NativeAbi.EntityDamageMetadataEventId ||
+            NativeAbi.EntityDamageMetadataEventId or
+            NativeAbi.GunTaskStartedEventId ||
         catalogEventId != 0;
 }

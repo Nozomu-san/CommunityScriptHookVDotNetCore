@@ -1,4 +1,7 @@
 using Alloc8orStandardNatives.Source;
+using CommunityScriptHookVDotNetCore.Source;
+using LocalNativeMemories.Source;
+using System.Globalization;
 using System.Numerics;
 
 namespace StandardGameOperations.Source;
@@ -15,6 +18,8 @@ public interface ICombatOperations
 {
     bool TryGetTarget(Ped shooter, out Ped target);
     bool IsEngagedWith(Ped shooter, Ped target);
+    int CountAttackers(Ped target);
+    Ped[] GetAttackers(Ped target);
     bool IsFacingTarget(Ped shooter, Ped target, float angle);
     bool HasClearLineOfSight(Ped shooter, Ped target);
     bool TryResolveEngagement(Ped shooter, out CombatEngagement engagement);
@@ -28,15 +33,12 @@ public interface ICombatOperations
 
 internal sealed class CombatOperations(
     IEntityOperations entities,
-    IPedOperations peds,
-    NativeBindings known) : ICombatOperations
+    IPedOperations peds) : ICombatOperations
 {
     private readonly IEntityOperations _entities =
         entities ?? throw new ArgumentNullException(nameof(entities));
     private readonly IPedOperations _peds =
         peds ?? throw new ArgumentNullException(nameof(peds));
-    private readonly NativeBindings _known =
-        known ?? throw new ArgumentNullException(nameof(known));
 
     public bool TryGetTarget(Ped shooter, out Ped target)
     {
@@ -64,6 +66,19 @@ internal sealed class CombatOperations(
         StandardNatives.IS_PED_IN_COMBAT(
             shooter.ToNative(),
             target.ToNative());
+
+    public int CountAttackers(Ped target) =>
+        _entities.IsValid(target) ? StandardNatives.COUNT_PEDS_IN_COMBAT_WITH_TARGET(target.ToNative()) : 0;
+
+    public Ped[] GetAttackers(Ped target)
+    {
+        int count = CountAttackers(target);
+        if (count <= 0) return [];
+        PedPopulationSnapshot population = _peds.CapturePopulation();
+        IEnumerable<Ped> people = population.Available ? population.Peds.ToArray() : _peds.GetNearbyPeds(target);
+        return [.. people.Where(ped => ped.Value != target.Value && _entities.IsValid(ped) &&
+            StandardNatives.IS_PED_IN_COMBAT(ped.ToNative(), target.ToNative())).Take(count)];
+    }
 
     public bool IsFacingTarget(
         Ped shooter,
@@ -168,6 +183,82 @@ internal sealed class CombatOperations(
     }
 }
 
+internal sealed class GameTargets(IPedOperations peds, IEntityOperations entities, ICombatOperations combat,
+    ILocalEntityPools pools) : IGameTargets
+{
+    private const float LookWidth = 1.5f;
+    private const float LookSlope = .04f;
+
+    public IReadOnlyList<string> Names { get; } = ["Me", "Look", "Near", "Enemy"];
+
+    public bool IsTarget(string word) => TryParse(word, out _, out _);
+
+    public IReadOnlyList<int> Find(string word, string kind)
+    {
+        if (!TryParse(word, out string name, out float? radius)) throw new ArgumentException($"Unknown target '{word}'.");
+        if (kind is not ("Ped" or "Vehicle" or "Entity")) throw new ArgumentException($"'{word}' is not a {kind}.");
+        Ped player = peds.GetPlayerPed();
+        int[] found = name switch
+        {
+            "Me" => [.. Of([player], kind)],
+            "Look" => [.. Nearest(Candidates(player, kind), DistanceFromView).Take(1)],
+            "Enemy" => [.. Of(combat.GetAttackers(player), kind)],
+            _ => Candidates(player, kind)
+        };
+        if (name is "Near" or "Enemy")
+        {
+            Vector3 origin = entities.GetPosition(player);
+            float Distance(int handle) => Vector3.Distance(origin, entities.GetPosition(new Entity(handle)));
+            found = [.. Nearest(found, radius is { } limit ? handle => Distance(handle) is var away && away <= limit ? away : null
+                : handle => Distance(handle)).Take(radius is null ? 1 : int.MaxValue)];
+        }
+        return found.Length != 0 ? found : throw new InvalidOperationException($"No {kind} matches '{word}'.");
+    }
+
+    private bool TryParse(string word, out string name, out float? radius)
+    {
+        radius = null;
+        string[] parts = word.Split(':');
+        name = Names.FirstOrDefault(item => item.Equals(parts[0], StringComparison.OrdinalIgnoreCase)) ?? "";
+        if (name.Length == 0 || parts.Length == 1) return name.Length != 0;
+        if (parts.Length != 2 || name is not ("Near" or "Enemy") ||
+            !float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float value) || value is not (> 0f and < 10000f)) return false;
+        radius = value;
+        return true;
+    }
+
+    private IEnumerable<int> Of(IEnumerable<Ped> people, string kind) => kind is "Vehicle"
+        ? people.Select(ped => peds.GetCurrentVehicle(ped).Value).Where(handle => handle != 0).Distinct()
+        : people.Select(ped => ped.Value);
+
+    private int[] Candidates(Ped player, string kind)
+    {
+        List<int> found = [];
+        if (kind is not "Vehicle") found.AddRange(peds.CapturePopulation().Peds.ToArray().Where(ped => ped.Value != player.Value && peds.IsAlive(ped)).Select(ped => ped.Value));
+        if (kind is not "Ped" && pools.Capture(LocalPoolKinds.Vehicles) is { IsSuccess: true } snapshot)
+        {
+            int own = peds.GetCurrentVehicle(player).Value;
+            foreach (int handle in snapshot.Value.Vehicles.Handles.Span)
+                if (handle != 0 && handle != own && entities.IsValid(new Vehicle(handle))) found.Add(handle);
+        }
+        return [.. found];
+    }
+
+    private float? DistanceFromView(int handle)
+    {
+        Vector3 rotation = StandardNatives.GET_FINAL_RENDERED_CAM_ROT(2) * (MathF.PI / 180f);
+        Vector3 forward = new(-MathF.Sin(rotation.Z) * MathF.Cos(rotation.X), MathF.Cos(rotation.Z) * MathF.Cos(rotation.X), MathF.Sin(rotation.X));
+        Vector3 offset = entities.GetPosition(new Entity(handle)) - StandardNatives.GET_FINAL_RENDERED_CAM_COORD();
+        float along = Vector3.Dot(offset, forward);
+        float beside = (offset - forward * along).Length();
+        return along > 0f && beside <= Math.Max(LookWidth, along * LookSlope) ? along + beside * 10f : null;
+    }
+
+    private static IEnumerable<int> Nearest(IEnumerable<int> handles, Func<int, float?> measure) =>
+        handles.Select(handle => (Handle: handle, Distance: measure(handle))).Where(item => item.Distance is not null)
+            .OrderBy(item => item.Distance).Select(item => item.Handle);
+}
+
 public interface IDamageOperations
 {
     VehicleVitals ReadVehicleVitals(Vehicle vehicle);
@@ -184,8 +275,7 @@ public interface IDamageOperations
 internal sealed class DamageOperations(
     IEntityOperations entities,
     IPedOperations peds,
-    IVehicleOperations vehicles,
-    NativeBindings known) : IDamageOperations
+    IVehicleOperations vehicles) : IDamageOperations
 {
     private readonly IEntityOperations _entities =
         entities ?? throw new ArgumentNullException(nameof(entities));
@@ -193,8 +283,6 @@ internal sealed class DamageOperations(
         peds ?? throw new ArgumentNullException(nameof(peds));
     private readonly IVehicleOperations _vehicles =
         vehicles ?? throw new ArgumentNullException(nameof(vehicles));
-    private readonly NativeBindings _known =
-        known ?? throw new ArgumentNullException(nameof(known));
 
     public VehicleVitals ReadVehicleVitals(Vehicle vehicle) =>
         _vehicles.ReadVitals(vehicle);
@@ -271,14 +359,7 @@ internal sealed class DamageOperations(
 
 
 
-public readonly record struct ImpactPathMeasurement(
-    float PathFraction,
-    float PerpendicularDistance)
-{
-    public bool IsFinite =>
-        float.IsFinite(PathFraction) &&
-        float.IsFinite(PerpendicularDistance);
-}
+public readonly record struct BodyOnPath(Ped Person, Vehicle Vehicle, Vector3 Position);
 
 public readonly record struct PedBoneFrameMeasurement(
     int BoneIndex,
@@ -295,33 +376,6 @@ public readonly record struct PedBoneFrameMeasurement(
         IsFiniteVector(LocalX) &&
         IsFiniteVector(LocalY) &&
         IsFiniteVector(LocalZ);
-
-    private static bool IsFiniteVector(Vector3 value) =>
-        float.IsFinite(value.X) &&
-        float.IsFinite(value.Y) &&
-        float.IsFinite(value.Z);
-}
-
-public enum GunTaskRetargetStrategy
-{
-    PedRelativeCorrection,
-    MountedPedHeadAnchor,
-    MountedVehicleHeadAnchor
-}
-
-public readonly record struct GunTaskRetargetMeasurement(
-    GunTaskRetargetStrategy Strategy,
-    Vehicle TargetVehicle,
-    Vector3 ReferenceOffset,
-    Vector3 DesiredOffset,
-    Vector3 TargetOffset,
-    Vector3 TargetWorldPosition)
-{
-    public bool IsFinite =>
-        IsFiniteVector(ReferenceOffset) &&
-        IsFiniteVector(DesiredOffset) &&
-        IsFiniteVector(TargetOffset) &&
-        IsFiniteVector(TargetWorldPosition);
 
     private static bool IsFiniteVector(Vector3 value) =>
         float.IsFinite(value.X) &&
@@ -351,9 +405,7 @@ public interface IBallisticOperations
         Vector3 worldPosition,
         out Vector3 localPosition);
 
-    bool TryRedirectPedShotsToPosition(
-        Ped shooter,
-        Vector3 position);
+    bool TryFireAt(Ped shooter, Vector3 position);
 
     bool TryShootSyntheticBulletThroughPosition(
         Ped shooter,
@@ -361,45 +413,12 @@ public interface IBallisticOperations
         uint weaponHash,
         int damage);
 
-    bool TryRetargetActiveGunTask(
-        Ped shooter,
-        Ped target,
-        Vector3 referenceWorldPosition,
-        Vector3 desiredWorldPosition,
-        out GunTaskRetargetMeasurement measurement);
+    bool TryGetGunPosition(Ped shooter, out Vector3 position);
 
-    bool TryRedirectPedShotsToBone(
-        Ped shooter,
-        Ped target,
-        ushort boneTag);
-
-    bool TryMeasureImpactPath(
-        Ped shooter,
-        Ped target,
-        Vector3 impact,
-        out ImpactPathMeasurement measurement);
-
-    bool TryMeasurePointToSegment(
-        Vector3 start,
-        Vector3 end,
-        Vector3 point,
-        out ImpactPathMeasurement measurement);
-
-    float LinearPathAttenuation(
-        Vector3 start,
-        Vector3 end,
-        Vector3 point,
-        float maximumPerpendicularDistance);
+    IReadOnlyList<BodyOnPath> FindBodiesOnPath(Vector3 start, Vector3 end);
+    bool IsPathBlocked(Vector3 start, Vector3 end, bool vehiclesBlock = true);
 
     bool IsWithinRadius(Vector3 first, Vector3 second, float radius);
-
-    bool IsImpactOnTargetPath(
-        Ped shooter,
-        Ped target,
-        Vector3 impact,
-        float maximumPerpendicularDistance,
-        float minimumPathFraction,
-        float maximumPathFraction);
 
     bool VehicleReceivedRound(
         Vehicle vehicle,
@@ -409,11 +428,15 @@ public interface IBallisticOperations
 
 internal sealed class BallisticOperations(
     IEntityOperations entities,
-    IPedOperations peds) : IBallisticOperations
+    IPedOperations peds,
+    NativeBindings known) : IBallisticOperations
 {
-    private const int VehicleMountedWeaponTaskType = 199;
-    private const int MountedWeaponTaskMode = 2;
-
+    private const int VehiclesAndPeople = 2 | 8;
+    private const int WorldAndObjects = 1 | 16;
+    private const int Vehicles = 2;
+    private const float StepPastSurface = 0.05f;
+    private readonly NativeBindings _known =
+        known ?? throw new ArgumentNullException(nameof(known));
     private readonly IEntityOperations _entities =
         entities ?? throw new ArgumentNullException(nameof(entities));
     private readonly IPedOperations _peds =
@@ -547,9 +570,7 @@ internal sealed class BallisticOperations(
         return IsFinite(localPosition);
     }
 
-    public bool TryRedirectPedShotsToPosition(
-        Ped shooter,
-        Vector3 position)
+    public bool TryFireAt(Ped shooter, Vector3 position)
     {
         if (!_peds.IsLivingHuman(shooter) || !IsFinite(position))
         {
@@ -561,7 +582,7 @@ internal sealed class BallisticOperations(
             position.X,
             position.Y,
             position.Z,
-            false);
+            true);
         return true;
     }
 
@@ -579,18 +600,7 @@ internal sealed class BallisticOperations(
             return false;
         }
 
-        var weaponEntity =
-            StandardNatives.GET_CURRENT_PED_WEAPON_ENTITY_INDEX(
-                shooter.ToNative(),
-                default);
-
-        Vector3 origin =
-            weaponEntity.Value != 0 &&
-            StandardNatives.DOES_ENTITY_EXIST(weaponEntity)
-                ? StandardNatives.GET_ENTITY_COORDS(weaponEntity, true)
-                : _peds.GetChestPosition(shooter);
-
-        if (!IsFinite(origin))
+        if (!TryGetGunPosition(shooter, out Vector3 origin))
         {
             return false;
         }
@@ -628,157 +638,56 @@ internal sealed class BallisticOperations(
         return true;
     }
 
-    public bool TryRetargetActiveGunTask(
-        Ped shooter,
-        Ped target,
-        Vector3 referenceWorldPosition,
-        Vector3 desiredWorldPosition,
-        out GunTaskRetargetMeasurement measurement)
+    public bool TryGetGunPosition(Ped shooter, out Vector3 position)
     {
-        measurement = default;
-        if (!_peds.IsLivingHuman(shooter) ||
-            !_peds.IsLivingHuman(target) ||
-            !IsFinite(referenceWorldPosition) ||
-            !IsFinite(desiredWorldPosition))
+        position = default;
+        if (!_entities.IsValid(shooter))
         {
             return false;
         }
 
-        Vehicle targetVehicle = _peds.GetCurrentVehicle(target);
-        if (!_entities.IsValid(targetVehicle))
-        {
-            targetVehicle = default;
-        }
-
-        bool mountedWeapon =
-            _peds.IsTaskActive(shooter, VehicleMountedWeaponTaskType);
-
-        if (mountedWeapon)
-        {
-            if (targetVehicle.Value != 0)
-            {
-                var anchorEntity = targetVehicle.ToNativeEntity();
-                Vector3 referenceOffset =
-                    StandardNatives.GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS(
-                        anchorEntity,
-                        referenceWorldPosition.X,
-                        referenceWorldPosition.Y,
-                        referenceWorldPosition.Z);
-                Vector3 desiredOffset =
-                    StandardNatives.GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS(
-                        anchorEntity,
-                        desiredWorldPosition.X,
-                        desiredWorldPosition.Y,
-                        desiredWorldPosition.Z);
-
-                measurement = new(
-                    GunTaskRetargetStrategy.MountedVehicleHeadAnchor,
-                    targetVehicle,
-                    referenceOffset,
-                    desiredOffset,
-                    desiredOffset,
-                    desiredWorldPosition);
-                if (!measurement.IsFinite)
-                {
-                    return false;
-                }
-
-                StandardNatives.SET_MOUNTED_WEAPON_TARGET(
-                    shooter.ToNative(),
-                    default,
-                    targetVehicle.ToNative(),
-                    desiredOffset.X,
-                    desiredOffset.Y,
-                    desiredOffset.Z,
-                    MountedWeaponTaskMode,
-                    false);
-                return true;
-            }
-
-            var targetEntity = target.ToNativeEntity();
-            Vector3 referencePedOffset =
-                StandardNatives.GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS(
-                    targetEntity,
-                    referenceWorldPosition.X,
-                    referenceWorldPosition.Y,
-                    referenceWorldPosition.Z);
-            Vector3 desiredPedOffset =
-                StandardNatives.GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS(
-                    targetEntity,
-                    desiredWorldPosition.X,
-                    desiredWorldPosition.Y,
-                    desiredWorldPosition.Z);
-
-            measurement = new(
-                GunTaskRetargetStrategy.MountedPedHeadAnchor,
-                default,
-                referencePedOffset,
-                desiredPedOffset,
-                desiredPedOffset,
-                desiredWorldPosition);
-            if (!measurement.IsFinite)
-            {
-                return false;
-            }
-
-            StandardNatives.SET_MOUNTED_WEAPON_TARGET(
+        var weaponEntity =
+            StandardNatives.GET_CURRENT_PED_WEAPON_ENTITY_INDEX(
                 shooter.ToNative(),
-                target.ToNative(),
-                default,
-                desiredPedOffset.X,
-                desiredPedOffset.Y,
-                desiredPedOffset.Z,
-                MountedWeaponTaskMode,
-                false);
-            return true;
-        }
-
-        var targetPedEntity = target.ToNativeEntity();
-        Vector3 referencePedRelativeOffset =
-            StandardNatives.GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS(
-                targetPedEntity,
-                referenceWorldPosition.X,
-                referenceWorldPosition.Y,
-                referenceWorldPosition.Z);
-        Vector3 desiredPedRelativeOffset =
-            StandardNatives.GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS(
-                targetPedEntity,
-                desiredWorldPosition.X,
-                desiredWorldPosition.Y,
-                desiredWorldPosition.Z);
-        Vector3 correctionOffset =
-            desiredPedRelativeOffset - referencePedRelativeOffset;
-
-        measurement = new(
-            GunTaskRetargetStrategy.PedRelativeCorrection,
-            targetVehicle,
-            referencePedRelativeOffset,
-            desiredPedRelativeOffset,
-            correctionOffset,
-            desiredWorldPosition);
-        if (!measurement.IsFinite)
-        {
-            return false;
-        }
-
-        StandardNatives.SET_DRIVEBY_TASK_TARGET(
-            shooter.ToNative(),
-            target.ToNative(),
-            default,
-            correctionOffset.X,
-            correctionOffset.Y,
-            correctionOffset.Z);
-        return true;
+                default);
+        position = weaponEntity.Value != 0 &&
+            StandardNatives.DOES_ENTITY_EXIST(weaponEntity)
+                ? StandardNatives.GET_ENTITY_COORDS(weaponEntity, true)
+                : _peds.GetChestPosition(shooter);
+        return IsFinite(position);
     }
 
-    public bool TryRedirectPedShotsToBone(
-        Ped shooter,
-        Ped target,
-        ushort boneTag)
+    public IReadOnlyList<BodyOnPath> FindBodiesOnPath(Vector3 start, Vector3 end)
     {
-        return TryGetPedBonePosition(target, boneTag, out Vector3 position) &&
-            TryRedirectPedShotsToPosition(shooter, position);
+        List<BodyOnPath> bodies = [];
+        if (!IsFinite(start) || !IsFinite(end) || Vector3.Distance(start, end) <= StepPastSurface)
+        {
+            return bodies;
+        }
+
+        Vector3 direction = Vector3.Normalize(end - start);
+        HashSet<int> seen = [];
+        Vector3 from = start;
+        int last = 0;
+        while (Vector3.Dot(end - from, direction) > StepPastSurface &&
+            _known.TryProbe(from, end, VehiclesAndPeople, last, out int handle, out Vector3 position))
+        {
+            if (seen.Add(handle))
+            {
+                bool isPerson = StandardNatives.IS_ENTITY_A_PED(new(handle));
+                bodies.Add(new(isPerson ? new(handle) : default, isPerson ? default : new(handle), position));
+            }
+
+            from = position + direction * StepPastSurface;
+            last = handle;
+        }
+
+        return bodies;
     }
+
+    public bool IsPathBlocked(Vector3 start, Vector3 end, bool vehiclesBlock = true) =>
+        IsFinite(start) && IsFinite(end) && Vector3.Distance(start, end) > StepPastSurface &&
+        _known.IsBlocked(start, end, vehiclesBlock ? WorldAndObjects | Vehicles : WorldAndObjects);
 
     public bool VehicleReceivedRound(
         Vehicle vehicle,
@@ -796,83 +705,6 @@ internal sealed class BallisticOperations(
             weaponHash,
             0);
 
-    public bool TryMeasureImpactPath(
-        Ped shooter,
-        Ped target,
-        Vector3 impact,
-        out ImpactPathMeasurement measurement)
-    {
-        measurement = default;
-        if (!_peds.IsLivingHuman(shooter) ||
-            !_peds.IsLivingHuman(target) ||
-            !IsFinite(impact))
-        {
-            return false;
-        }
-
-        return TryMeasurePointToSegment(
-            _peds.GetChestPosition(shooter),
-            _peds.GetChestPosition(target),
-            impact,
-            out measurement);
-    }
-
-    public bool TryMeasurePointToSegment(
-        Vector3 start,
-        Vector3 end,
-        Vector3 point,
-        out ImpactPathMeasurement measurement)
-    {
-        measurement = default;
-        if (!IsFinite(start) || !IsFinite(end) || !IsFinite(point))
-        {
-            return false;
-        }
-
-        Vector3 path = end - start;
-        float lengthSquared = path.LengthSquared();
-        if (!float.IsFinite(lengthSquared) || lengthSquared <= 0.0001f)
-        {
-            return false;
-        }
-
-        float rawFraction = Vector3.Dot(point - start, path) / lengthSquared;
-        if (!float.IsFinite(rawFraction))
-        {
-            return false;
-        }
-
-        float fraction = Math.Clamp(rawFraction, 0f, 1f);
-        Vector3 closest = start + path * fraction;
-        float distanceSquared = Vector3.DistanceSquared(point, closest);
-        if (!float.IsFinite(distanceSquared) || distanceSquared < 0f)
-        {
-            return false;
-        }
-
-        measurement = new(fraction, MathF.Sqrt(distanceSquared));
-        return measurement.IsFinite;
-    }
-
-    public float LinearPathAttenuation(
-        Vector3 start,
-        Vector3 end,
-        Vector3 point,
-        float maximumPerpendicularDistance)
-    {
-        if (!float.IsFinite(maximumPerpendicularDistance) ||
-            maximumPerpendicularDistance <= 0f ||
-            !TryMeasurePointToSegment(start, end, point, out ImpactPathMeasurement measurement))
-        {
-            return 0f;
-        }
-
-        return Math.Clamp(
-            1f - measurement.PerpendicularDistance / maximumPerpendicularDistance,
-            0f,
-            1f);
-    }
-
     public bool IsWithinRadius(Vector3 first, Vector3 second, float radius)
     {
         if (!IsFinite(first) || !IsFinite(second) ||
@@ -884,33 +716,6 @@ internal sealed class BallisticOperations(
         float distanceSquared = Vector3.DistanceSquared(first, second);
         return float.IsFinite(distanceSquared) &&
             distanceSquared <= radius * radius;
-    }
-
-    public bool IsImpactOnTargetPath(
-        Ped shooter,
-        Ped target,
-        Vector3 impact,
-        float maximumPerpendicularDistance,
-        float minimumPathFraction,
-        float maximumPathFraction)
-    {
-        if (!float.IsFinite(maximumPerpendicularDistance) ||
-            maximumPerpendicularDistance < 0f ||
-            !float.IsFinite(minimumPathFraction) ||
-            !float.IsFinite(maximumPathFraction) ||
-            minimumPathFraction > maximumPathFraction ||
-            !TryMeasureImpactPath(
-                shooter,
-                target,
-                impact,
-                out ImpactPathMeasurement measurement))
-        {
-            return false;
-        }
-
-        return measurement.PathFraction >= minimumPathFraction &&
-            measurement.PathFraction <= maximumPathFraction &&
-            measurement.PerpendicularDistance <= maximumPerpendicularDistance;
     }
 
     private static bool TryNormalizeAxis(
